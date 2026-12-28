@@ -72,6 +72,8 @@ export const DEFAULT_SETTINGS: AssistantSettings = {
   meshSharePreview: true,
   meshShareToAi: true,
   secondaryDeviceId: "",
+  bluetoothAudioInputId: "",
+  bluetoothAudioOutputId: "",
 };
 
 export function loadSettings(): AssistantSettings {
@@ -240,6 +242,14 @@ export function loadSettings(): AssistantSettings {
       secondaryDeviceId:
         typeof parsed.secondaryDeviceId === "string"
           ? parsed.secondaryDeviceId.slice(0, 128)
+          : "",
+      bluetoothAudioInputId:
+        typeof parsed.bluetoothAudioInputId === "string"
+          ? parsed.bluetoothAudioInputId.slice(0, 128)
+          : "",
+      bluetoothAudioOutputId:
+        typeof parsed.bluetoothAudioOutputId === "string"
+          ? parsed.bluetoothAudioOutputId.slice(0, 128)
           : "",
     };
   } catch {

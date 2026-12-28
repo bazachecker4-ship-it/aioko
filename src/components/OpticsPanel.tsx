@@ -175,6 +175,27 @@ export function OpticsPanel({
 
         {/* Cardboard sliders */}
         <div className="flex flex-col gap-3 pt-2 border-t border-white/10 text-xs">
+          <div className="flex items-center justify-between">
+            <span className="text-xs text-white/80 font-medium">VR Режим (Pico / Quest)</span>
+            <button
+              type="button"
+              onClick={() =>
+                onChange({
+                  cardboardMode: true,
+                  immersionMode: true,
+                  cardboardEyeGapPx: 8,
+                  cardboardImmersion: 85,
+                  eyeSeparationPx: 4,
+                  lensDistortion: 0.2,
+                  stereoDepthScale: 1.35,
+                  hudConvergencePx: 8,
+                })
+              }
+              className="px-2.5 py-1 text-[11px] font-mono bg-white/15 hover:bg-white/25 border border-white/30 text-white transition-colors cursor-pointer"
+            >
+              Включить VR (Pico)
+            </button>
+          </div>
           <p className="text-[11px] text-white/55 leading-snug">
             Можно настраивать здесь, голосом («Око, раздвинь глаза / усиль погружение») или удалённо через сеть девайсов.
           </p>

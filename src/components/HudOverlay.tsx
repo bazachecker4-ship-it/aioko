@@ -36,8 +36,12 @@ interface HudOverlayProps {
   meshNodesCount?: number;
   meshConnected?: boolean;
   meshNodes?: MeshNodeTelemetry[];
+  bluetoothCount?: number;
+  bluetoothReadingText?: string;
+  bluetoothAlert?: boolean;
   onOpenMemory?: () => void;
   onOpenMesh?: () => void;
+  onOpenBluetooth?: () => void;
   onSelectMeshNode?: (node: MeshNodeTelemetry) => void;
 }
 
@@ -77,8 +81,12 @@ export function HudOverlay({
   meshNodesCount = 0,
   meshConnected = false,
   meshNodes = [],
+  bluetoothCount = 0,
+  bluetoothReadingText = "",
+  bluetoothAlert = false,
   onOpenMemory,
   onOpenMesh,
+  onOpenBluetooth,
   onSelectMeshNode,
 }: HudOverlayProps) {
   const isLive = state === "listening" || state === "speaking";
@@ -127,6 +135,13 @@ export function HudOverlay({
     metricParts.push(`P2P ⚡${p2pNodesCount}`);
   } else if (meshNodesCount > 0) {
     metricParts.push(`сеть ${meshNodesCount}`);
+  }
+  if (bluetoothCount > 0) {
+    metricParts.push(
+      bluetoothReadingText
+        ? `BT ${bluetoothCount}: ${bluetoothReadingText}`
+        : `BT ${bluetoothCount}`
+    );
   }
 
   return (
@@ -212,6 +227,35 @@ export function HudOverlay({
                   }`}
                 >
                   {meshNodesCount > 0 ? `в сети ${meshNodesCount}` : "сеть онлайн"}
+                </span>
+              )}
+            </>
+          )}
+          {bluetoothCount > 0 && (
+            <>
+              <span aria-hidden="true" className="text-zinc-900/50">
+                ·
+              </span>
+              {onOpenBluetooth ? (
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onOpenBluetooth();
+                  }}
+                  className={`pointer-events-auto font-semibold hover:opacity-75 transition-opacity cursor-pointer ${
+                    bluetoothAlert ? "text-amber-900 hud-live-pulse" : "text-sky-950"
+                  }`}
+                >
+                  {bluetoothAlert ? "BT препятствие" : `BT ${bluetoothCount}`}
+                </button>
+              ) : (
+                <span
+                  className={`font-semibold ${
+                    bluetoothAlert ? "text-amber-900 hud-live-pulse" : "text-sky-950"
+                  }`}
+                >
+                  {bluetoothAlert ? "BT препятствие" : `BT ${bluetoothCount}`}
                 </span>
               )}
             </>
@@ -364,53 +408,79 @@ export function HudOverlay({
           </p>
         )}
 
-        {/* Live speech transcription & recognized voice lines — black ink, zero background */}
-        {showSubtitles && transcripts.length > 0 && (
+        {/* Live speech transcription + real-time waveform inside high-contrast obsidian plaque */}
+        {showSubtitles && (transcripts.length > 0 || isLive || state === "connecting") && (
           <div
-            className={`mx-auto w-full flex flex-col gap-0.5 ${
-              isStereo ? "max-w-[95%]" : "max-w-xl"
+            className={`mx-auto w-full flex flex-col items-center gap-1 ${
+              isStereo ? "max-w-[96%]" : "max-w-xl"
             }`}
           >
-            {transcripts.slice(isStereo ? -2 : -3).map((entry) => (
-              <p
-                key={entry.id}
-                className={`leading-snug hud-label-ink line-clamp-2 text-center ${
-                  entry.speaker === "user"
-                    ? isStereo
-                      ? "text-[8.5px] font-medium text-emerald-950"
-                      : "text-[10.5px] font-medium text-emerald-950"
-                    : isStereo
-                      ? "text-[9.5px] text-zinc-950 font-bold"
-                      : "text-[12px] text-zinc-950 font-bold"
-                }`}
-              >
-                <span className="font-mono opacity-75 mr-1.5">
-                  {entry.speaker === "user" ? "вы:" : "око:"}
-                </span>
-                <span>{entry.text}</span>
-                {!entry.isFinal && (
-                  <span
-                    className="inline-block ml-1 align-middle opacity-80"
-                    aria-hidden="true"
+            {transcripts.length > 0 && (
+              <div className="w-full hud-spatial-plate px-3 py-2 flex flex-col gap-1">
+                {transcripts.slice(isStereo ? -2 : -3).map((entry) => (
+                  <p
+                    key={entry.id}
+                    className={`leading-snug line-clamp-2 text-left ${
+                      entry.speaker === "user"
+                        ? isStereo
+                          ? "text-[9px] font-medium text-emerald-300"
+                          : "text-[11.5px] font-medium text-emerald-300"
+                        : isStereo
+                          ? "text-[9.5px] text-white font-semibold"
+                          : "text-[12.5px] text-white font-semibold"
+                    }`}
                   >
-                    ▍
+                    <span className="font-mono uppercase text-[0.82em] opacity-75 mr-1.5">
+                      {entry.speaker === "user" ? "вы:" : "око:"}
+                    </span>
+                    <span>{entry.text}</span>
+                    {!entry.isFinal && (
+                      <span
+                        className="inline-block ml-1 align-middle text-emerald-300 animate-pulse"
+                        aria-hidden="true"
+                      >
+                        ▍
+                      </span>
+                    )}
+                  </p>
+                ))}
+              </div>
+            )}
+
+            {isLive || state === "connecting" ? (
+              <div className="hud-spatial-plate px-2.5 py-1 flex items-center gap-2">
+                <AudioVisualizer
+                  samplesRef={waveformSamplesRef}
+                  state={state}
+                  isMuted={isMuted}
+                  compact={isStereo}
+                />
+                {showMetrics && metrics.pingMs !== null && (
+                  <span
+                    className={`font-mono tabular-nums text-white/75 whitespace-nowrap ${
+                      isStereo ? "text-[7.5px]" : "text-[9.5px]"
+                    }`}
+                  >
+                    {metrics.pingMs}мс
                   </span>
                 )}
-              </p>
-            ))}
+              </div>
+            ) : null}
           </div>
         )}
 
-        {/* Bottom bare corner line: real-time audio waveform visualizer + memory count */}
+        {/* Bottom bare corner line: idle waveform visualizer + memory count */}
         {!immersionMode && (
           <div className="flex items-end justify-between pt-0.5 gap-2">
             <div className="flex items-center gap-2">
-              <AudioVisualizer
-                samplesRef={waveformSamplesRef}
-                state={state}
-                isMuted={isMuted}
-                compact={isStereo}
-              />
+              {(!showSubtitles || (!isLive && state !== "connecting")) && (
+                <AudioVisualizer
+                  samplesRef={waveformSamplesRef}
+                  state={state}
+                  isMuted={isMuted}
+                  compact={isStereo}
+                />
+              )}
             </div>
 
             {onOpenMemory && !isStereo ? (

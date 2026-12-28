@@ -11,9 +11,9 @@ interface RemoteStreamLabelsOverlayProps {
 }
 
 /**
- * Renders sleek 3D-perspective spatial labels (obsidian depth plaques + anchor dots),
- * WebRTC DataChannel P2P status, and collaborative spatial laser beacons over
- * external / secondary camera streams without clunky debug bounding boxes.
+ * Renders sleek 3D-perspective spatial labels (obsidian depth plaques + anchor dots)
+ * synchronized with live video frames, plus directional edge indicators for off-screen
+ * entities, WebRTC DataChannel P2P status, and collaborative spatial laser beacons.
  */
 export function RemoteStreamLabelsOverlay({
   entities,
@@ -24,7 +24,7 @@ export function RemoteStreamLabelsOverlay({
   compact = false,
   showLabels = true,
 }: RemoteStreamLabelsOverlayProps) {
-  const visibleEntities = showLabels ? entities.slice(0, compact ? 4 : 6) : [];
+  const visibleEntities = showLabels ? entities.slice(0, compact ? 5 : 8) : [];
 
   return (
     <div
@@ -56,12 +56,17 @@ export function RemoteStreamLabelsOverlay({
         </span>
       </div>
 
-      {/* Sleek 3D depth-projected spatial object markers */}
+      {/* Sleek 3D depth-projected spatial object markers & off-screen directional indicators */}
       {visibleEntities.map((ent, idx) => {
-        const cx = ent.cx ?? 0.5;
-        const cy = ent.cy ?? 0.5;
-        const leftPct = Math.max(8, Math.min(82, cx * 100));
-        const topPct = Math.max(12, Math.min(86, cy * 100));
+        const rawCx = ent.cx ?? 0.5;
+        const rawCy = ent.cy ?? 0.5;
+        const isOffScreen = rawCx < 0 || rawCx > 1 || rawCy < 0 || rawCy > 1;
+
+        const cx = Math.max(0.04, Math.min(0.96, rawCx));
+        const cy = Math.max(0.08, Math.min(0.92, rawCy));
+        const leftPct = Math.round(cx * 100);
+        const topPct = Math.round(cy * 100);
+
         const areaDepth = Math.min(
           1,
           Math.max(0.18, Math.sqrt(Math.max(0.01, (ent.w || 0.2) * (ent.h || 0.2))) * 2.1)
@@ -78,32 +83,48 @@ export function RemoteStreamLabelsOverlay({
               : "#38bdf8";
         const displayTitle = ent.matchedName || ent.label;
 
+        // Determine edge direction arrow if out of frame
+        let edgeArrow = "";
+        if (rawCx < 0) edgeArrow = "←";
+        else if (rawCx > 1) edgeArrow = "→";
+        if (rawCy < 0) edgeArrow = edgeArrow ? `${edgeArrow}↑` : "↑";
+        else if (rawCy > 1) edgeArrow = edgeArrow ? `${edgeArrow}↓` : "↓";
+
         return (
           <div
             key={`${ent.label}-${idx}`}
-            className="absolute top-0 left-0 will-change-transform"
+            className="absolute top-0 left-0 will-change-transform transition-all duration-150"
             style={{
               left: `${leftPct}%`,
               top: `${topPct}%`,
               transform: `translate3d(-50%, -50%, ${zPx}px) rotateX(${tiltX}deg) rotateY(${tiltY}deg) scale(${scale})`,
-              opacity: Number((0.68 + areaDepth * 0.3).toFixed(2)),
-              zIndex: 8 + Math.round(areaDepth * 10),
+              opacity: isOffScreen ? 0.75 : Number((0.68 + areaDepth * 0.3).toFixed(2)),
+              zIndex: isOffScreen ? 12 : 8 + Math.round(areaDepth * 10),
             }}
           >
-            {/* Surface anchor node + thin vertical stem */}
-            <div className="relative flex flex-col items-start">
-              <div className="hud-spatial-plate flex items-stretch overflow-hidden px-1.5 py-0.5 mb-1.5">
+            {/* Surface anchor node + thin vertical stem / direction pointer */}
+            <div className="relative flex flex-col items-center">
+              <div
+                className={`hud-spatial-plate flex items-stretch overflow-hidden px-1.5 py-0.5 mb-1.5 ${
+                  isOffScreen ? "border-amber-400/80 bg-amber-950/90" : ""
+                }`}
+              >
                 <span
                   className="w-[2px] shrink-0 mr-1"
-                  style={{ backgroundColor: accentColor }}
+                  style={{ backgroundColor: isOffScreen ? "#fbbf24" : accentColor }}
                 />
                 <div className="flex flex-col leading-none whitespace-nowrap">
                   <span
-                    className={`font-sans font-bold text-white ${
+                    className={`font-sans font-bold text-white flex items-center gap-1 ${
                       compact ? "text-[7px]" : "text-[9px]"
                     }`}
                   >
-                    {displayTitle}
+                    {edgeArrow && (
+                      <span className="font-mono font-extrabold text-amber-300">
+                        {edgeArrow}
+                      </span>
+                    )}
+                    <span>{displayTitle}</span>
                   </span>
                   {!compact && ent.action && (
                     <span className="font-mono text-[7px] text-white/75 mt-[1px]">
@@ -115,7 +136,7 @@ export function RemoteStreamLabelsOverlay({
               <div className="flex items-center">
                 <span
                   className="inline-block w-1.5 h-1.5 rounded-full border border-black/80"
-                  style={{ backgroundColor: accentColor }}
+                  style={{ backgroundColor: isOffScreen ? "#fbbf24" : accentColor }}
                 />
               </div>
             </div>

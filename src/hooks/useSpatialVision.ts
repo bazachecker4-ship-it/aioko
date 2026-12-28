@@ -97,7 +97,7 @@ export function useSpatialVision({
 
     const scheduleNext = (delayMs: number) => {
       if (cancelled) return;
-      const safeDelay = Math.max(250, Math.min(300_000, delayMs));
+      const safeDelay = Math.max(160, Math.min(300_000, delayMs));
       timerId = window.setTimeout(() => {
         void runDetect();
       }, safeDelay);

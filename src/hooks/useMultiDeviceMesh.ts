@@ -1404,8 +1404,10 @@ export function useMultiDeviceMesh({
       const pushFastFrame = (force = false) => {
         if (ws.readyState !== WebSocket.OPEN) return;
         if (!sharePreviewRef.current || document.hidden) return;
+        // Skip JPEG uploads when nobody else is in the room to avoid competing with /live voice bandwidth
+        if (!force && !hasRemotePeersRef.current) return;
         // Skip fast frame push if WebSocket outbound buffer is congested
-        if (ws.bufferedAmount > 64_000) return;
+        if (ws.bufferedAmount > 24_000) return;
         const now = Date.now();
         const hasUnconnectedPeer = remoteNodesRef.current.some((n) => {
           if (n.nodeId.endsWith("_cam2")) return false;

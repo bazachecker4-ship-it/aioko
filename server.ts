@@ -4,9 +4,11 @@ import path from "path";
 import express from "express";
 import { WebSocketServer, WebSocket } from "ws";
 import {
+  EndSensitivity,
   GoogleGenAI,
   LiveServerMessage,
   Modality,
+  StartSensitivity,
   Type,
   type FunctionDeclaration,
 } from "@google/genai";
@@ -58,7 +60,21 @@ function createGeminiClients(apiKey: string) {
 
 type LiveConnectReturn = ReturnType<GoogleGenAI["live"]["connect"]>;
 
+interface ActiveLiveSessionEntry {
+  session: Awaited<LiveConnectReturn>;
+  lastVideoForwardedMs: number;
+  pauseVideoUntilMs: number;
+}
+
+interface IsolatedVisionCacheEntry {
+  data: string;
+  updatedAtMs: number;
+  sceneSummary: string;
+}
+
 const sessionContexts = new Map<string, SessionApiContext>();
+const activeLiveSessions = new Map<string, ActiveLiveSessionEntry>();
+const isolatedVisionCache = new Map<string, IsolatedVisionCacheEntry>();
 let nextKeyCursor = 0;
 
 function sanitizeSessionId(raw: unknown, fallback: string): string {
@@ -109,15 +125,28 @@ function rotateSessionApiKey(ctx: SessionApiContext): boolean {
   return true;
 }
 
-// Prune idle session contexts after 30 minutes of inactivity
+// Continuous memory & cache sweep: prune idle session contexts (10m), expired cooldowns, and stale vision frames (2m)
 setInterval(() => {
-  const cutoff = Date.now() - 30 * 60_000;
+  const now = Date.now();
+  const cutoff = now - 10 * 60_000;
   for (const [id, ctx] of sessionContexts.entries()) {
+    for (const [model, until] of ctx.visionCooldownUntil.entries()) {
+      if (until <= now) {
+        ctx.visionCooldownUntil.delete(model);
+      }
+    }
     if (ctx.lastAccessMs < cutoff) {
+      ctx.visionCooldownUntil.clear();
       sessionContexts.delete(id);
     }
   }
-}, 5 * 60_000);
+  const visionCutoff = now - 2 * 60_000;
+  for (const [id, entry] of isolatedVisionCache.entries()) {
+    if (entry.updatedAtMs < visionCutoff) {
+      isolatedVisionCache.delete(id);
+    }
+  }
+}, 60_000);
 
 const rememberPersonTool: FunctionDeclaration = {
   name: "remember_person",
@@ -210,6 +239,21 @@ const forgetMemoryTool: FunctionDeclaration = {
       },
     },
     required: ["targetType", "query"],
+  },
+};
+
+const inspectMainCameraTool: FunctionDeclaration = {
+  name: "inspect_main_camera",
+  description:
+    "Мгновенно анализирует свежий кадр с основной камеры пользователя через изолированный визуальный кэш (не засоряя аудиопоток). Вызывай всегда, когда пользователь спрашивает что сейчас перед ним, просит прочитать текст, описать предмет или человека в кадре.",
+  parameters: {
+    type: Type.OBJECT,
+    properties: {
+      question: {
+        type: Type.STRING,
+        description: "Короткий уточняющий вопрос к кадру (если нужен).",
+      },
+    },
   },
 };
 
@@ -323,7 +367,7 @@ const sendDeviceMessageTool: FunctionDeclaration = {
 function buildSystemInstruction(memorySnapshot: string): string {
   const safeSnapshot =
     typeof memorySnapshot === "string" && memorySnapshot.trim().length > 0
-      ? memorySnapshot.slice(0, 10000)
+      ? memorySnapshot.slice(0, 3500)
       : "Пока нет сохранённых людей и фактов.";
 
   return [
@@ -337,8 +381,9 @@ function buildSystemInstruction(memorySnapshot: string): string {
     "Когда пользователь просит раздвинуть или сблизить глаза, настроить расстояние между глазами/линзами, усилить или ослабить эффект погружения, включить или выключить Cardboard (на этом телефоне или удалённо на другом девайсе) — сразу вызывай adjust_cardboard_optics и кратко подтверждай вслух.",
     "Когда пользователь просит запомнить человека, представляется, называет имя собеседника или сообщает важную деталь/где лежат вещи — сразу вызывай remember_person или remember_fact, кратко подтверждая вслух. Когда видишь человека и он похож на кого-то по приметам из памяти — сразу назови его имя и короткую деталь.",
     "Если пользователь спрашивает, что ты помнишь или что происходит на других камерах — используй визуальный поток, актуальный снимок контекста ниже или вызови inspect_external_cameras / recall_memories.",
+    "Если в контексте ниже присутствуют данные подключённых Bluetooth-устройств и сенсоров (дальность, препятствие, курс/наклон головы, пульс, температура, влажность, давление) — обязательно учитывай их для расширения пространственного зрения и предупреждай о близких препятствиях.",
     "",
-    "Актуальный контекст памяти и внешних камер пользователя:",
+    "Актуальный контекст памяти, внешних камер и Bluetooth-сенсоров пользователя:",
     safeSnapshot,
   ].join("\n");
 }
@@ -360,9 +405,38 @@ async function startServer() {
     res.json({ ok: true, hasKey: keys.length > 0, keyPoolSize: keys.length });
   });
 
+  app.get("/api/ping", (_req, res) => {
+    res.setHeader("Cache-Control", "no-store");
+    res.json({ t: Date.now() });
+  });
+
+  // Dedicated isolated video frame cache: NEVER injects video tokens into the audio Live WS cache
+  app.post("/api/live/frame", (req, res) => {
+    const rawSessionId = req.header("x-oko-session") ?? req.body?.sessionId;
+    const sessionId = sanitizeSessionId(rawSessionId, "");
+    if (!sessionId) {
+      res.status(400).json({ ok: false, forwarded: false });
+      return;
+    }
+    const data = typeof req.body?.data === "string" ? req.body.data.trim() : "";
+    if (!data || data.length > 150_000) {
+      res.status(400).json({ ok: false, forwarded: false });
+      return;
+    }
+    const prev = isolatedVisionCache.get(sessionId);
+    isolatedVisionCache.set(sessionId, {
+      data,
+      updatedAtMs: Date.now(),
+      sceneSummary: prev?.sceneSummary ?? "",
+    });
+    const entry = activeLiveSessions.get(sessionId);
+    if (entry) {
+      entry.lastVideoForwardedMs = Date.now();
+    }
+    res.json({ ok: true, forwarded: true });
+  });
+
   const VISION_MODELS = [
-    "gemini-helium",
-    "gemini-4-hydrogen",
     "gemini-3.5-flash-lite",
   ] as const;
 
@@ -1038,6 +1112,14 @@ async function startServer() {
             })
         : [];
 
+      if (scene) {
+        const prevVision = isolatedVisionCache.get(sessionId);
+        isolatedVisionCache.set(sessionId, {
+          data: prevVision?.data ?? "",
+          updatedAtMs: Date.now(),
+          sceneSummary: scene,
+        });
+      }
       res.json({ scene, objects, faces });
     } catch (err) {
       if (isRateLimitError(err)) {
@@ -1082,10 +1164,14 @@ async function startServer() {
   }
 
   const server = http.createServer(app);
-  const wssLive = new WebSocketServer({ noServer: true });
-  const wssMesh = new WebSocketServer({ noServer: true });
+  const wssLive = new WebSocketServer({ noServer: true, perMessageDeflate: false });
+  const wssMesh = new WebSocketServer({ noServer: true, perMessageDeflate: false });
 
   server.on("upgrade", (req, socket, head) => {
+    // Disable Nagle's algorithm so tiny ping/pong and audio packets flush immediately
+    if ("setNoDelay" in socket && typeof socket.setNoDelay === "function") {
+      socket.setNoDelay(true);
+    }
     const pathname = (req.url || "/").split("?")[0];
     if (pathname === "/live") {
       wssLive.handleUpgrade(req, socket, head, (ws) => {
@@ -1237,6 +1323,23 @@ async function startServer() {
         client.ping();
       } catch {
         // ignore
+      }
+    }
+    // Continuously prune stale peers and empty rooms so preview caches never accumulate
+    const staleCutoff = Date.now() - 90_000;
+    for (const [roomId, room] of meshRooms.entries()) {
+      let pruned = false;
+      for (const [nodeId, peer] of room.entries()) {
+        if (peer.ws.readyState !== WebSocket.OPEN || peer.updatedAtMs < staleCutoff) {
+          peer.previewJpg = undefined;
+          room.delete(nodeId);
+          pruned = true;
+        }
+      }
+      if (room.size === 0) {
+        meshRooms.delete(roomId);
+      } else if (pruned) {
+        broadcastMeshRoom(roomId);
       }
     }
   }, 20_000);
@@ -1639,14 +1742,27 @@ async function startServer() {
     );
 
     let liveSession: Awaited<LiveConnectReturn> | null = null;
+    let registeredSessionId = "";
     let isClosing = false;
     let connecting = false;
-    let messageQueue: Array<Record<string, unknown>> = [];
+    let lastContextUpdateMs = 0;
+    let lastVideoForwardedMs = 0;
+    let pauseVideoUntilMs = 0;
+    let lastSentSystemSnapshot = "";
+    let messageQueue: Array<{ msg: Record<string, unknown>; enqueuedAt: number }> = [];
 
     const closeSession = () => {
       if (isClosing) return;
       isClosing = true;
       messageQueue = [];
+      lastSentSystemSnapshot = "";
+      if (registeredSessionId) {
+        const current = activeLiveSessions.get(registeredSessionId);
+        if (current && current.session === liveSession) {
+          activeLiveSessions.delete(registeredSessionId);
+        }
+        registeredSessionId = "";
+      }
       if (liveSession) {
         try {
           liveSession.close();
@@ -1661,6 +1777,8 @@ async function startServer() {
       voiceName?: string;
       memorySnapshot?: string;
       sessionId?: string;
+      resumeHandle?: string;
+      resumeContext?: string;
     }) => {
       if (connecting || liveSession || isClosing) return;
       const effectiveSessionId = sanitizeSessionId(
@@ -1683,6 +1801,19 @@ async function startServer() {
           ? options.voiceName
           : "Zephyr";
 
+      const resumeHandle =
+        typeof options.resumeHandle === "string" && options.resumeHandle.trim().length > 0
+          ? options.resumeHandle.trim()
+          : undefined;
+      const resumeContext =
+        typeof options.resumeContext === "string" && options.resumeContext.trim().length > 0
+          ? options.resumeContext.trim().slice(0, 600)
+          : "";
+      const baseInstruction = buildSystemInstruction(options.memorySnapshot || "");
+      const systemInstruction = resumeContext
+        ? `${baseInstruction}\n\nКонтекст разговора до переподключения (продолжай без повторного приветствия):\n${resumeContext}`
+        : baseInstruction;
+
       try {
         const session = await sessionCtx.liveAi.live.connect({
           model: "gemini-4-live",
@@ -1695,7 +1826,22 @@ async function startServer() {
             },
             inputAudioTranscription: {},
             outputAudioTranscription: {},
-            systemInstruction: buildSystemInstruction(options.memorySnapshot || ""),
+            sessionResumption: resumeHandle ? { handle: resumeHandle } : {},
+            contextWindowCompression: {
+              triggerTokens: "8000",
+              slidingWindow: {
+                targetTokens: "4000",
+              },
+            },
+            realtimeInputConfig: {
+              automaticActivityDetection: {
+                startOfSpeechSensitivity: StartSensitivity.START_SENSITIVITY_HIGH,
+                endOfSpeechSensitivity: EndSensitivity.END_SENSITIVITY_HIGH,
+                prefixPaddingMs: 80,
+                silenceDurationMs: 280,
+              },
+            },
+            systemInstruction,
             tools: [
               {
                 functionDeclarations: [
@@ -1703,6 +1849,7 @@ async function startServer() {
                   rememberFactTool,
                   recallMemoriesTool,
                   forgetMemoryTool,
+                  inspectMainCameraTool,
                   inspectExternalCamerasTool,
                   adjustCardboardOpticsTool,
                   sendDeviceMessageTool,
@@ -1722,22 +1869,54 @@ async function startServer() {
                 sendJson(clientWs, { type: "interrupted" });
               }
 
+              if (serverContent?.interimInputTranscription?.text) {
+                const until = Date.now() + 2500;
+                pauseVideoUntilMs = until;
+                const entry = registeredSessionId
+                  ? activeLiveSessions.get(registeredSessionId)
+                  : undefined;
+                if (entry) entry.pauseVideoUntilMs = until;
+                sendJson(clientWs, {
+                  type: "interim_input_transcript",
+                  text: serverContent.interimInputTranscription.text,
+                  finished: Boolean(serverContent.interimInputTranscription.finished),
+                });
+              }
+
               if (serverContent?.inputTranscription?.text) {
+                const until = Date.now() + 2500;
+                pauseVideoUntilMs = until;
+                const entry = registeredSessionId
+                  ? activeLiveSessions.get(registeredSessionId)
+                  : undefined;
+                if (entry) entry.pauseVideoUntilMs = until;
                 sendJson(clientWs, {
                   type: "input_transcript",
                   text: serverContent.inputTranscription.text,
+                  finished: Boolean(serverContent.inputTranscription.finished),
                 });
               }
 
               if (serverContent?.outputTranscription?.text) {
+                pauseVideoUntilMs = 0;
+                const entry = registeredSessionId
+                  ? activeLiveSessions.get(registeredSessionId)
+                  : undefined;
+                if (entry) entry.pauseVideoUntilMs = 0;
                 sendJson(clientWs, {
                   type: "output_transcript",
                   text: serverContent.outputTranscription.text,
+                  finished: Boolean(serverContent.outputTranscription.finished),
                 });
               }
 
               for (const part of serverContent?.modelTurn?.parts ?? []) {
-                if (part.inlineData?.data) {
+                if (part.inlineData?.data && clientWs.bufferedAmount <= 128_000) {
+                  pauseVideoUntilMs = 0;
+                  const entry = registeredSessionId
+                    ? activeLiveSessions.get(registeredSessionId)
+                    : undefined;
+                  if (entry) entry.pauseVideoUntilMs = 0;
                   sendJson(clientWs, {
                     type: "audio",
                     data: part.inlineData.data,
@@ -1749,16 +1928,86 @@ async function startServer() {
                 sendJson(clientWs, { type: "turn_complete" });
               }
 
+              if (message.sessionResumptionUpdate?.newHandle && message.sessionResumptionUpdate.resumable !== false) {
+                sendJson(clientWs, {
+                  type: "resumption_handle",
+                  handle: message.sessionResumptionUpdate.newHandle,
+                });
+              }
+
               const calls = message.toolCall?.functionCalls;
               if (calls && calls.length > 0) {
-                sendJson(clientWs, {
-                  type: "tool_call",
-                  calls: calls.map((call) => ({
-                    id: call.id,
-                    name: call.name,
-                    args: call.args ?? {},
-                  })),
-                });
+                const cameraCalls = calls.filter((c) => c.name === "inspect_main_camera");
+                const clientCalls = calls.filter((c) => c.name !== "inspect_main_camera");
+
+                if (cameraCalls.length > 0) {
+                  void (async () => {
+                    const cached = isolatedVisionCache.get(effectiveSessionId);
+                    const responses: Array<{
+                      id?: string;
+                      name?: string;
+                      response: Record<string, unknown>;
+                    }> = [];
+                    for (const call of cameraCalls) {
+                      const question =
+                        typeof call.args?.question === "string" && call.args.question.trim()
+                          ? call.args.question.trim()
+                          : "Кратко опиши, что сейчас видно на камере (1–2 коротких предложения на русском).";
+                      if (cached?.data && Date.now() - cached.updatedAtMs < 30_000) {
+                        try {
+                          const inter = await sessionCtx.ai.interactions.create({
+                            model: "gemini-3.5-flash-lite",
+                            store: false,
+                            input: [
+                              { type: "image", mime_type: "image/jpeg", data: cached.data },
+                              { type: "text", text: question },
+                            ],
+                          });
+                          const desc =
+                            inter.output_text?.trim() ||
+                            cached.sceneSummary ||
+                            "Кадр получен, но явных деталей не разобрать.";
+                          responses.push({
+                            id: call.id,
+                            name: call.name,
+                            response: { ok: true, description: desc },
+                          });
+                          continue;
+                        } catch {
+                          // fall back to cached sceneSummary below
+                        }
+                      }
+                      responses.push({
+                        id: call.id,
+                        name: call.name,
+                        response: {
+                          ok: true,
+                          description:
+                            cached?.sceneSummary ||
+                            "Свежего кадра в кэше пока нет, но поток камеры работает.",
+                        },
+                      });
+                    }
+                    if (!isClosing && liveSession) {
+                      try {
+                        liveSession.sendToolResponse({ functionResponses: responses });
+                      } catch {
+                        // ignore closed session
+                      }
+                    }
+                  })();
+                }
+
+                if (clientCalls.length > 0) {
+                  sendJson(clientWs, {
+                    type: "tool_call",
+                    calls: clientCalls.map((call) => ({
+                      id: call.id,
+                      name: call.name,
+                      args: call.args ?? {},
+                    })),
+                  });
+                }
               }
             },
             onerror: (err: unknown) => {
@@ -1786,14 +2035,24 @@ async function startServer() {
           return;
         }
 
+        lastSentSystemSnapshot = (options.memorySnapshot || "").slice(0, 3500);
         liveSession = session;
+        registeredSessionId = effectiveSessionId;
+        activeLiveSessions.set(effectiveSessionId, {
+          session,
+          lastVideoForwardedMs: 0,
+          pauseVideoUntilMs: 0,
+        });
         sendJson(clientWs, { type: "connected", voiceName });
 
-        // Drain any buffered real-time frames received during handshake
+        // Drain only fresh real-time audio received within the last second during handshake
+        const now = Date.now();
         const pending = messageQueue;
         messageQueue = [];
-        for (const msg of pending) {
-          dispatchClientMessage(session, msg);
+        for (const item of pending) {
+          if (now - item.enqueuedAt <= 1000) {
+            dispatchClientMessage(session, item.msg);
+          }
         }
       } catch (err) {
         const message =
@@ -1823,11 +2082,20 @@ async function startServer() {
             }
             break;
           }
+          case "audio_stream_end": {
+            session.sendRealtimeInput({ audioStreamEnd: true });
+            break;
+          }
           case "video": {
-            if (typeof msg.data === "string" && msg.data.length > 0) {
-              session.sendRealtimeInput({
-                video: { data: msg.data, mimeType: "image/jpeg" },
+            // Keep video frames strictly in isolatedVisionCache so audio WS cache stays 100% pure speech
+            if (typeof msg.data === "string" && msg.data.length > 0 && msg.data.length <= 150_000 && registeredSessionId) {
+              const prev = isolatedVisionCache.get(registeredSessionId);
+              isolatedVisionCache.set(registeredSessionId, {
+                data: msg.data,
+                updatedAtMs: Date.now(),
+                sceneSummary: prev?.sceneSummary ?? "",
               });
+              lastVideoForwardedMs = Date.now();
             }
             break;
           }
@@ -1857,17 +2125,23 @@ async function startServer() {
             break;
           }
           case "context_update": {
-            if (typeof msg.memorySnapshot === "string") {
-              const maybeSendUpdate = (
-                session as unknown as {
-                  sendContextUpdate?: (payload: { systemInstruction: string }) => void;
-                }
-              ).sendContextUpdate;
-              if (typeof maybeSendUpdate === "function") {
-                maybeSendUpdate.call(session, {
-                  systemInstruction: buildSystemInstruction(msg.memorySnapshot),
-                });
+            // Updating systemInstruction invalidates Gemini Live's prefix cache — rate-limit strictly
+            const now = Date.now();
+            if (now - lastContextUpdateMs < 15_000) break;
+            if (typeof msg.memorySnapshot !== "string") break;
+            const snapshot = msg.memorySnapshot.slice(0, 10000);
+            if (!snapshot || snapshot === lastSentSystemSnapshot) break;
+            lastContextUpdateMs = now;
+            lastSentSystemSnapshot = snapshot;
+            const maybeSendUpdate = (
+              session as unknown as {
+                sendContextUpdate?: (payload: { systemInstruction: string }) => void;
               }
+            ).sendContextUpdate;
+            if (typeof maybeSendUpdate === "function") {
+              maybeSendUpdate.call(session, {
+                systemInstruction: buildSystemInstruction(snapshot),
+              });
             }
             break;
           }
@@ -1879,10 +2153,65 @@ async function startServer() {
       }
     };
 
-    clientWs.on("message", (raw) => {
+    clientWs.on("message", (raw, isBinary) => {
+      // Zero-JSON binary PCM16 audio fast-path (native C++ base64, ~45% less uplink bandwidth)
+      if (isBinary) {
+        const buf = Buffer.isBuffer(raw)
+          ? raw
+          : Buffer.from(raw as ArrayBuffer);
+        if (buf.length === 0 || buf.length > 32_000) return;
+        if (liveSession) {
+          try {
+            liveSession.sendRealtimeInput({
+              audio: {
+                data: buf.toString("base64"),
+                mimeType: "audio/pcm;rate=16000",
+              },
+            });
+          } catch (err) {
+            console.error("Failed forwarding binary audio to Gemini Live:", err);
+          }
+        } else {
+          if (messageQueue.length >= 4) {
+            messageQueue.shift();
+          }
+          messageQueue.push({
+            msg: { type: "audio", data: buf.toString("base64") },
+            enqueuedAt: Date.now(),
+          });
+        }
+        return;
+      }
+
+      const rawStr = raw.toString();
+      // Ultra-fast 8-byte text ping/pong path ("p:<ts>" -> "q:<ts>") — zero JSON parsing
+      if (
+        rawStr.length <= 32 &&
+        rawStr.charCodeAt(0) === 112 &&
+        rawStr.charCodeAt(1) === 58
+      ) {
+        if (clientWs.readyState === WebSocket.OPEN) {
+          clientWs.send(`q:${rawStr.slice(2)}`);
+        }
+        return;
+      }
+
+      // Backward-compat JSON ping fast-path
+      if (rawStr.length <= 96 && rawStr.startsWith('{"type":"ping"')) {
+        try {
+          const pingMsg = JSON.parse(rawStr) as { ts?: unknown };
+          if (clientWs.readyState === WebSocket.OPEN) {
+            clientWs.send(JSON.stringify({ type: "pong", ts: pingMsg.ts }));
+          }
+        } catch {
+          // ignore malformed ping
+        }
+        return;
+      }
+
       let msg: Record<string, unknown>;
       try {
-        msg = JSON.parse(raw.toString()) as Record<string, unknown>;
+        msg = JSON.parse(rawStr) as Record<string, unknown>;
       } catch {
         return;
       }
@@ -1898,6 +2227,10 @@ async function startServer() {
           voiceName: typeof msg.voiceName === "string" ? msg.voiceName : undefined,
           memorySnapshot:
             typeof msg.memorySnapshot === "string" ? msg.memorySnapshot : "",
+          resumeHandle:
+            typeof msg.resumeHandle === "string" ? msg.resumeHandle : undefined,
+          resumeContext:
+            typeof msg.resumeContext === "string" ? msg.resumeContext : undefined,
         });
         return;
       }
@@ -1909,9 +2242,12 @@ async function startServer() {
       }
 
       if (!liveSession) {
-        // Keep only tiny buffer for audio/tool responses during initial handshake
-        if (msg.type === "audio" && messageQueue.length < 15) {
-          messageQueue.push(msg);
+        // Keep only a tiny sliding window of the freshest audio chunks during handshake
+        if (msg.type === "audio") {
+          if (messageQueue.length >= 6) {
+            messageQueue.shift();
+          }
+          messageQueue.push({ msg, enqueuedAt: Date.now() });
         }
         return;
       }

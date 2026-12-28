@@ -6,6 +6,7 @@ import {
   type User,
 } from "firebase/auth";
 import {
+  Bluetooth,
   Glasses,
   MapPin,
   Maximize,
@@ -15,6 +16,7 @@ import {
   Radar,
   Radio,
   ScanEye,
+  Search,
   SlidersHorizontal,
   Square,
   SwitchCamera,
@@ -48,11 +50,13 @@ import {
 import { loadSettings, saveSettings } from "./lib/settingsStore";
 import { useCameraStream } from "./hooks/useCameraStream";
 import { useLiveAssistant, type LiveToolCall } from "./hooks/useLiveAssistant";
+import { useLiveVideoChannel } from "./hooks/useLiveVideoChannel";
 import { useSpatialVision } from "./hooks/useSpatialVision";
 import {
   describeRelativeDirection,
   useMultiDeviceMesh,
 } from "./hooks/useMultiDeviceMesh";
+import { useBluetoothDevices } from "./hooks/useBluetoothDevices";
 import { HudOverlay } from "./components/HudOverlay";
 import { EdgeRadarOverlay } from "./components/EdgeRadarOverlay";
 import { VideoPane } from "./components/VideoPane";
@@ -62,7 +66,10 @@ import {
 } from "./components/SpatialLabelsLayer";
 import { MemoryDrawer } from "./components/MemoryDrawer";
 import { MeshHubDrawer } from "./components/MeshHubDrawer";
+import { BluetoothDrawer } from "./components/BluetoothDrawer";
 import { OpticsPanel } from "./components/OpticsPanel";
+import { VoiceSearchModal } from "./components/VoiceSearchModal";
+import { DeductivePredictionOverlay } from "./components/DeductivePredictionOverlay";
 import { DraggableRemoteVideoWindow } from "./components/DraggableRemoteVideoWindow";
 import { RemoteStreamLabelsOverlay } from "./components/RemoteStreamLabelsOverlay";
 import { RemoteVideoView } from "./components/RemoteVideoView";
@@ -205,6 +212,8 @@ export default function App() {
   const [memoryOpen, setMemoryOpen] = useState(false);
   const [opticsOpen, setOpticsOpen] = useState(false);
   const [meshHubOpen, setMeshHubOpen] = useState(false);
+  const [bluetoothOpen, setBluetoothOpen] = useState(false);
+  const [voiceSearchOpen, setVoiceSearchOpen] = useState(false);
   const [pipNodeId, setPipNodeId] = useState<string | null>(null);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [isLandscape, setIsLandscape] = useState<boolean>(() => {
@@ -551,11 +560,20 @@ export default function App() {
   );
 
   const fusedContextRef = useRef("");
+  const bluetoothContextRef = useRef("");
+
+  const bluetooth = useBluetoothDevices({ onNotice: pushNotice });
+
+  useEffect(() => {
+    bluetoothContextRef.current = bluetooth.spatialContextSummary;
+  }, [bluetooth.spatialContextSummary]);
 
   const getMemorySnapshot = useCallback(() => {
     const base = buildMemorySnapshot(peopleRef.current, memoriesRef.current);
-    const ext = fusedContextRef.current;
-    return ext ? `${base}\n\n${ext}` : base;
+    const parts = [base];
+    if (fusedContextRef.current) parts.push(fusedContextRef.current);
+    if (bluetoothContextRef.current) parts.push(bluetoothContextRef.current);
+    return parts.join("\n\n");
   }, []);
 
   // Execute live function calls from Gemini Live model against memory store
@@ -1206,8 +1224,10 @@ export default function App() {
     viewerBearingRef.current = mesh.effectiveViewerBearingDeg;
 
     const activeIds = new Set(mesh.externalNodes.map((n) => n.nodeId));
-    for (const cachedId of extImageCacheRef.current.keys()) {
+    for (const [cachedId, cachedEntry] of extImageCacheRef.current.entries()) {
       if (!activeIds.has(cachedId)) {
+        cachedEntry.img.onload = null;
+        cachedEntry.img.src = "";
         extImageCacheRef.current.delete(cachedId);
       }
     }
@@ -1216,6 +1236,11 @@ export default function App() {
       if (!node.previewJpg) continue;
       const existing = extImageCacheRef.current.get(node.nodeId);
       if (existing && existing.url === node.previewJpg) continue;
+
+      if (existing) {
+        existing.img.onload = null;
+        existing.img.src = "";
+      }
 
       const img = new Image();
       const entry = { url: node.previewJpg, img, ready: false };
@@ -1227,6 +1252,29 @@ export default function App() {
       extImageCacheRef.current.set(node.nodeId, entry);
     }
   }, [mesh.externalNodes, mesh.effectiveViewerBearingDeg]);
+
+  // Continuous memory & image/canvas cache cleanup every 20s
+  useEffect(() => {
+    const timerId = window.setInterval(() => {
+      const activeIds = new Set(externalNodesRef.current.map((n) => n.nodeId));
+      for (const [cachedId, cachedEntry] of extImageCacheRef.current.entries()) {
+        if (!activeIds.has(cachedId)) {
+          cachedEntry.img.onload = null;
+          cachedEntry.img.src = "";
+          extImageCacheRef.current.delete(cachedId);
+        }
+      }
+      if (activeIds.size === 0 && aiCompositeCanvasRef.current) {
+        aiCompositeCanvasRef.current.width = 0;
+        aiCompositeCanvasRef.current.height = 0;
+        aiCompositeCanvasRef.current = null;
+        aiCompositeCtxRef.current = null;
+      }
+    }, 20_000);
+    return () => {
+      window.clearInterval(timerId);
+    };
+  }, []);
 
   useEffect(() => {
     if (pipNodeId && !mesh.externalNodes.some((n) => n.nodeId === pipNodeId)) {
@@ -1451,7 +1499,7 @@ export default function App() {
       .slice(0, 3);
 
     if (readyExt.length === 0) {
-      return captureFrame();
+      return captureFrame({ maxDim: 256, quality: 0.34 });
     }
 
     const t0 = performance.now();
@@ -1464,12 +1512,12 @@ export default function App() {
     }
     const canvas = aiCompositeCanvasRef.current;
     const ctx = aiCompositeCtxRef.current;
-    if (!ctx) return captureFrame();
+    if (!ctx) return captureFrame({ maxDim: 256, quality: 0.34 });
 
-    const mainW = 360;
-    const mainH = 202;
-    const stripHeaderH = 15;
-    const stripTileH = 74;
+    const mainW = 288;
+    const mainH = 162;
+    const stripHeaderH = 14;
+    const stripTileH = 58;
     const totalH = mainH + stripHeaderH + stripTileH;
 
     if (canvas.width !== mainW || canvas.height !== totalH) {
@@ -1486,8 +1534,8 @@ export default function App() {
       ctx.fillStyle = "#18181b";
       ctx.fillRect(0, 0, mainW, mainH);
       ctx.fillStyle = "#a1a1aa";
-      ctx.font = "bold 12px monospace";
-      ctx.fillText("ОСНОВНАЯ КАМЕРА НЕДОСТУПНА", 14, mainH / 2);
+      ctx.font = "bold 11px monospace";
+      ctx.fillText("ОСНОВНАЯ КАМЕРА НЕДОСТУПНА", 12, mainH / 2);
     }
 
     // Bottom strip: live external cameras with directional labels
@@ -1502,11 +1550,11 @@ export default function App() {
       ctx.fillStyle = "#050507";
       ctx.fillRect(x, mainH, w, stripHeaderH);
       ctx.fillStyle = "#34d399";
-      ctx.font = "bold 9px monospace";
+      ctx.font = "bold 8px monospace";
       ctx.fillText(
-        `ВНЕШ: ${node.name} (${dir})`.slice(0, cols === 1 ? 38 : cols === 2 ? 22 : 14),
+        `ВНЕШ: ${node.name} (${dir})`.slice(0, cols === 1 ? 34 : cols === 2 ? 19 : 12),
         x + 4,
-        mainH + 11
+        mainH + 10
       );
       const cached = extImageCacheRef.current.get(node.nodeId);
       if (cached?.ready) {
@@ -1519,9 +1567,9 @@ export default function App() {
     });
 
     lastAiExtRevRef.current = extRevRef.current;
-    const dataUrl = canvas.toDataURL("image/jpeg", 0.46);
+    const dataUrl = canvas.toDataURL("image/jpeg", 0.34);
     const comma = dataUrl.indexOf(",");
-    if (comma < 0) return captureFrame();
+    if (comma < 0) return captureFrame({ maxDim: 256, quality: 0.34 });
     const data = dataUrl.slice(comma + 1);
     const encodeMs = Math.max(0.1, Number((performance.now() - t0).toFixed(1)));
     const kb = Number(((data.length * 0.75) / 1024).toFixed(1));
@@ -1539,6 +1587,23 @@ export default function App() {
     autoGreeting: settings.autoGreeting,
     cameraFps,
     getMemorySnapshot,
+    onToolCalls: handleToolCalls,
+    audioInputDeviceId: settings.bluetoothAudioInputId,
+    audioOutputDeviceId: settings.bluetoothAudioOutputId,
+    onSaveResetContext: (summary) => {
+      if (!summary.trim()) return;
+      void upsertMemory({
+        title: "Контекст перед сбросом",
+        content: summary.trim(),
+        category: "note",
+      });
+    },
+    onErrorNotice: (msg) => pushNotice(msg, "error"),
+  });
+
+  // Dedicated isolated video channel (separate HTTP pipe + idle scheduling, never touches /live speech WS)
+  const liveVideo = useLiveVideoChannel({
+    enabled: live.state === "listening" || live.state === "speaking",
     captureFrame: captureAiFrame,
     shouldSendFrame: () => {
       if (meshShareToAiRef.current && extRevRef.current !== lastAiExtRevRef.current) {
@@ -1552,13 +1617,25 @@ export default function App() {
         change.hotRatio >= 0.015
       );
     },
-    onToolCalls: handleToolCalls,
-    onErrorNotice: (msg) => pushNotice(msg, "error"),
+    isSpeechBusy: live.isSpeechBusy,
+    getPingMs: live.getPingMs,
   });
 
+  const liveMetrics = useMemo(
+    () => ({
+      ...live.metrics,
+      aiFps: liveVideo.videoMetrics.aiFps,
+      frameWidth: liveVideo.videoMetrics.frameWidth,
+      frameHeight: liveVideo.videoMetrics.frameHeight,
+      frameKb: liveVideo.videoMetrics.frameKb,
+      encodeMs: liveVideo.videoMetrics.encodeMs,
+    }),
+    [live.metrics, liveVideo.videoMetrics]
+  );
+
   useEffect(() => {
-    sendDirectVideoFrameRef.current = live.sendDirectVideoFrame;
-  }, [live.sendDirectVideoFrame]);
+    sendDirectVideoFrameRef.current = liveVideo.sendExternalFrame;
+  }, [liveVideo.sendExternalFrame]);
   useEffect(() => {
     sendTextPromptRef.current = live.sendTextPrompt;
   }, [live.sendTextPrompt]);
@@ -1571,14 +1648,22 @@ export default function App() {
     ? `Привет, ${userFirstName}. Я Око — вижу камеру и готов отвечать без задержек.`
     : "Привет. Я Око — вижу камеру и готов отвечать без задержек.";
 
-  // Push updated memory & external-camera context into active live session
+  // Push updated memory, external-camera & Bluetooth sensor context into active live session
   useEffect(() => {
     if (live.state === "listening" || live.state === "speaking") {
-      const base = buildMemorySnapshot(people, memories);
-      const ext = mesh.fusedContextSummary;
-      live.sendContextUpdate(ext ? `${base}\n\n${ext}` : base);
+      const parts = [buildMemorySnapshot(people, memories)];
+      if (mesh.fusedContextSummary) parts.push(mesh.fusedContextSummary);
+      if (bluetooth.spatialContextSummary) parts.push(bluetooth.spatialContextSummary);
+      live.sendContextUpdate(parts.join("\n\n"));
     }
-  }, [people, memories, mesh.fusedContextSummary, live.state, live.sendContextUpdate]);
+  }, [
+    people,
+    memories,
+    mesh.fusedContextSummary,
+    bluetooth.spatialContextSummary,
+    live.state,
+    live.sendContextUpdate,
+  ]);
 
   // Keep phone screen awake while live, Cardboard, or Full Immersion mode is active
   useEffect(() => {
@@ -1920,7 +2005,7 @@ export default function App() {
 
   // Double-tap screen in Cardboard/Immersion mode toggles live voice; single tap enters pending fullscreen & reveals controls
   const handleViewportClick = useCallback(() => {
-    if (memoryOpen || opticsOpen || meshHubOpen) return;
+    if (memoryOpen || opticsOpen || meshHubOpen || bluetoothOpen) return;
     if (awaitingFsTap || (settings.cardboardMode && isLandscape && !isFullscreen)) {
       void requestMobileFullscreen().then((ok) => {
         if (ok) autoFullscreenRef.current = true;
@@ -1948,6 +2033,7 @@ export default function App() {
     }
   }, [
     awaitingFsTap,
+    bluetoothOpen,
     effectiveImmersion,
     handleToggleLive,
     isFullscreen,
@@ -2046,7 +2132,7 @@ export default function App() {
               audioLevel={live.audioLevel}
               waveformSamplesRef={live.waveformSamplesRef}
               transcripts={live.transcripts}
-              metrics={live.metrics}
+              metrics={liveMetrics}
               peopleCount={people.length}
               memoriesCount={memories.length}
               notices={notices}
@@ -2066,7 +2152,11 @@ export default function App() {
               meshNodesCount={mesh.externalNodes.length}
               meshConnected={mesh.connected}
               meshNodes={mesh.externalNodes}
+              bluetoothCount={bluetooth.connectedCount}
+              bluetoothReadingText={bluetooth.hudReadingText}
+              bluetoothAlert={bluetooth.hasObstacleAlert}
               onOpenMesh={() => setMeshHubOpen(true)}
+              onOpenBluetooth={() => setBluetoothOpen(true)}
               onSelectMeshNode={handleSelectMeshNode}
             />
             <EdgeRadarOverlay
@@ -2194,7 +2284,7 @@ export default function App() {
               audioLevel={live.audioLevel}
               waveformSamplesRef={live.waveformSamplesRef}
               transcripts={live.transcripts}
-              metrics={live.metrics}
+              metrics={liveMetrics}
               peopleCount={people.length}
               memoriesCount={memories.length}
               notices={notices}
@@ -2214,7 +2304,11 @@ export default function App() {
               meshNodesCount={mesh.externalNodes.length}
               meshConnected={mesh.connected}
               meshNodes={mesh.externalNodes}
+              bluetoothCount={bluetooth.connectedCount}
+              bluetoothReadingText={bluetooth.hudReadingText}
+              bluetoothAlert={bluetooth.hasObstacleAlert}
               onOpenMesh={() => setMeshHubOpen(true)}
+              onOpenBluetooth={() => setBluetoothOpen(true)}
               onSelectMeshNode={handleSelectMeshNode}
             />
             <EdgeRadarOverlay
@@ -2332,7 +2426,7 @@ export default function App() {
             audioLevel={live.audioLevel}
             waveformSamplesRef={live.waveformSamplesRef}
             transcripts={live.transcripts}
-            metrics={live.metrics}
+            metrics={liveMetrics}
             peopleCount={people.length}
             memoriesCount={memories.length}
             notices={notices}
@@ -2352,8 +2446,12 @@ export default function App() {
             meshNodesCount={mesh.externalNodes.length}
             meshConnected={mesh.connected}
             meshNodes={mesh.externalNodes}
+            bluetoothCount={bluetooth.connectedCount}
+            bluetoothReadingText={bluetooth.hudReadingText}
+            bluetoothAlert={bluetooth.hasObstacleAlert}
             onOpenMemory={() => setMemoryOpen(true)}
             onOpenMesh={() => setMeshHubOpen(true)}
+            onOpenBluetooth={() => setBluetoothOpen(true)}
             onSelectMeshNode={handleSelectMeshNode}
           />
           <EdgeRadarOverlay
@@ -2511,6 +2609,22 @@ export default function App() {
 
           <button
             type="button"
+            onClick={() => setBluetoothOpen(true)}
+            className={`min-w-[40px] min-h-[40px] flex items-center justify-center transition-opacity hud-icon-ink cursor-pointer ${
+              bluetooth.hasObstacleAlert
+                ? "text-amber-900 hud-live-pulse"
+                : bluetooth.connectedCount > 0
+                  ? "text-emerald-950"
+                  : "text-zinc-900/65 hover:opacity-90"
+            }`}
+            aria-label="Bluetooth-устройства и сенсоры"
+            title={`Bluetooth-устройства и сенсоры (${bluetooth.connectedCount})`}
+          >
+            <Bluetooth className="w-4 h-4" />
+          </button>
+
+          <button
+            type="button"
             onClick={() => void handleToggleCardboard()}
             className={`min-w-[40px] min-h-[40px] flex items-center justify-center transition-opacity hud-icon-ink cursor-pointer ${
               settings.cardboardMode
@@ -2561,6 +2675,16 @@ export default function App() {
 
           <button
             type="button"
+            onClick={() => setVoiceSearchOpen(true)}
+            className="min-w-[40px] min-h-[40px] flex items-center justify-center text-zinc-950 hover:opacity-75 transition-opacity hud-icon-ink cursor-pointer"
+            aria-label="Голосовой поиск по памяти и камерам"
+            title="Голосовой поиск"
+          >
+            <Search className="w-4 h-4" />
+          </button>
+
+          <button
+            type="button"
             onClick={() => setMemoryOpen(true)}
             className="min-w-[40px] min-h-[40px] flex items-center justify-center text-zinc-950 hover:opacity-75 transition-opacity hud-icon-ink cursor-pointer"
             aria-label="Память людей и фактов"
@@ -2577,7 +2701,8 @@ export default function App() {
         !settings.immersionMode &&
         !memoryOpen &&
         !opticsOpen &&
-        !meshHubOpen && (
+        !meshHubOpen &&
+        !bluetoothOpen && (
         <div
           className="pointer-events-none fixed inset-x-0 bottom-12 z-20 flex justify-center"
         >
@@ -2600,7 +2725,8 @@ export default function App() {
         !effectiveImmersion &&
         !memoryOpen &&
         !opticsOpen &&
-        !meshHubOpen && (
+        !meshHubOpen &&
+        !bluetoothOpen && (
         <div className="pointer-events-none fixed inset-x-0 bottom-10 z-20 flex justify-center">
           <span className="font-mono text-[9px] font-semibold tracking-wider text-zinc-950 hud-label-ink">
             {isLandscape ? "двойной тап — эфир" : "поверните телефон горизонтально"}
@@ -2670,6 +2796,56 @@ export default function App() {
         onSendSpatialPing={mesh.sendSpatialPing}
         onRequestStream={mesh.requestPeerStream}
         onClose={() => setMeshHubOpen(false)}
+      />
+
+      {/* Voice & Text Search Modal across memories, people, and device streams */}
+      <VoiceSearchModal
+        isOpen={voiceSearchOpen}
+        onClose={() => setVoiceSearchOpen(false)}
+        people={people}
+        memories={memories}
+        meshNodes={mesh.externalNodes}
+        sceneDescription={spatial.sceneDescription}
+        onSelectNode={(node) => {
+          if (
+            pipNodeId !== node.nodeId &&
+            !node.nodeId.endsWith("_cam2") &&
+            !mesh.remoteStreams.has(node.nodeId)
+          ) {
+            mesh.requestPeerStream(node.nodeId);
+          }
+          setPipNodeId((prev) => (prev === node.nodeId ? null : node.nodeId));
+        }}
+        onNotice={pushNotice}
+      />
+
+      {/* Bluetooth Devices & Spatial Sensors Drawer */}
+      <BluetoothDrawer
+        isOpen={bluetoothOpen}
+        isBleSupported={bluetooth.isBleSupported}
+        devices={bluetooth.devices}
+        isScanning={bluetooth.isScanning}
+        lastError={bluetooth.lastError}
+        audioInputs={bluetooth.audioInputs}
+        audioOutputs={bluetooth.audioOutputs}
+        selectedAudioInputId={settings.bluetoothAudioInputId || ""}
+        selectedAudioOutputId={settings.bluetoothAudioOutputId || ""}
+        spatialContextSummary={bluetooth.spatialContextSummary}
+        onConnectBle={() => void bluetooth.connectBluetoothDevice()}
+        onReconnectBle={(id) => void bluetooth.reconnectDevice(id)}
+        onDisconnectBle={bluetooth.disconnectDevice}
+        onSendUart={bluetooth.sendUartCommand}
+        onSelectAudioInput={(id) => updateSettings({ bluetoothAudioInputId: id })}
+        onSelectAudioOutput={(id) => updateSettings({ bluetoothAudioOutputId: id })}
+        onRefreshAudio={() => void bluetooth.refreshAudioDevices()}
+        onClose={() => setBluetoothOpen(false)}
+      />
+
+      {/* Experimental deductive prediction layer */}
+      <DeductivePredictionOverlay
+        sceneDescription={spatial.sceneDescription}
+        entities={[]}
+        enabled={settings.showSpatialLabels}
       />
     </div>
   );

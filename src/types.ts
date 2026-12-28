@@ -150,6 +150,8 @@ export interface AssistantSettings {
   meshSharePreview: boolean;
   meshShareToAi: boolean;
   secondaryDeviceId: string;
+  bluetoothAudioInputId?: string;
+  bluetoothAudioOutputId?: string;
 }
 
 export type RemoteOpticsPatch = Partial<
@@ -194,3 +196,36 @@ export interface SpatialPingEvent {
   createdAt: number;
 }
 
+export interface BluetoothTelemetryData {
+  batteryPct: number | null;
+  manufacturer: string | null;
+  model: string | null;
+  heartRateBpm: number | null;
+  temperatureC: number | null;
+  humidityPct: number | null;
+  pressureHpa: number | null;
+  distanceM: number | null;
+  headingDeg: number | null;
+  pitchDeg: number | null;
+  rollDeg: number | null;
+  obstacleAlert: boolean;
+  lastUartText: string | null;
+  updatedAtMs: number;
+}
+
+export interface ConnectedBluetoothDevice {
+  id: string;
+  name: string;
+  status: "connecting" | "connected" | "reconnecting" | "disconnected";
+  services: string[];
+  hasUartWrite: boolean;
+  hasUartNotify: boolean;
+  telemetry: BluetoothTelemetryData;
+  error?: string | null;
+}
+
+export interface AudioDeviceOption {
+  deviceId: string;
+  label: string;
+  kind: "audioinput" | "audiooutput";
+}

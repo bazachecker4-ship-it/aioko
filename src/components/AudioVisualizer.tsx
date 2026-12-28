@@ -8,6 +8,10 @@ interface AudioVisualizerProps {
   compact?: boolean;
 }
 
+/**
+ * High-contrast real-time waveform visualizer designed to stay clearly readable
+ * over both dark night rooms and bright daylight video feeds.
+ */
 export function AudioVisualizer({
   samplesRef,
   state,
@@ -32,8 +36,8 @@ export function AudioVisualizer({
     const ctx = canvas.getContext("2d");
     if (!ctx) return;
 
-    const width = compact ? 76 : 124;
-    const height = compact ? 16 : 22;
+    const width = compact ? 86 : 144;
+    const height = compact ? 18 : 26;
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
     canvas.width = width * dpr;
     canvas.height = height * dpr;
@@ -56,48 +60,87 @@ export function AudioVisualizer({
       const step = Math.max(1, Math.floor(samples.length / barCount));
       const gap = width / barCount;
 
+      let fillColor = "rgba(148, 163, 184, 0.5)";
+      let glowColor = "rgba(15, 23, 42, 0.7)";
       if (currentState === "speaking") {
-        ctx.strokeStyle = "rgba(5, 5, 7, 0.96)";
+        fillColor = "#f8fafc";
+        glowColor = "rgba(56, 189, 248, 0.65)";
       } else if (currentState === "listening" && !muted) {
-        ctx.strokeStyle = "rgba(6, 78, 59, 0.94)";
+        fillColor = "#34d399";
+        glowColor = "rgba(16, 185, 129, 0.55)";
       } else if (currentState === "connecting") {
-        ctx.strokeStyle = "rgba(24, 24, 27, 0.72)";
-      } else {
-        ctx.strokeStyle = "rgba(24, 24, 27, 0.45)";
+        fillColor = "#fbbf24";
+        glowColor = "rgba(245, 158, 11, 0.45)";
+      } else if (currentState === "error") {
+        fillColor = "#fb7185";
+        glowColor = "rgba(244, 63, 94, 0.45)";
       }
 
-      ctx.lineWidth = compact ? 1.1 : 1.3;
-      ctx.lineCap = "round";
-      ctx.beginPath();
+      // Compute peak energy across buffer for adaptive visual sensitivity
+      let framePeak = 0;
+      if (active && samples.length > 0) {
+        for (let k = 0; k < samples.length; k += 4) {
+          const abs = Math.abs(samples[k]);
+          if (abs > framePeak) framePeak = abs;
+        }
+      }
+      const gain = framePeak > 0.005 ? Math.min(18, Math.max(5.5, 0.85 / framePeak)) : 6;
 
-      const t = performance.now() * 0.004;
+      ctx.lineCap = "round";
+      const t = performance.now() * 0.005;
+
+      // Update smoothed bar amplitudes first
       for (let i = 0; i < barCount; i++) {
         let energy = 0;
         if (active && samples.length > 0) {
           let sum = 0;
           const start = i * step;
-          for (let j = 0; j < step && start + j < samples.length; j++) {
-            const v = samples[start + j];
+          const end = Math.min(samples.length, start + step);
+          const count = Math.max(1, end - start);
+          for (let j = start; j < end; j++) {
+            const v = samples[j];
             sum += v * v;
           }
-          energy = Math.min(1, Math.sqrt(sum / step) * 4.2);
+          energy = Math.min(1, Math.sqrt(sum / count) * gain);
         } else if (currentState === "connecting") {
-          energy = 0.16 + 0.14 * Math.sin(t + i * 0.45);
+          energy = 0.2 + 0.22 * (0.5 + 0.5 * Math.sin(t + i * 0.42));
+        } else if (currentState === "listening" && muted) {
+          energy = 0.08;
         }
 
-        // Taper edges softly so the waveform reads cleanly in AR space
         const norm = (i / (barCount - 1)) * 2 - 1;
-        const envelope = Math.max(0.18, 1 - norm * norm * 0.72);
-        const target = Math.max(0.08, energy * envelope);
-        smoothBars[i] += (target - smoothBars[i]) * (target > smoothBars[i] ? 0.55 : 0.22);
+        const envelope = Math.max(0.24, 1 - norm * norm * 0.65);
+        const target = Math.max(active ? 0.12 : 0.08, energy * envelope);
+        smoothBars[i] += (target - smoothBars[i]) * (target > smoothBars[i] ? 0.62 : 0.2);
+      }
 
-        const barHalf = Math.max(0.8, smoothBars[i] * (midY - 2));
+      // Subtle dark backing pass for crisp edge separation on bright backgrounds
+      ctx.strokeStyle = "rgba(0, 0, 0, 0.55)";
+      ctx.lineWidth = compact ? 3.2 : 4;
+      ctx.beginPath();
+      for (let i = 0; i < barCount; i++) {
+        const barHalf = Math.max(1.2, smoothBars[i] * (midY - 2));
         const x = i * gap + gap * 0.5;
         ctx.moveTo(x, midY - barHalf);
         ctx.lineTo(x, midY + barHalf);
       }
-
       ctx.stroke();
+
+      // Primary luminous waveform bars
+      ctx.strokeStyle = fillColor;
+      ctx.shadowColor = glowColor;
+      ctx.shadowBlur = active ? 6 : 0;
+      ctx.lineWidth = compact ? 1.8 : 2.3;
+      ctx.beginPath();
+      for (let i = 0; i < barCount; i++) {
+        const barHalf = Math.max(1.2, smoothBars[i] * (midY - 2));
+        const x = i * gap + gap * 0.5;
+        ctx.moveTo(x, midY - barHalf);
+        ctx.lineTo(x, midY + barHalf);
+      }
+      ctx.stroke();
+      ctx.shadowBlur = 0;
+
       rafId = window.requestAnimationFrame(draw);
     };
 
@@ -110,8 +153,8 @@ export function AudioVisualizer({
   return (
     <canvas
       ref={canvasRef}
-      style={{ width: compact ? 76 : 124, height: compact ? 16 : 22 }}
-      className="hud-icon block"
+      style={{ width: compact ? 86 : 144, height: compact ? 18 : 26 }}
+      className="block shrink-0"
       aria-label="Визуализация аудиопотока"
     />
   );
