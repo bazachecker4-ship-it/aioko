@@ -1,0 +1,6 @@
+{
+  "name": "Око — Пространственный Лайв-Помощник",
+  "description": "Пространственный ИИ-помощник реального времени с камерой, голосом без задержек, памятью людей и фактов и поддержкой режима Cardboard.",
+  "requestFramePermissions": ["camera", "microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

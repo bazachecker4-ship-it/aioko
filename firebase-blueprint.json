@@ -1,0 +1,150 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Minimal non-PII profile record for an authenticated assistant user.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID matching the document ID."
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "Display name shown inside the memory drawer."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of profile creation."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of last profile update."
+        }
+      },
+      "required": ["uid", "displayName", "createdAt", "updatedAt"]
+    },
+    "PersonMemory": {
+      "title": "PersonMemory",
+      "description": "A remembered person with role, visual cues, and contextual notes.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Document identifier matching the Firestore doc ID."
+        },
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the owner."
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100,
+          "description": "Name or nickname of the person."
+        },
+        "role": {
+          "type": "string",
+          "maxLength": 120,
+          "description": "Relationship or role (e.g., colleague, friend, client)."
+        },
+        "appearance": {
+          "type": "string",
+          "maxLength": 400,
+          "description": "Visual cues that help recognize the person on camera."
+        },
+        "notes": {
+          "type": "string",
+          "maxLength": 1200,
+          "description": "Remembered facts, preferences, or conversation context."
+        },
+        "tags": {
+          "type": "array",
+          "description": "Up to 8 short string labels."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the person was first remembered."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the person record was last updated."
+        }
+      },
+      "required": ["id", "ownerId", "name", "role", "appearance", "notes", "tags", "createdAt", "updatedAt"]
+    },
+    "FactMemory": {
+      "title": "FactMemory",
+      "description": "A remembered fact, location, task, or general note captured in live vision/voice sessions.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Document identifier matching the Firestore doc ID."
+        },
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the owner."
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 140,
+          "description": "Short label for the remembered fact."
+        },
+        "content": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1200,
+          "description": "Detailed content or value to recall later."
+        },
+        "category": {
+          "type": "string",
+          "enum": ["fact", "note", "location", "task"],
+          "description": "Memory category."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the memory was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the memory was last updated."
+        }
+      },
+      "required": ["id", "ownerId", "title", "content", "category", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Owner-isolated user profile document."
+    },
+    "/users/{userId}/people/{personId}": {
+      "schema": { "$ref": "#/entities/PersonMemory" },
+      "description": "Owner-isolated collection of remembered people and visual cues."
+    },
+    "/users/{userId}/memories/{memoryId}": {
+      "schema": { "$ref": "#/entities/FactMemory" },
+      "description": "Owner-isolated collection of remembered facts, locations, tasks, and notes."
+    }
+  }
+}
