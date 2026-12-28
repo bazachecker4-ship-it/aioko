@@ -5,6 +5,7 @@ import {
   float32ToPcm16Base64,
   pcm16Base64ToFloat32,
 } from "../lib/audioUtils";
+import { getTabSessionId } from "../lib/sessionIdentity";
 import type { CapturedFrame } from "./useCameraStream";
 import type {
   LiveConnectionState,
@@ -399,8 +400,11 @@ export function useLiveAssistant({
         outputCtx.resume().catch(() => {}),
       ]);
 
+      const sessionId = getTabSessionId();
       const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
-      const ws = new WebSocket(`${protocol}//${window.location.host}/live`);
+      const ws = new WebSocket(
+        `${protocol}//${window.location.host}/live?sessionId=${encodeURIComponent(sessionId)}`
+      );
       wsRef.current = ws;
 
       const sendPing = () => {
@@ -413,6 +417,7 @@ export function useLiveAssistant({
         ws.send(
           JSON.stringify({
             type: "start",
+            sessionId,
             voiceName: voiceNameRef.current,
             memorySnapshot: getMemorySnapshotRef.current(),
           })
@@ -662,6 +667,20 @@ export function useLiveAssistant({
     }
   }, []);
 
+  const sendDirectVideoFrame = useCallback((base64Jpeg: string) => {
+    if (!base64Jpeg) return;
+    if (wsRef.current?.readyState === WebSocket.OPEN) {
+      wsRef.current.send(JSON.stringify({ type: "video", data: base64Jpeg }));
+    }
+  }, []);
+
+  const sendTextPrompt = useCallback((text: string): boolean => {
+    const clean = text.trim();
+    if (!clean || wsRef.current?.readyState !== WebSocket.OPEN) return false;
+    wsRef.current.send(JSON.stringify({ type: "text", text: clean }));
+    return true;
+  }, []);
+
   const toggleMute = useCallback(() => {
     setIsMuted((prev) => !prev);
   }, []);
@@ -683,5 +702,7 @@ export function useLiveAssistant({
     stop,
     toggleMute,
     sendContextUpdate,
+    sendDirectVideoFrame,
+    sendTextPrompt,
   };
 }

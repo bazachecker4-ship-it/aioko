@@ -76,8 +76,50 @@ export interface SpatialPin {
   audioUrl?: string;
 }
 
+export type MeshNodeRole = "viewer" | "sensor";
+
+export interface RemoteTrackedEntity {
+  label: string;
+  kind: "person" | "action" | "object";
+  distance?: string;
+  action?: string;
+  matchedName?: string;
+  cx?: number;
+  cy?: number;
+  w?: number;
+  h?: number;
+}
+
+export interface MeshNodeTelemetry {
+  nodeId: string;
+  roomId: string;
+  name: string;
+  role: MeshNodeRole;
+  /** Angle in degrees (-180..180) relative to primary room forward vector */
+  bearingDeg: number;
+  scene: string;
+  entities: RemoteTrackedEntity[];
+  facesCount: number;
+  batteryPct: number | null;
+  charging: boolean | null;
+  online: boolean;
+  hasSecondaryCam: boolean;
+  previewJpg?: string;
+  updatedAtMs: number;
+  p2pStatus?: "connecting" | "open" | "closed";
+  p2pLatencyMs?: number | null;
+}
+
+export interface CameraDeviceOption {
+  deviceId: string;
+  label: string;
+}
+
 export interface AssistantSettings {
   cardboardMode: boolean;
+  immersionMode: boolean;
+  cardboardEyeGapPx: number;
+  cardboardImmersion: number;
   eyeSeparationPx: number;
   hudConvergencePx: number;
   lensZoom: number;
@@ -87,6 +129,7 @@ export interface AssistantSettings {
   showReticle: boolean;
   showSubtitles: boolean;
   showMetrics: boolean;
+  showEdgeRadar: boolean;
   autoGreeting: boolean;
   showSpatialLabels: boolean;
   showFaceMask: boolean;
@@ -99,4 +142,55 @@ export interface AssistantSettings {
   lensDistortion: number;
   stereoCameraOffsetPx: number;
   gazeInteract: boolean;
+  meshEnabled: boolean;
+  meshRoomCode: string;
+  meshDeviceName: string;
+  meshRole: MeshNodeRole;
+  meshBearingDeg: number;
+  meshSharePreview: boolean;
+  meshShareToAi: boolean;
+  secondaryDeviceId: string;
 }
+
+export type RemoteOpticsPatch = Partial<
+  Pick<
+    AssistantSettings,
+    | "cardboardMode"
+    | "immersionMode"
+    | "cardboardEyeGapPx"
+    | "cardboardImmersion"
+    | "eyeSeparationPx"
+    | "hudConvergencePx"
+    | "lensZoom"
+    | "stereoDepthScale"
+    | "lensDistortion"
+    | "stereoCameraOffsetPx"
+  >
+>;
+
+export interface IncomingMeshMessage {
+  id: string;
+  fromNodeId: string;
+  fromName: string;
+  message: string;
+  speakAloud: boolean;
+  ts: number;
+}
+
+export interface P2pPeerStatus {
+  status: "connecting" | "open" | "closed";
+  latencyMs: number | null;
+  labelsCount: number;
+  lastActivityMs: number;
+}
+
+export interface SpatialPingEvent {
+  id: string;
+  peerId: string;
+  peerName: string;
+  x: number;
+  y: number;
+  label?: string;
+  createdAt: number;
+}
+

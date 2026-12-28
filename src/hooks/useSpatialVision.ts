@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { getTabSessionId } from "../lib/sessionIdentity";
 import type { CapturedFrame } from "./useCameraStream";
 import {
   FastObjectTracker,
@@ -26,10 +27,10 @@ interface VisionApiResponse {
   error?: string;
 }
 
-const SCENE_DIFF_THRESHOLD = 0.055;
-const MOVED_RATIO_THRESHOLD = 0.11;
-const HOT_RATIO_THRESHOLD = 0.045;
-const STATIC_HEARTBEAT_MS = 90_000;
+const SCENE_DIFF_THRESHOLD = 0.032;
+const MOVED_RATIO_THRESHOLD = 0.065;
+const HOT_RATIO_THRESHOLD = 0.025;
+const STATIC_HEARTBEAT_MS = 22_000;
 
 export function useSpatialVision({
   enabled,
@@ -83,6 +84,7 @@ export function useSpatialVision({
     if (!trackerRef.current) {
       trackerRef.current = new FastObjectTracker();
     }
+    trackerRef.current.setLocalFallbackMode(true);
 
     let cancelled = false;
     let inFlight = false;
@@ -110,12 +112,8 @@ export function useSpatialVision({
 
       if (rateLimitedUntil > Date.now()) {
         const remainingMs = rateLimitedUntil - Date.now();
-        // If quota is exhausted for more than 10 minutes, stop polling to avoid wasting requests;
-        // local 60 FPS Web Worker tracking remains active for tracked objects and pins.
-        if (remainingMs > 600_000) {
-          return;
-        }
-        scheduleNext(remainingMs);
+        trackerRef.current?.setLocalFallbackMode(true);
+        scheduleNext(Math.min(180_000, remainingMs));
         return;
       }
 
@@ -140,7 +138,7 @@ export function useSpatialVision({
       if (!sceneChanged && !heartbeatDue) {
         staticStreak += 1;
         setIsStaticPaused(true);
-        const watchMs = Math.min(2500, 800 + staticStreak * 250);
+        const watchMs = Math.min(1600, 500 + staticStreak * 180);
         scheduleNext(watchMs);
         return;
       }
@@ -169,7 +167,10 @@ export function useSpatialVision({
             : { image: frame.data };
         const res = await fetch("/api/vision/detect", {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: {
+            "Content-Type": "application/json",
+            "X-Oko-Session": getTabSessionId(),
+          },
           body: JSON.stringify(payload),
           signal: controller.signal,
         });
@@ -181,18 +182,20 @@ export function useSpatialVision({
 
         if (res.status === 429 || data.code === "RATE_LIMIT") {
           tracker?.abortScan();
+          tracker?.setLocalFallbackMode(true);
           const retryAfterMs =
             typeof data.retryAfterMs === "number" && Number.isFinite(data.retryAfterMs)
               ? Math.max(30_000, data.retryAfterMs)
               : 120_000;
           rateLimitedUntil = Date.now() + retryAfterMs;
           setIsRateLimited(true);
+          setTrackedCount(tracker?.getTrackCount() ?? 0);
           setVisionError(
             data.error ||
-              "Дневной лимит распознавания ИИ исчерпан. Локальный трекер продолжает работу."
+              "Дневной лимит распознавания ИИ исчерпан. Включён локальный трекер."
           );
-          if (!cancelled && retryAfterMs <= 600_000) {
-            scheduleNext(retryAfterMs);
+          if (!cancelled) {
+            scheduleNext(Math.min(180_000, retryAfterMs));
           }
           return;
         }
@@ -224,22 +227,27 @@ export function useSpatialVision({
 
         const objects = Array.isArray(data.objects) ? data.objects : [];
         const faces = Array.isArray(data.faces) ? data.faces : [];
+        if (objects.length > 0 || faces.length > 0) {
+          tracker?.setLocalFallbackMode(false);
+        }
         tracker?.applyDetections(objects, performance.now(), faces);
         setTrackedCount(tracker?.getTrackCount() ?? objects.length);
 
-        // Conservative AI refresh cadence: local 60 FPS Web Workers bridge motion smoothly between scans
+        // Fast adaptive AI refresh cadence bridged seamlessly by 60 FPS Web Worker tracking
         const shakeLevel = tracker?.getMotionTelemetry().shakeLevel ?? 0;
-        const dynamicScene = fastObjectMotion || shakeLevel > 0.2;
-        const minCooldown = dynamicScene ? 2800 : 4500;
+        const dynamicScene = fastObjectMotion || shakeLevel > 0.18;
+        const minCooldown = dynamicScene ? 1200 : 2200;
         const nextDelay = Math.max(
           minCooldown,
-          Math.min(7000, elapsed * (dynamicScene ? 2.2 : 3.2))
+          Math.min(3800, elapsed * (dynamicScene ? 1.5 : 2.1))
         );
         scheduleNext(nextDelay);
       } catch {
         tracker?.abortScan();
+        tracker?.setLocalFallbackMode(true);
         if (!cancelled) {
           consecutiveErrors += 1;
+          setTrackedCount(tracker?.getTrackCount() ?? 0);
           const backoff = Math.min(30_000, 4000 * consecutiveErrors);
           scheduleNext(backoff);
         }

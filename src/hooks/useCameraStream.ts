@@ -9,12 +9,24 @@ export interface CapturedFrame {
   encodeMs: number;
 }
 
+interface CaptureFrameOptions {
+  maxDim?: number;
+  quality?: number;
+}
+
 interface UseCameraStreamResult {
   stream: MediaStream | null;
   error: string | null;
   isActive: boolean;
   cameraFps: number;
-  captureFrame: () => CapturedFrame | null;
+  captureFrame: (opts?: CaptureFrameOptions) => CapturedFrame | null;
+  drawFrame: (
+    ctx: CanvasRenderingContext2D,
+    dx: number,
+    dy: number,
+    dw: number,
+    dh: number
+  ) => { vw: number; vh: number } | null;
   restartCamera: () => Promise<void>;
 }
 
@@ -63,21 +75,33 @@ export function useCameraStream(
     try {
       let media: MediaStream;
       try {
-        // Lightweight capture ideal for low-latency mobile Cardboard pass-through
+        // Low-latency >=30 FPS capture for smooth live WebRTC & Cardboard pass-through
         media = await navigator.mediaDevices.getUserMedia({
           video: {
             facingMode: { ideal: facingMode },
             width: { ideal: 960 },
             height: { ideal: 540 },
-            frameRate: { ideal: 30, max: 60 },
+            frameRate: { min: 30, ideal: 60 },
           },
           audio: false,
         });
       } catch {
-        media = await navigator.mediaDevices.getUserMedia({
-          video: true,
-          audio: false,
-        });
+        try {
+          media = await navigator.mediaDevices.getUserMedia({
+            video: {
+              facingMode: { ideal: facingMode },
+              width: { ideal: 640 },
+              height: { ideal: 360 },
+              frameRate: { ideal: 30 },
+            },
+            audio: false,
+          });
+        } catch {
+          media = await navigator.mediaDevices.getUserMedia({
+            video: true,
+            audio: false,
+          });
+        }
       }
 
       streamRef.current = media;
@@ -171,7 +195,7 @@ export function useCameraStream(
     };
   }, [stream]);
 
-  const captureFrame = useCallback((): CapturedFrame | null => {
+  const captureFrame = useCallback((opts?: CaptureFrameOptions): CapturedFrame | null => {
     const video = hiddenVideoRef.current;
     if (!video || !streamRef.current || video.readyState < 2) return null;
     const vw = video.videoWidth;
@@ -179,8 +203,12 @@ export function useCameraStream(
     if (vw === 0 || vh === 0) return null;
 
     const t0 = performance.now();
-    const maxDim = visionResRef.current;
-    const quality = QUALITY_BY_RES[maxDim];
+    const baseRes = visionResRef.current;
+    const maxDim = opts?.maxDim ? Math.max(96, Math.min(512, opts.maxDim)) : baseRes;
+    const quality =
+      typeof opts?.quality === "number"
+        ? Math.max(0.2, Math.min(0.85, opts.quality))
+        : QUALITY_BY_RES[baseRes];
     const scale = Math.min(1, maxDim / Math.max(vw, vh));
     const width = Math.max(1, Math.round(vw * scale));
     const height = Math.max(1, Math.round(vh * scale));
@@ -219,12 +247,32 @@ export function useCameraStream(
     };
   }, []);
 
+  const drawFrame = useCallback(
+    (
+      targetCtx: CanvasRenderingContext2D,
+      dx: number,
+      dy: number,
+      dw: number,
+      dh: number
+    ): { vw: number; vh: number } | null => {
+      const video = hiddenVideoRef.current;
+      if (!video || !streamRef.current || video.readyState < 2) return null;
+      const vw = video.videoWidth;
+      const vh = video.videoHeight;
+      if (vw === 0 || vh === 0) return null;
+      targetCtx.drawImage(video, dx, dy, dw, dh);
+      return { vw, vh };
+    },
+    []
+  );
+
   return {
     stream,
     error,
     isActive: stream !== null,
     cameraFps,
     captureFrame,
+    drawFrame,
     restartCamera: startCamera,
   };
 }

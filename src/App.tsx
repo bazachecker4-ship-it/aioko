@@ -12,12 +12,14 @@ import {
   Minimize,
   Mic,
   MicOff,
+  Radar,
   Radio,
   ScanEye,
   SlidersHorizontal,
   Square,
   SwitchCamera,
   Users,
+  X,
 } from "lucide-react";
 import {
   auth,
@@ -47,20 +49,33 @@ import { loadSettings, saveSettings } from "./lib/settingsStore";
 import { useCameraStream } from "./hooks/useCameraStream";
 import { useLiveAssistant, type LiveToolCall } from "./hooks/useLiveAssistant";
 import { useSpatialVision } from "./hooks/useSpatialVision";
+import {
+  describeRelativeDirection,
+  useMultiDeviceMesh,
+} from "./hooks/useMultiDeviceMesh";
 import { HudOverlay } from "./components/HudOverlay";
+import { EdgeRadarOverlay } from "./components/EdgeRadarOverlay";
 import { VideoPane } from "./components/VideoPane";
 import {
   SpatialLabelsLayer,
   type AnchoredRoomPin,
 } from "./components/SpatialLabelsLayer";
 import { MemoryDrawer } from "./components/MemoryDrawer";
+import { MeshHubDrawer } from "./components/MeshHubDrawer";
 import { OpticsPanel } from "./components/OpticsPanel";
+import { DraggableRemoteVideoWindow } from "./components/DraggableRemoteVideoWindow";
+import { RemoteStreamLabelsOverlay } from "./components/RemoteStreamLabelsOverlay";
+import { RemoteVideoView } from "./components/RemoteVideoView";
 import type {
   AssistantSettings,
   FactMemory,
   HudNotice,
+  IncomingMeshMessage,
   MemoryCategory,
+  MeshNodeTelemetry,
   PersonMemory,
+  RemoteOpticsPatch,
+  RemoteTrackedEntity,
   SpatialPin,
 } from "./types";
 
@@ -108,6 +123,71 @@ function saveStoredRoomPins(pins: AnchoredRoomPin[]): void {
   }
 }
 
+const DEVICE_ALIAS_GROUPS: ReadonlyArray<readonly string[]> = [
+  ["iphone", "айфон", "айфону", "айфона", "ios"],
+  ["android", "андроид", "андроиду", "samsung", "pixel", "xiaomi"],
+  ["пк", "pc", "комп", "компьютер", "mac", "мак", "ноут", "laptop", "desktop"],
+  ["ipad", "айпад", "айпаду", "планшет", "tablet"],
+];
+
+function findMatchingMeshPeer(
+  rawTarget: string,
+  nodes: MeshNodeTelemetry[]
+): MeshNodeTelemetry | null {
+  const q = rawTarget.trim().toLowerCase();
+  if (!q) return null;
+  const direct = nodes.find(
+    (n) => n.nodeId === rawTarget || n.name.toLowerCase().includes(q)
+  );
+  if (direct) return direct;
+
+  for (const group of DEVICE_ALIAS_GROUPS) {
+    if (group.some((alias) => q.includes(alias))) {
+      const aliasHit = nodes.find((n) => {
+        const nm = n.name.toLowerCase();
+        return group.some((alias) => nm.includes(alias));
+      });
+      if (aliasHit) return aliasHit;
+    }
+  }
+
+  if (
+    nodes.length === 1 &&
+    (q.includes("втор") || q.includes("друг") || q.includes("внеш") || q.includes("сосед"))
+  ) {
+    return nodes[0];
+  }
+  return null;
+}
+
+function playMessageChime(): void {
+  try {
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext?: typeof AudioContext })
+        .webkitAudioContext;
+    if (!AudioCtx) return;
+    const ctx = new AudioCtx();
+    const now = ctx.currentTime;
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = "sine";
+    osc.frequency.setValueAtTime(520, now);
+    osc.frequency.exponentialRampToValueAtTime(780, now + 0.14);
+    gain.gain.setValueAtTime(0.06, now);
+    gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.28);
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start(now);
+    osc.stop(now + 0.29);
+    osc.onended = () => {
+      void ctx.close().catch(() => {});
+    };
+  } catch {
+    // ignore autoplay restriction if audio context cannot start
+  }
+}
+
 export default function App() {
   const [settings, setSettings] = useState<AssistantSettings>(() =>
     loadSettings()
@@ -124,8 +204,18 @@ export default function App() {
   const [notices, setNotices] = useState<HudNotice[]>([]);
   const [memoryOpen, setMemoryOpen] = useState(false);
   const [opticsOpen, setOpticsOpen] = useState(false);
+  const [meshHubOpen, setMeshHubOpen] = useState(false);
+  const [pipNodeId, setPipNodeId] = useState<string | null>(null);
   const [isFullscreen, setIsFullscreen] = useState(false);
+  const [isLandscape, setIsLandscape] = useState<boolean>(() => {
+    if (typeof window === "undefined") return true;
+    return window.innerWidth >= window.innerHeight;
+  });
+  const [awaitingFsTap, setAwaitingFsTap] = useState(false);
+  const autoFullscreenRef = useRef(false);
   const [stereoControlsVisible, setStereoControlsVisible] = useState(true);
+  const [immersionChromeVisible, setImmersionChromeVisible] = useState(false);
+  const immersionTimerRef = useRef<number | null>(null);
   const [roomPins, setRoomPins] = useState<AnchoredRoomPin[]>(() =>
     loadStoredRoomPins()
   );
@@ -235,7 +325,31 @@ export default function App() {
     error: cameraError,
     cameraFps,
     captureFrame,
+    drawFrame,
   } = useCameraStream(settings.facingMode, settings.visionResolution);
+
+  const externalNodesRef = useRef<MeshNodeTelemetry[]>([]);
+  const viewerBearingRef = useRef(0);
+  const meshShareToAiRef = useRef(settings.meshShareToAi);
+  meshShareToAiRef.current = settings.meshShareToAi;
+  const settingsRef = useRef(settings);
+  settingsRef.current = settings;
+  const sendRemoteOpticsRef = useRef<
+    (targetNodeId: string, patch: RemoteOpticsPatch) => boolean
+  >(() => false);
+  const sendMeshMessageRef = useRef<
+    (targetNodeId: string | "all", message: string, speakAloud?: boolean) => boolean
+  >(() => false);
+  const sendDirectVideoFrameRef = useRef<(b64: string) => void>(() => {});
+  const sendTextPromptRef = useRef<(text: string) => boolean>(() => false);
+  const liveStateRef = useRef<string>("idle");
+  const extImageCacheRef = useRef<
+    Map<string, { url: string; img: HTMLImageElement; ready: boolean }>
+  >(new Map());
+  const extRevRef = useRef(0);
+  const lastAiExtRevRef = useRef(0);
+  const aiCompositeCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const aiCompositeCtxRef = useRef<CanvasRenderingContext2D | null>(null);
 
   // Persist memory helper (works seamlessly both signed-in via Firestore and locally)
   const upsertPerson = useCallback(
@@ -436,10 +550,13 @@ export default function App() {
     [pushNotice]
   );
 
-  const getMemorySnapshot = useCallback(
-    () => buildMemorySnapshot(peopleRef.current, memoriesRef.current),
-    []
-  );
+  const fusedContextRef = useRef("");
+
+  const getMemorySnapshot = useCallback(() => {
+    const base = buildMemorySnapshot(peopleRef.current, memoriesRef.current);
+    const ext = fusedContextRef.current;
+    return ext ? `${base}\n\n${ext}` : base;
+  }, []);
 
   // Execute live function calls from Gemini Live model against memory store
   const handleToolCalls = useCallback(
@@ -628,6 +745,354 @@ export default function App() {
             break;
           }
 
+          case "inspect_external_cameras": {
+            const query =
+              typeof args.cameraName === "string"
+                ? args.cameraName.trim().toLowerCase()
+                : "";
+            const allExternal = externalNodesRef.current;
+            const matched = query
+              ? allExternal.filter((n) => n.name.toLowerCase().includes(query))
+              : allExternal;
+            const targets = (matched.length > 0 ? matched : allExternal).slice(0, 4);
+
+            if (targets.length === 0) {
+              responses.push({
+                id: call.id,
+                name: call.name,
+                response: {
+                  ok: false,
+                  message: "Сейчас в сети нет подключённых внешних камер.",
+                },
+              });
+              break;
+            }
+
+            // Render zoomed-in labeled snapshot of the requested external camera(s) and push to Gemini Live
+            const readyTargets = targets.filter((t) => {
+              const entry = extImageCacheRef.current.get(t.nodeId);
+              return Boolean(entry && entry.ready);
+            });
+
+            if (readyTargets.length > 0) {
+              const cols = readyTargets.length === 1 ? 1 : 2;
+              const rows = Math.ceil(readyTargets.length / cols);
+              const tileW = readyTargets.length === 1 ? 448 : 240;
+              const tileH = readyTargets.length === 1 ? 252 : 135;
+              const headerH = 20;
+              const canvas = document.createElement("canvas");
+              canvas.width = cols * tileW;
+              canvas.height = rows * (tileH + headerH);
+              const ctx = canvas.getContext("2d", { alpha: false });
+              if (ctx) {
+                ctx.fillStyle = "#09090b";
+                ctx.fillRect(0, 0, canvas.width, canvas.height);
+                readyTargets.forEach((node, idx) => {
+                  const col = idx % cols;
+                  const row = Math.floor(idx / cols);
+                  const x = col * tileW;
+                  const y = row * (tileH + headerH);
+                  const dir = describeRelativeDirection(
+                    node.bearingDeg - viewerBearingRef.current
+                  );
+                  ctx.fillStyle = "#09090b";
+                  ctx.fillRect(x, y, tileW, headerH);
+                  ctx.fillStyle = "#34d399";
+                  ctx.font = "bold 11px monospace";
+                  ctx.fillText(
+                    `КАМЕРА: ${node.name} (${dir})`.slice(0, 34),
+                    x + 6,
+                    y + 14
+                  );
+                  const cached = extImageCacheRef.current.get(node.nodeId);
+                  if (cached?.ready) {
+                    ctx.drawImage(cached.img, x, y + headerH, tileW, tileH);
+                  }
+                });
+                const url = canvas.toDataURL("image/jpeg", 0.56);
+                const comma = url.indexOf(",");
+                if (comma >= 0) {
+                  sendDirectVideoFrameRef.current(url.slice(comma + 1));
+                }
+              }
+            }
+
+            const nowMs = Date.now();
+            responses.push({
+              id: call.id,
+              name: call.name,
+              response: {
+                ok: true,
+                cameras: targets.map((n) => ({
+                  name: n.name,
+                  direction: describeRelativeDirection(
+                    n.bearingDeg - viewerBearingRef.current
+                  ),
+                  bearingDeg: n.bearingDeg,
+                  scene: n.scene,
+                  entities: n.entities.slice(0, 8),
+                  hasVideoFrame: Boolean(n.previewJpg),
+                  ageMs: Math.max(0, nowMs - n.updatedAtMs),
+                })),
+              },
+            });
+            break;
+          }
+
+          case "adjust_cardboard_optics": {
+            const rawTarget =
+              typeof args.targetDevice === "string"
+                ? args.targetDevice.trim()
+                : "";
+            const targetLower = rawTarget.toLowerCase();
+            let resolvedTarget: string | null = null;
+            let resolvedLabel = "это устройство";
+
+            if (
+              rawTarget &&
+              !["this", "local", "это", "локально", "текущее", "себе"].includes(
+                targetLower
+              )
+            ) {
+              if (["all", "все", "всем", "*"].includes(targetLower)) {
+                resolvedTarget = "all";
+                resolvedLabel = "все устройства в сети";
+              } else {
+                const peers = externalNodesRef.current.filter(
+                  (n) => !n.nodeId.endsWith("_cam2")
+                );
+                const match = findMatchingMeshPeer(rawTarget, peers);
+                if (!match) {
+                  const avail = peers.map((n) => n.name).join(", ");
+                  responses.push({
+                    id: call.id,
+                    name: call.name,
+                    response: {
+                      ok: false,
+                      error: avail
+                        ? `Устройство «${rawTarget}» не найдено. Доступны: ${avail}`
+                        : "Сейчас в сети нет других подключённых устройств.",
+                    },
+                  });
+                  break;
+                }
+                resolvedTarget = match.nodeId;
+                resolvedLabel = match.name;
+              }
+            }
+
+            const cur = settingsRef.current;
+            const isRemote = resolvedTarget !== null;
+            const patch: RemoteOpticsPatch = {};
+
+            if (args.reset === true) {
+              patch.cardboardEyeGapPx = 36;
+              patch.eyeSeparationPx = 0;
+              patch.cardboardImmersion = 65;
+              patch.hudConvergencePx = 12;
+              patch.lensZoom = 1;
+              patch.stereoDepthScale = 1.25;
+              patch.lensDistortion = 0.16;
+              patch.stereoCameraOffsetPx = 7;
+            } else {
+              if (typeof args.cardboardMode === "boolean") {
+                patch.cardboardMode = args.cardboardMode;
+              }
+              if (typeof args.immersionMode === "boolean") {
+                patch.immersionMode = args.immersionMode;
+              }
+              if (typeof args.eyeGapPx === "number" && Number.isFinite(args.eyeGapPx)) {
+                patch.cardboardEyeGapPx = Math.max(
+                  0,
+                  Math.min(140, Math.round(args.eyeGapPx))
+                );
+              } else if (
+                typeof args.eyeGapDelta === "number" &&
+                Number.isFinite(args.eyeGapDelta)
+              ) {
+                const baseGap = isRemote ? 36 : cur.cardboardEyeGapPx;
+                patch.cardboardEyeGapPx = Math.max(
+                  0,
+                  Math.min(140, Math.round(baseGap + args.eyeGapDelta))
+                );
+              }
+
+              if (
+                typeof args.eyeSeparationPx === "number" &&
+                Number.isFinite(args.eyeSeparationPx)
+              ) {
+                patch.eyeSeparationPx = Math.max(
+                  -48,
+                  Math.min(48, Math.round(args.eyeSeparationPx))
+                );
+              } else if (
+                typeof args.eyeSeparationDelta === "number" &&
+                Number.isFinite(args.eyeSeparationDelta)
+              ) {
+                const baseSep = isRemote ? 0 : cur.eyeSeparationPx;
+                patch.eyeSeparationPx = Math.max(
+                  -48,
+                  Math.min(48, Math.round(baseSep + args.eyeSeparationDelta))
+                );
+              }
+
+              if (
+                typeof args.cardboardImmersion === "number" &&
+                Number.isFinite(args.cardboardImmersion)
+              ) {
+                patch.cardboardImmersion = Math.max(
+                  0,
+                  Math.min(100, Math.round(args.cardboardImmersion))
+                );
+              } else if (
+                typeof args.cardboardImmersionDelta === "number" &&
+                Number.isFinite(args.cardboardImmersionDelta)
+              ) {
+                const baseImm = isRemote ? 65 : cur.cardboardImmersion;
+                patch.cardboardImmersion = Math.max(
+                  0,
+                  Math.min(100, Math.round(baseImm + args.cardboardImmersionDelta))
+                );
+              }
+
+              if (
+                typeof args.stereoDepthScale === "number" &&
+                Number.isFinite(args.stereoDepthScale)
+              ) {
+                patch.stereoDepthScale = Math.max(
+                  0.4,
+                  Math.min(2.0, Number(args.stereoDepthScale.toFixed(2)))
+                );
+              }
+              if (
+                typeof args.lensZoom === "number" &&
+                Number.isFinite(args.lensZoom)
+              ) {
+                patch.lensZoom = Math.max(
+                  0.85,
+                  Math.min(1.25, Number(args.lensZoom.toFixed(2)))
+                );
+              }
+              if (
+                typeof args.lensDistortion === "number" &&
+                Number.isFinite(args.lensDistortion)
+              ) {
+                patch.lensDistortion = Math.max(
+                  0,
+                  Math.min(0.35, Number(args.lensDistortion.toFixed(2)))
+                );
+              }
+            }
+
+            if (Object.keys(patch).length === 0) {
+              responses.push({
+                id: call.id,
+                name: call.name,
+                response: {
+                  ok: false,
+                  error: "Не переданы параметры для изменения оптики",
+                },
+              });
+              break;
+            }
+
+            if (resolvedTarget) {
+              const sent = sendRemoteOpticsRef.current(resolvedTarget, patch);
+              if (sent) {
+                pushNotice(`оптика → ${resolvedLabel}`, "system");
+              }
+              responses.push({
+                id: call.id,
+                name: call.name,
+                response: sent
+                  ? { ok: true, target: resolvedLabel, applied: patch }
+                  : {
+                      ok: false,
+                      error: "Сеть устройств не подключена, команда не отправлена.",
+                    },
+              });
+            } else {
+              updateSettings(patch);
+              pushNotice("оптика cardboard обновлена", "system");
+              responses.push({
+                id: call.id,
+                name: call.name,
+                response: { ok: true, target: resolvedLabel, applied: patch },
+              });
+            }
+            break;
+          }
+
+          case "send_device_message": {
+            const rawTarget =
+              typeof args.targetDevice === "string" ? args.targetDevice.trim() : "all";
+            const msgText =
+              typeof args.message === "string" ? args.message.trim().slice(0, 320) : "";
+            const speakAloud = args.speakAloud !== false;
+            if (!msgText) {
+              responses.push({
+                id: call.id,
+                name: call.name,
+                response: { ok: false, error: "Пустое сообщение" },
+              });
+              break;
+            }
+
+            const peers = externalNodesRef.current.filter(
+              (n) => !n.nodeId.endsWith("_cam2")
+            );
+            if (peers.length === 0) {
+              responses.push({
+                id: call.id,
+                name: call.name,
+                response: {
+                  ok: false,
+                  error: "Сейчас в сети нет других подключённых устройств.",
+                },
+              });
+              break;
+            }
+
+            const tLower = rawTarget.toLowerCase();
+            let targetId: string | "all" = "all";
+            let targetLabel = `все устройства (${peers.length})`;
+
+            if (!["all", "все", "всем", "*"].includes(tLower)) {
+              const match = findMatchingMeshPeer(rawTarget, peers);
+              if (!match) {
+                responses.push({
+                  id: call.id,
+                  name: call.name,
+                  response: {
+                    ok: false,
+                    error: `Устройство «${rawTarget}» не найдено. Доступны: ${peers
+                      .map((p) => p.name)
+                      .join(", ")}`,
+                  },
+                });
+                break;
+              }
+              targetId = match.nodeId;
+              targetLabel = match.name;
+            }
+
+            const ok = sendMeshMessageRef.current(targetId, msgText, speakAloud);
+            if (ok) {
+              pushNotice(`→ ${targetLabel}: ${msgText}`, "system");
+            }
+            responses.push({
+              id: call.id,
+              name: call.name,
+              response: ok
+                ? { ok: true, deliveredTo: targetLabel, message: msgText }
+                : {
+                    ok: false,
+                    error: "Не удалось отправить сообщение по сети устройств.",
+                  },
+            });
+            break;
+          }
+
           default:
             responses.push({
               id: call.id,
@@ -639,7 +1104,7 @@ export default function App() {
 
       return responses;
     },
-    [pushNotice, removeMemory, removePerson, upsertMemory, upsertPerson]
+    [pushNotice, removeMemory, removePerson, updateSettings, upsertMemory, upsertPerson]
   );
 
   const peopleRoster = useMemo(
@@ -670,6 +1135,104 @@ export default function App() {
       lastVisionErrorRef.current = null;
     }
   }, [pushNotice, spatial.visionError]);
+
+  const handleIncomingDeviceMessage = useCallback(
+    (msg: IncomingMeshMessage) => {
+      pushNotice(`${msg.fromName}: ${msg.message}`, "person");
+      if (!msg.speakAloud) return;
+
+      playMessageChime();
+
+      if (
+        (liveStateRef.current === "listening" || liveStateRef.current === "speaking") &&
+        sendTextPromptRef.current(
+          `Входящее сообщение от устройства «${msg.fromName}»: «${msg.message}». Коротко и естественно озвучь это сообщение пользователю вслух на русском.`
+        )
+      ) {
+        return;
+      }
+
+      if (typeof window !== "undefined" && "speechSynthesis" in window) {
+        try {
+          window.speechSynthesis.cancel();
+          const utter = new SpeechSynthesisUtterance(
+            `${msg.fromName}: ${msg.message}`
+          );
+          utter.lang = "ru-RU";
+          utter.rate = 1.04;
+          const voices = window.speechSynthesis.getVoices();
+          const ruVoice = voices.find((v) => v.lang.toLowerCase().startsWith("ru"));
+          if (ruVoice) utter.voice = ruVoice;
+          window.speechSynthesis.speak(utter);
+        } catch {
+          // ignore speechSynthesis failure on locked devices
+        }
+      }
+    },
+    [pushNotice]
+  );
+
+  // Real-time multi-device & secondary-camera spatial fusion hub
+  const mesh = useMultiDeviceMesh({
+    enabled: settings.meshEnabled,
+    roomCode: settings.meshRoomCode,
+    deviceName: settings.meshDeviceName,
+    role: settings.meshRole,
+    bearingDeg: settings.meshBearingDeg,
+    sharePreview: settings.meshSharePreview,
+    secondaryDeviceId: settings.secondaryDeviceId,
+    primaryStream: cameraStream,
+    sceneDescription: spatial.sceneDescription,
+    trackerRef: spatial.trackerRef,
+    capturePrimaryFrame: captureFrame,
+    peopleRoster,
+    onNotice: pushNotice,
+    onRemoteOpticsCommand: (patch, fromName) => {
+      updateSettings(patch);
+      pushNotice(`оптика от ${fromName}`, "system");
+    },
+    onIncomingMessage: handleIncomingDeviceMessage,
+  });
+
+  sendRemoteOpticsRef.current = mesh.sendRemoteOptics;
+  sendMeshMessageRef.current = mesh.sendMeshMessage;
+
+  useEffect(() => {
+    fusedContextRef.current = mesh.fusedContextSummary;
+  }, [mesh.fusedContextSummary]);
+
+  useEffect(() => {
+    externalNodesRef.current = mesh.externalNodes;
+    viewerBearingRef.current = mesh.effectiveViewerBearingDeg;
+
+    const activeIds = new Set(mesh.externalNodes.map((n) => n.nodeId));
+    for (const cachedId of extImageCacheRef.current.keys()) {
+      if (!activeIds.has(cachedId)) {
+        extImageCacheRef.current.delete(cachedId);
+      }
+    }
+
+    for (const node of mesh.externalNodes) {
+      if (!node.previewJpg) continue;
+      const existing = extImageCacheRef.current.get(node.nodeId);
+      if (existing && existing.url === node.previewJpg) continue;
+
+      const img = new Image();
+      const entry = { url: node.previewJpg, img, ready: false };
+      img.onload = () => {
+        entry.ready = true;
+        extRevRef.current += 1;
+      };
+      img.src = node.previewJpg;
+      extImageCacheRef.current.set(node.nodeId, entry);
+    }
+  }, [mesh.externalNodes, mesh.effectiveViewerBearingDeg]);
+
+  useEffect(() => {
+    if (pipNodeId && !mesh.externalNodes.some((n) => n.nodeId === pipNodeId)) {
+      setPipNodeId(null);
+    }
+  }, [pipNodeId, mesh.externalNodes]);
 
   // Keep cumulative ego-motion updating while room pins exist (even with 0 AI objects)
   useEffect(() => {
@@ -877,13 +1440,110 @@ export default function App() {
     });
   }, []);
 
+  // Capture unified primary + external cameras strip frame for Gemini Live real-time vision
+  const captureAiFrame = useCallback(() => {
+    const extNodes = meshShareToAiRef.current ? externalNodesRef.current : [];
+    const readyExt = extNodes
+      .filter((n) => {
+        const c = extImageCacheRef.current.get(n.nodeId);
+        return Boolean(c && c.ready);
+      })
+      .slice(0, 3);
+
+    if (readyExt.length === 0) {
+      return captureFrame();
+    }
+
+    const t0 = performance.now();
+    if (!aiCompositeCanvasRef.current) {
+      aiCompositeCanvasRef.current = document.createElement("canvas");
+      aiCompositeCtxRef.current = aiCompositeCanvasRef.current.getContext("2d", {
+        alpha: false,
+        desynchronized: true,
+      });
+    }
+    const canvas = aiCompositeCanvasRef.current;
+    const ctx = aiCompositeCtxRef.current;
+    if (!ctx) return captureFrame();
+
+    const mainW = 360;
+    const mainH = 202;
+    const stripHeaderH = 15;
+    const stripTileH = 74;
+    const totalH = mainH + stripHeaderH + stripTileH;
+
+    if (canvas.width !== mainW || canvas.height !== totalH) {
+      canvas.width = mainW;
+      canvas.height = totalH;
+    }
+
+    ctx.fillStyle = "#09090b";
+    ctx.fillRect(0, 0, mainW, totalH);
+
+    // Top: live primary camera feed
+    const drewPrimary = drawFrame(ctx, 0, 0, mainW, mainH);
+    if (!drewPrimary) {
+      ctx.fillStyle = "#18181b";
+      ctx.fillRect(0, 0, mainW, mainH);
+      ctx.fillStyle = "#a1a1aa";
+      ctx.font = "bold 12px monospace";
+      ctx.fillText("ОСНОВНАЯ КАМЕРА НЕДОСТУПНА", 14, mainH / 2);
+    }
+
+    // Bottom strip: live external cameras with directional labels
+    const cols = readyExt.length;
+    const tileW = Math.floor(mainW / cols);
+    readyExt.forEach((node, idx) => {
+      const x = idx * tileW;
+      const w = idx === cols - 1 ? mainW - x : tileW;
+      const dir = describeRelativeDirection(
+        node.bearingDeg - viewerBearingRef.current
+      );
+      ctx.fillStyle = "#050507";
+      ctx.fillRect(x, mainH, w, stripHeaderH);
+      ctx.fillStyle = "#34d399";
+      ctx.font = "bold 9px monospace";
+      ctx.fillText(
+        `ВНЕШ: ${node.name} (${dir})`.slice(0, cols === 1 ? 38 : cols === 2 ? 22 : 14),
+        x + 4,
+        mainH + 11
+      );
+      const cached = extImageCacheRef.current.get(node.nodeId);
+      if (cached?.ready) {
+        ctx.drawImage(cached.img, x, mainH + stripHeaderH, w, stripTileH);
+      }
+      if (idx > 0) {
+        ctx.fillStyle = "#27272a";
+        ctx.fillRect(x, mainH, 1, stripHeaderH + stripTileH);
+      }
+    });
+
+    lastAiExtRevRef.current = extRevRef.current;
+    const dataUrl = canvas.toDataURL("image/jpeg", 0.46);
+    const comma = dataUrl.indexOf(",");
+    if (comma < 0) return captureFrame();
+    const data = dataUrl.slice(comma + 1);
+    const encodeMs = Math.max(0.1, Number((performance.now() - t0).toFixed(1)));
+    const kb = Number(((data.length * 0.75) / 1024).toFixed(1));
+    return {
+      data,
+      width: mainW,
+      height: totalH,
+      kb,
+      encodeMs,
+    };
+  }, [captureFrame, drawFrame]);
+
   const live = useLiveAssistant({
     voiceName: settings.voiceName,
     autoGreeting: settings.autoGreeting,
     cameraFps,
     getMemorySnapshot,
-    captureFrame,
+    captureFrame: captureAiFrame,
     shouldSendFrame: () => {
+      if (meshShareToAiRef.current && extRevRef.current !== lastAiExtRevRef.current) {
+        return true;
+      }
       if (!settings.showSpatialLabels || !spatial.trackerRef.current) return true;
       const change = spatial.trackerRef.current.getSceneChangeSinceLastScan();
       return (
@@ -896,22 +1556,35 @@ export default function App() {
     onErrorNotice: (msg) => pushNotice(msg, "error"),
   });
 
+  useEffect(() => {
+    sendDirectVideoFrameRef.current = live.sendDirectVideoFrame;
+  }, [live.sendDirectVideoFrame]);
+  useEffect(() => {
+    sendTextPromptRef.current = live.sendTextPrompt;
+  }, [live.sendTextPrompt]);
+  useEffect(() => {
+    liveStateRef.current = live.state;
+  }, [live.state]);
+
   const userFirstName = user?.displayName?.split(" ")[0];
   const greetingText = userFirstName
     ? `Привет, ${userFirstName}. Я Око — вижу камеру и готов отвечать без задержек.`
     : "Привет. Я Око — вижу камеру и готов отвечать без задержек.";
 
-  // Push updated memory context into active live session when memories change manually
+  // Push updated memory & external-camera context into active live session
   useEffect(() => {
     if (live.state === "listening" || live.state === "speaking") {
-      live.sendContextUpdate(buildMemorySnapshot(people, memories));
+      const base = buildMemorySnapshot(people, memories);
+      const ext = mesh.fusedContextSummary;
+      live.sendContextUpdate(ext ? `${base}\n\n${ext}` : base);
     }
-  }, [people, memories, live.state, live.sendContextUpdate]);
+  }, [people, memories, mesh.fusedContextSummary, live.state, live.sendContextUpdate]);
 
-  // Keep phone screen awake while live or in Cardboard mode
+  // Keep phone screen awake while live, Cardboard, or Full Immersion mode is active
   useEffect(() => {
     const shouldLock =
       settings.cardboardMode ||
+      settings.immersionMode ||
       live.state === "listening" ||
       live.state === "speaking";
     if (!shouldLock || !("wakeLock" in navigator)) return;
@@ -932,28 +1605,288 @@ export default function App() {
     return () => {
       void wakeLock?.release().catch(() => {});
     };
-  }, [settings.cardboardMode, live.state]);
+  }, [settings.cardboardMode, settings.immersionMode, live.state]);
 
-  // Track fullscreen changes
-  useEffect(() => {
-    const onFsChange = () => {
-      setIsFullscreen(Boolean(document.fullscreenElement));
+  const requestMobileFullscreen = useCallback(async (): Promise<boolean> => {
+    const doc = document as Document & {
+      webkitFullscreenElement?: Element | null;
     };
-    document.addEventListener("fullscreenchange", onFsChange);
-    return () => document.removeEventListener("fullscreenchange", onFsChange);
-  }, []);
-
-  const toggleFullscreen = useCallback(async () => {
+    if (doc.fullscreenElement || doc.webkitFullscreenElement) {
+      setAwaitingFsTap(false);
+      return true;
+    }
+    const el = document.documentElement as HTMLElement & {
+      webkitRequestFullscreen?: () => Promise<void> | void;
+      mozRequestFullScreen?: () => Promise<void> | void;
+    };
     try {
-      if (document.fullscreenElement) {
-        await document.exitFullscreen();
-      } else {
-        await document.documentElement.requestFullscreen();
+      if (typeof el.requestFullscreen === "function") {
+        try {
+          await el.requestFullscreen({ navigationUI: "hide" });
+        } catch {
+          await el.requestFullscreen();
+        }
+        setAwaitingFsTap(false);
+        return true;
+      }
+      if (typeof el.webkitRequestFullscreen === "function") {
+        await el.webkitRequestFullscreen();
+        setAwaitingFsTap(false);
+        return true;
+      }
+      if (typeof el.mozRequestFullScreen === "function") {
+        await el.mozRequestFullScreen();
+        setAwaitingFsTap(false);
+        return true;
       }
     } catch {
-      // ignore if browser/iframe blocks fullscreen
+      // Mobile browsers may block requestFullscreen outside a direct tap gesture
+    }
+    return false;
+  }, []);
+
+  const exitMobileFullscreen = useCallback(async () => {
+    const doc = document as Document & {
+      webkitFullscreenElement?: Element | null;
+      webkitExitFullscreen?: () => Promise<void> | void;
+    };
+    try {
+      if (doc.fullscreenElement && typeof doc.exitFullscreen === "function") {
+        await doc.exitFullscreen();
+      } else if (
+        doc.webkitFullscreenElement &&
+        typeof doc.webkitExitFullscreen === "function"
+      ) {
+        await doc.webkitExitFullscreen();
+      }
+    } catch {
+      // ignore exit fullscreen errors
     }
   }, []);
+
+  // Track fullscreen changes (standard + Safari webkit)
+  useEffect(() => {
+    const onFsChange = () => {
+      const doc = document as Document & {
+        webkitFullscreenElement?: Element | null;
+      };
+      const active = Boolean(doc.fullscreenElement || doc.webkitFullscreenElement);
+      setIsFullscreen(active);
+      if (active) {
+        setAwaitingFsTap(false);
+      } else {
+        autoFullscreenRef.current = false;
+      }
+    };
+    document.addEventListener("fullscreenchange", onFsChange);
+    document.addEventListener("webkitfullscreenchange", onFsChange);
+    return () => {
+      document.removeEventListener("fullscreenchange", onFsChange);
+      document.removeEventListener("webkitfullscreenchange", onFsChange);
+    };
+  }, []);
+
+  // Track mobile orientation & auto-enter fullscreen when rotated to landscape in Cardboard mode
+  useEffect(() => {
+    const detectLandscape = (): boolean => {
+      const orientType = screen.orientation?.type;
+      if (orientType && orientType.startsWith("landscape")) return true;
+      if (orientType && orientType.startsWith("portrait")) return false;
+      return window.innerWidth > window.innerHeight;
+    };
+
+    const syncOrientation = () => {
+      const next = detectLandscape();
+      setIsLandscape(next);
+    };
+
+    syncOrientation();
+    window.addEventListener("orientationchange", syncOrientation);
+    window.addEventListener("resize", syncOrientation);
+    screen.orientation?.addEventListener?.("change", syncOrientation);
+    return () => {
+      window.removeEventListener("orientationchange", syncOrientation);
+      window.removeEventListener("resize", syncOrientation);
+      screen.orientation?.removeEventListener?.("change", syncOrientation);
+    };
+  }, []);
+
+  const prevLandscapeRef = useRef<boolean>(isLandscape);
+  useEffect(() => {
+    const wasLandscape = prevLandscapeRef.current;
+    prevLandscapeRef.current = isLandscape;
+    const isTouchMobile =
+      window.matchMedia?.("(pointer: coarse)")?.matches ||
+      /Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
+
+    if (!settings.cardboardMode) {
+      setAwaitingFsTap(false);
+      return;
+    }
+
+    if (isLandscape && isTouchMobile) {
+      // Collapse browser chrome in mobile viewports even before/without native Fullscreen API
+      window.scrollTo(0, 1);
+      if (!wasLandscape && !isFullscreen) {
+        void requestMobileFullscreen().then((ok) => {
+          if (ok) {
+            autoFullscreenRef.current = true;
+          } else {
+            // Browser blocked auto-fullscreen on rotate; trigger seamlessly on the very first touch
+            setAwaitingFsTap(true);
+          }
+        });
+      }
+    } else if (!isLandscape && isTouchMobile) {
+      setAwaitingFsTap(false);
+      if (wasLandscape && autoFullscreenRef.current && !settings.immersionMode) {
+        autoFullscreenRef.current = false;
+        void exitMobileFullscreen();
+      }
+    }
+  }, [
+    isLandscape,
+    isFullscreen,
+    settings.cardboardMode,
+    settings.immersionMode,
+    requestMobileFullscreen,
+    exitMobileFullscreen,
+  ]);
+
+  const effectiveImmersion =
+    settings.immersionMode || (settings.cardboardMode && isLandscape);
+
+  const revealImmersionChromeTemporarily = useCallback(() => {
+    setImmersionChromeVisible(true);
+    if (immersionTimerRef.current !== null) {
+      window.clearTimeout(immersionTimerRef.current);
+    }
+    immersionTimerRef.current = window.setTimeout(() => {
+      setImmersionChromeVisible(false);
+      immersionTimerRef.current = null;
+    }, 3400);
+  }, []);
+
+  useEffect(() => {
+    if (!effectiveImmersion) {
+      setImmersionChromeVisible(false);
+      if (immersionTimerRef.current !== null) {
+        window.clearTimeout(immersionTimerRef.current);
+        immersionTimerRef.current = null;
+      }
+      return;
+    }
+    revealImmersionChromeTemporarily();
+    return () => {
+      if (immersionTimerRef.current !== null) {
+        window.clearTimeout(immersionTimerRef.current);
+        immersionTimerRef.current = null;
+      }
+    };
+  }, [effectiveImmersion, revealImmersionChromeTemporarily]);
+
+  const toggleFullImmersion = useCallback(async () => {
+    const nextImmersion = !settings.immersionMode;
+    updateSettings({ immersionMode: nextImmersion });
+    if (nextImmersion) {
+      const ok = await requestMobileFullscreen();
+      if (!ok) setAwaitingFsTap(true);
+      if (settings.cardboardMode) {
+        const orient = screen.orientation as unknown as {
+          lock?: (mode: string) => Promise<void>;
+        };
+        await orient?.lock?.("landscape").catch(() => {});
+      }
+    } else {
+      setAwaitingFsTap(false);
+      await exitMobileFullscreen();
+    }
+  }, [
+    settings.cardboardMode,
+    settings.immersionMode,
+    updateSettings,
+    requestMobileFullscreen,
+    exitMobileFullscreen,
+  ]);
+
+  const handleToggleCardboard = useCallback(async () => {
+    const nextCardboard = !settings.cardboardMode;
+    updateSettings({ cardboardMode: nextCardboard });
+    const orient = screen.orientation as unknown as {
+      lock?: (mode: string) => Promise<void>;
+      unlock?: () => void;
+    };
+    if (nextCardboard) {
+      const ok = await requestMobileFullscreen();
+      if (ok) autoFullscreenRef.current = true;
+      try {
+        await orient?.lock?.("landscape");
+      } catch {
+        // ignore if device requires native fullscreen or browser disallows orientation lock
+      }
+    } else {
+      setAwaitingFsTap(false);
+      try {
+        orient?.unlock?.();
+      } catch {
+        // ignore
+      }
+      if (autoFullscreenRef.current && !settings.immersionMode) {
+        autoFullscreenRef.current = false;
+        await exitMobileFullscreen();
+      }
+    }
+  }, [
+    settings.cardboardMode,
+    settings.immersionMode,
+    updateSettings,
+    requestMobileFullscreen,
+    exitMobileFullscreen,
+  ]);
+
+  // Keyboard shortcuts: F toggles Full Immersion + Fullscreen; Escape exits Full Immersion
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT")
+      ) {
+        return;
+      }
+      if (e.key === "Escape" && settings.immersionMode) {
+        updateSettings({ immersionMode: false });
+      } else if ((e.key === "f" || e.key === "F" || e.key === "а" || e.key === "А") && !e.metaKey && !e.ctrlKey) {
+        void toggleFullImmersion();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [settings.immersionMode, toggleFullImmersion, updateSettings]);
+
+  const [stereoFallbackEntities, setStereoFallbackEntities] = useState<
+    RemoteTrackedEntity[]
+  >([]);
+
+  useEffect(() => {
+    setStereoFallbackEntities([]);
+  }, [pipNodeId]);
+
+  const handleSelectMeshNode = useCallback(
+    (node: MeshNodeTelemetry) => {
+      if (
+        pipNodeId !== node.nodeId &&
+        !node.nodeId.endsWith("_cam2") &&
+        !mesh.remoteStreams.has(node.nodeId)
+      ) {
+        mesh.requestPeerStream(node.nodeId);
+      }
+      setPipNodeId((prev) => (prev === node.nodeId ? null : node.nodeId));
+    },
+    [mesh, pipNodeId]
+  );
 
   const handleToggleLive = useCallback(() => {
     if (live.state === "idle" || live.state === "error") {
@@ -985,10 +1918,25 @@ export default function App() {
     }
   }, [pushNotice]);
 
-  // Double-tap screen in Cardboard mode starts/stops live voice hands-free; single tap toggles minimal controls
+  // Double-tap screen in Cardboard/Immersion mode toggles live voice; single tap enters pending fullscreen & reveals controls
   const handleViewportClick = useCallback(() => {
-    if (memoryOpen || opticsOpen) return;
+    if (memoryOpen || opticsOpen || meshHubOpen) return;
+    if (awaitingFsTap || (settings.cardboardMode && isLandscape && !isFullscreen)) {
+      void requestMobileFullscreen().then((ok) => {
+        if (ok) autoFullscreenRef.current = true;
+      });
+    }
     const now = Date.now();
+    if (effectiveImmersion) {
+      if (settings.cardboardMode && now - lastTapRef.current < 320) {
+        handleToggleLive();
+        lastTapRef.current = 0;
+        return;
+      }
+      lastTapRef.current = now;
+      revealImmersionChromeTemporarily();
+      return;
+    }
     if (settings.cardboardMode) {
       if (now - lastTapRef.current < 320) {
         handleToggleLive();
@@ -998,7 +1946,19 @@ export default function App() {
       lastTapRef.current = now;
       setStereoControlsVisible((v) => !v);
     }
-  }, [handleToggleLive, memoryOpen, opticsOpen, settings.cardboardMode]);
+  }, [
+    awaitingFsTap,
+    effectiveImmersion,
+    handleToggleLive,
+    isFullscreen,
+    isLandscape,
+    memoryOpen,
+    opticsOpen,
+    meshHubOpen,
+    requestMobileFullscreen,
+    revealImmersionChromeTemporarily,
+    settings.cardboardMode,
+  ]);
 
   const isLive =
     live.state === "listening" ||
@@ -1008,6 +1968,21 @@ export default function App() {
   const halfConvergence = settings.hudConvergencePx / 2;
   const leftCamOffsetX = -settings.eyeSeparationPx + settings.stereoCameraOffsetPx;
   const rightCamOffsetX = settings.eyeSeparationPx - settings.stereoCameraOffsetPx;
+  const immersionRatio = Math.max(
+    0,
+    Math.min(1, settings.cardboardImmersion / 100)
+  );
+  const effectiveCardboardDistortion = Number(
+    (settings.lensDistortion * (0.25 + immersionRatio * 1.15)).toFixed(3)
+  );
+  const effectiveCardboardDepth = Number(
+    (settings.stereoDepthScale * (0.4 + immersionRatio * 0.92)).toFixed(2)
+  );
+  const eyeCornerRadiusPx = Math.round(immersionRatio * 22);
+  const vignetteClearPct = Math.round(68 - immersionRatio * 26);
+  const vignetteMidAlpha = (0.12 + immersionRatio * 0.44).toFixed(2);
+  const vignetteEdgeAlpha = (0.18 + immersionRatio * 0.78).toFixed(2);
+  const binocularVignetteBg = `radial-gradient(ellipse at center, transparent ${vignetteClearPct}%, rgba(0,0,0,${vignetteMidAlpha}) 84%, rgba(0,0,0,${vignetteEdgeAlpha}) 100%)`;
 
   return (
     <div
@@ -1016,17 +1991,26 @@ export default function App() {
     >
       {/* VIDEO LAYER: Mono or Cardboard Dual-Eye Stereo SBS */}
       {settings.cardboardMode ? (
-        <div className="absolute inset-0 grid grid-cols-2 w-full h-full">
+        <div
+          className="absolute inset-0 grid w-full h-full bg-black"
+          style={{
+            gridTemplateColumns: "1fr 1fr",
+            columnGap: `${settings.cardboardEyeGapPx}px`,
+          }}
+        >
           {/* Left Eye */}
-          <div className="relative h-full w-full overflow-hidden">
+          <div
+            className="relative h-full w-full overflow-hidden"
+            style={{ borderRadius: `${eyeCornerRadiusPx}px` }}
+          >
             <VideoPane
               stream={cameraStream}
               facingMode={settings.facingMode}
               offsetX={leftCamOffsetX}
               zoom={settings.lensZoom}
-              distortion={settings.lensDistortion}
+              distortion={effectiveCardboardDistortion}
               eyeSign={1}
-              stereoDepth={settings.stereoDepthScale}
+              stereoDepth={effectiveCardboardDepth}
               trackerRef={spatial.trackerRef}
             />
             <SpatialLabelsLayer
@@ -1036,7 +2020,7 @@ export default function App() {
               facingMode={settings.facingMode}
               offsetX={leftCamOffsetX}
               zoom={settings.lensZoom}
-              lensDistortion={settings.lensDistortion}
+              lensDistortion={effectiveCardboardDistortion}
               hudConvergencePx={halfConvergence}
               eyeSign={1}
               compact
@@ -1047,7 +2031,7 @@ export default function App() {
               gazeInteract={settings.gazeInteract}
               floorTiltOffsetDeg={settings.floorTiltOffsetDeg}
               horizonRollOffsetDeg={settings.horizonRollOffsetDeg}
-              stereoDepthScale={settings.stereoDepthScale}
+              stereoDepthScale={effectiveCardboardDepth}
               faceMaskScale={settings.faceMaskScale}
               calibrating={opticsOpen}
               roomPins={roomPins}
@@ -1078,28 +2062,103 @@ export default function App() {
               cameraError={cameraError}
               isSynced={Boolean(user)}
               greetingText={greetingText}
+              immersionMode={effectiveImmersion}
+              meshNodesCount={mesh.externalNodes.length}
+              meshConnected={mesh.connected}
+              meshNodes={mesh.externalNodes}
+              onOpenMesh={() => setMeshHubOpen(true)}
+              onSelectMeshNode={handleSelectMeshNode}
             />
+            <EdgeRadarOverlay
+              nodes={mesh.externalNodes}
+              viewerBearingDeg={mesh.effectiveViewerBearingDeg}
+              eyeOffsetPx={halfConvergence}
+              isStereo
+              enabled={settings.showEdgeRadar}
+              onSelectNode={handleSelectMeshNode}
+            />
+            {(() => {
+              const stereoPip = pipNodeId
+                ? mesh.externalNodes.find((n) => n.nodeId === pipNodeId) || null
+                : null;
+              if (!stereoPip) return null;
+              const stereoStream = stereoPip.nodeId.endsWith("_cam2")
+                ? mesh.secondaryStream
+                : mesh.remoteStreams.get(stereoPip.nodeId) ?? null;
+              const pipEntities =
+                stereoPip.entities.length > 0
+                  ? stereoPip.entities
+                  : stereoFallbackEntities;
+              return (
+                <div
+                  className="pointer-events-auto absolute bottom-10 right-3 w-32 aspect-video bg-black/90 border border-white/30 overflow-hidden z-20"
+                  style={{ transform: `translate3d(${halfConvergence}px, 0, 0)` }}
+                  onClick={(e) => e.stopPropagation()}
+                >
+                  <RemoteVideoView
+                    stream={stereoStream}
+                    fallbackJpg={stereoPip.previewJpg}
+                    alt={stereoPip.name}
+                    className="w-full h-full object-cover block"
+                    fallbackDetect={
+                      settings.showSpatialLabels && stereoPip.entities.length === 0
+                    }
+                    onFallbackEntities={setStereoFallbackEntities}
+                  />
+                  <RemoteStreamLabelsOverlay
+                    entities={pipEntities}
+                    isLiveStream={Boolean(stereoStream)}
+                    p2pActive={stereoPip.p2pStatus === "open"}
+                    p2pLatencyMs={stereoPip.p2pLatencyMs}
+                    spatialPings={mesh.spatialPings}
+                    compact
+                    showLabels={settings.showSpatialLabels}
+                  />
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setPipNodeId(null);
+                    }}
+                    className="absolute top-0.5 right-0.5 z-10 w-4 h-4 flex items-center justify-center bg-black/75 text-white/80 hover:text-white border border-white/20 text-[9px] leading-none"
+                    title="Закрыть поток"
+                  >
+                    ×
+                  </button>
+                  <div className="pointer-events-none absolute bottom-0 inset-x-0 bg-gradient-to-t from-black/80 to-transparent px-1 py-0.5 text-[7px] font-mono text-white/85 truncate">
+                    {stereoPip.name}
+                  </div>
+                </div>
+              );
+            })()}
             {/* Optical binocular aperture vignette */}
             <div
               className="pointer-events-none absolute inset-0"
               style={{
-                background:
-                  "radial-gradient(ellipse at center, transparent 54%, rgba(0,0,0,0.45) 82%, rgba(0,0,0,0.88) 100%)",
+                background: binocularVignetteBg,
+                borderRadius: `${eyeCornerRadiusPx}px`,
+                boxShadow:
+                  immersionRatio > 0.05
+                    ? `inset 0 0 ${Math.round(14 + immersionRatio * 34)}px rgba(0,0,0,${(0.25 + immersionRatio * 0.65).toFixed(2)})`
+                    : undefined,
               }}
               aria-hidden="true"
             />
           </div>
 
           {/* Right Eye */}
-          <div className="relative h-full w-full overflow-hidden">
+          <div
+            className="relative h-full w-full overflow-hidden"
+            style={{ borderRadius: `${eyeCornerRadiusPx}px` }}
+          >
             <VideoPane
               stream={cameraStream}
               facingMode={settings.facingMode}
               offsetX={rightCamOffsetX}
               zoom={settings.lensZoom}
-              distortion={settings.lensDistortion}
+              distortion={effectiveCardboardDistortion}
               eyeSign={-1}
-              stereoDepth={settings.stereoDepthScale}
+              stereoDepth={effectiveCardboardDepth}
               trackerRef={spatial.trackerRef}
             />
             <SpatialLabelsLayer
@@ -1109,7 +2168,7 @@ export default function App() {
               facingMode={settings.facingMode}
               offsetX={rightCamOffsetX}
               zoom={settings.lensZoom}
-              lensDistortion={settings.lensDistortion}
+              lensDistortion={effectiveCardboardDistortion}
               hudConvergencePx={halfConvergence}
               eyeSign={-1}
               compact
@@ -1120,7 +2179,7 @@ export default function App() {
               gazeInteract={settings.gazeInteract}
               floorTiltOffsetDeg={settings.floorTiltOffsetDeg}
               horizonRollOffsetDeg={settings.horizonRollOffsetDeg}
-              stereoDepthScale={settings.stereoDepthScale}
+              stereoDepthScale={effectiveCardboardDepth}
               faceMaskScale={settings.faceMaskScale}
               calibrating={opticsOpen}
               roomPins={roomPins}
@@ -1151,13 +2210,81 @@ export default function App() {
               cameraError={cameraError}
               isSynced={Boolean(user)}
               greetingText={greetingText}
+              immersionMode={effectiveImmersion}
+              meshNodesCount={mesh.externalNodes.length}
+              meshConnected={mesh.connected}
+              meshNodes={mesh.externalNodes}
+              onOpenMesh={() => setMeshHubOpen(true)}
+              onSelectMeshNode={handleSelectMeshNode}
             />
+            <EdgeRadarOverlay
+              nodes={mesh.externalNodes}
+              viewerBearingDeg={mesh.effectiveViewerBearingDeg}
+              eyeOffsetPx={-halfConvergence}
+              isStereo
+              enabled={settings.showEdgeRadar}
+              onSelectNode={handleSelectMeshNode}
+            />
+            {(() => {
+              const stereoPip = pipNodeId
+                ? mesh.externalNodes.find((n) => n.nodeId === pipNodeId) || null
+                : null;
+              if (!stereoPip) return null;
+              const stereoStream = stereoPip.nodeId.endsWith("_cam2")
+                ? mesh.secondaryStream
+                : mesh.remoteStreams.get(stereoPip.nodeId) ?? null;
+              const pipEntities =
+                stereoPip.entities.length > 0
+                  ? stereoPip.entities
+                  : stereoFallbackEntities;
+              return (
+                <div
+                  className="pointer-events-auto absolute bottom-10 right-3 w-32 aspect-video bg-black/90 border border-white/30 overflow-hidden z-20"
+                  style={{ transform: `translate3d(${-halfConvergence}px, 0, 0)` }}
+                  onClick={(e) => e.stopPropagation()}
+                >
+                  <RemoteVideoView
+                    stream={stereoStream}
+                    fallbackJpg={stereoPip.previewJpg}
+                    alt={stereoPip.name}
+                    className="w-full h-full object-cover block"
+                  />
+                  <RemoteStreamLabelsOverlay
+                    entities={pipEntities}
+                    isLiveStream={Boolean(stereoStream)}
+                    p2pActive={stereoPip.p2pStatus === "open"}
+                    p2pLatencyMs={stereoPip.p2pLatencyMs}
+                    spatialPings={mesh.spatialPings}
+                    compact
+                    showLabels={settings.showSpatialLabels}
+                  />
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setPipNodeId(null);
+                    }}
+                    className="absolute top-0.5 right-0.5 z-10 w-4 h-4 flex items-center justify-center bg-black/75 text-white/80 hover:text-white border border-white/20 text-[9px] leading-none"
+                    title="Закрыть поток"
+                  >
+                    ×
+                  </button>
+                  <div className="pointer-events-none absolute bottom-0 inset-x-0 bg-gradient-to-t from-black/80 to-transparent px-1 py-0.5 text-[7px] font-mono text-white/85 truncate">
+                    {stereoPip.name}
+                  </div>
+                </div>
+              );
+            })()}
             {/* Optical binocular aperture vignette */}
             <div
               className="pointer-events-none absolute inset-0"
               style={{
-                background:
-                  "radial-gradient(ellipse at center, transparent 54%, rgba(0,0,0,0.45) 82%, rgba(0,0,0,0.88) 100%)",
+                background: binocularVignetteBg,
+                borderRadius: `${eyeCornerRadiusPx}px`,
+                boxShadow:
+                  immersionRatio > 0.05
+                    ? `inset 0 0 ${Math.round(14 + immersionRatio * 34)}px rgba(0,0,0,${(0.25 + immersionRatio * 0.65).toFixed(2)})`
+                    : undefined,
               }}
               aria-hidden="true"
             />
@@ -1165,7 +2292,7 @@ export default function App() {
 
           {/* Thin optical center divider for Cardboard lenses */}
           <div
-            className="pointer-events-none absolute top-0 bottom-0 left-1/2 -translate-x-1/2 w-[1px] bg-white/20"
+            className="pointer-events-none absolute top-0 bottom-0 left-1/2 -translate-x-1/2 w-[1px] bg-white/15"
             aria-hidden="true"
           />
         </div>
@@ -1221,15 +2348,62 @@ export default function App() {
             cameraError={cameraError}
             isSynced={Boolean(user)}
             greetingText={greetingText}
+            immersionMode={effectiveImmersion}
+            meshNodesCount={mesh.externalNodes.length}
+            meshConnected={mesh.connected}
+            meshNodes={mesh.externalNodes}
             onOpenMemory={() => setMemoryOpen(true)}
+            onOpenMesh={() => setMeshHubOpen(true)}
+            onSelectMeshNode={handleSelectMeshNode}
           />
+          <EdgeRadarOverlay
+            nodes={mesh.externalNodes}
+            viewerBearingDeg={mesh.effectiveViewerBearingDeg}
+            isStereo={false}
+            enabled={settings.showEdgeRadar}
+            onSelectNode={handleSelectMeshNode}
+          />
+
+          {/* Freely movable & resizable live video monitor for selected connected camera */}
+          {(() => {
+            const pipNode = pipNodeId
+              ? mesh.externalNodes.find((n) => n.nodeId === pipNodeId) || null
+              : null;
+            if (!pipNode) return null;
+            const nodeStream = pipNode.nodeId.endsWith("_cam2")
+              ? mesh.secondaryStream
+              : mesh.remoteStreams.get(pipNode.nodeId) ?? null;
+            const dirLabel = describeRelativeDirection(
+              pipNode.bearingDeg - mesh.effectiveViewerBearingDeg
+            );
+            return (
+              <DraggableRemoteVideoWindow
+                key={pipNode.nodeId}
+                node={pipNode}
+                stream={nodeStream}
+                showLabels={settings.showSpatialLabels}
+                directionLabel={dirLabel}
+                spatialPings={mesh.spatialPings}
+                onClose={() => setPipNodeId(null)}
+                onRequestStream={mesh.requestPeerStream}
+                onSendMessage={(targetId, msg) =>
+                  mesh.sendMeshMessage(targetId, msg, true)
+                }
+                onSendSpatialPing={(targetId, x, y, label) =>
+                  mesh.sendSpatialPing(targetId, x, y, label)
+                }
+              />
+            );
+          })()}
         </div>
       )}
 
-      {/* BARE FLOATING ICON CONTROLS — zero background, zero pills, crisp optical drop-shadow */}
-      {(!settings.cardboardMode || stereoControlsVisible) && (
+      {/* BARE FLOATING ICON CONTROLS — zero background, auto-hides in Full Immersion Mode */}
+      {(effectiveImmersion
+        ? immersionChromeVisible
+        : !settings.cardboardMode || stereoControlsVisible) && (
         <div
-          className={`fixed top-0 z-30 flex items-center hud-safe-top pt-1 ${
+          className={`fixed top-0 z-30 flex items-center hud-safe-top pt-1 transition-opacity duration-200 ${
             settings.cardboardMode
               ? "left-1/2 -translate-x-1/2 gap-0.5 opacity-80"
               : "right-0 hud-safe-x gap-0.5"
@@ -1321,9 +2495,23 @@ export default function App() {
 
           <button
             type="button"
-            onClick={() =>
-              updateSettings({ cardboardMode: !settings.cardboardMode })
-            }
+            onClick={() => setMeshHubOpen(true)}
+            className={`min-w-[40px] min-h-[40px] flex items-center justify-center transition-opacity hud-icon-ink cursor-pointer ${
+              mesh.externalNodes.length > 0
+                ? "text-emerald-950"
+                : settings.meshEnabled
+                  ? "text-zinc-950"
+                  : "text-zinc-900/65 hover:opacity-90"
+            }`}
+            aria-label="Сеть девайсов и камер"
+            title={`Сеть девайсов и камер (${mesh.externalNodes.length})`}
+          >
+            <Radar className="w-4 h-4" />
+          </button>
+
+          <button
+            type="button"
+            onClick={() => void handleToggleCardboard()}
             className={`min-w-[40px] min-h-[40px] flex items-center justify-center transition-opacity hud-icon-ink cursor-pointer ${
               settings.cardboardMode
                 ? "text-zinc-950"
@@ -1337,12 +2525,24 @@ export default function App() {
 
           <button
             type="button"
-            onClick={() => void toggleFullscreen()}
-            className="min-w-[40px] min-h-[40px] flex items-center justify-center text-zinc-950 hover:opacity-75 transition-opacity hud-icon-ink cursor-pointer"
-            aria-label="Полный экран"
-            title="Полный экран"
+            onClick={() => void toggleFullImmersion()}
+            className={`min-w-[40px] min-h-[40px] flex items-center justify-center transition-opacity hud-icon-ink cursor-pointer ${
+              settings.immersionMode || isFullscreen
+                ? "text-emerald-950"
+                : "text-zinc-950 hover:opacity-75"
+            }`}
+            aria-label={
+              settings.immersionMode
+                ? "Выйти из полного погружения"
+                : "Полное погружение и полный экран"
+            }
+            title={
+              settings.immersionMode
+                ? "Выйти из полного погружения (F / Esc)"
+                : "Полное погружение и полный экран (F)"
+            }
           >
-            {isFullscreen ? (
+            {settings.immersionMode || isFullscreen ? (
               <Minimize className="w-4 h-4" />
             ) : (
               <Maximize className="w-4 h-4" />
@@ -1372,7 +2572,12 @@ export default function App() {
       )}
 
       {/* Subtle bare start trigger on idle — zero background box, crisp black ink */}
-      {live.state === "idle" && !settings.cardboardMode && !memoryOpen && !opticsOpen && (
+      {live.state === "idle" &&
+        !settings.cardboardMode &&
+        !settings.immersionMode &&
+        !memoryOpen &&
+        !opticsOpen &&
+        !meshHubOpen && (
         <div
           className="pointer-events-none fixed inset-x-0 bottom-12 z-20 flex justify-center"
         >
@@ -1390,10 +2595,23 @@ export default function App() {
         </div>
       )}
 
-      {live.state === "idle" && settings.cardboardMode && !memoryOpen && !opticsOpen && (
+      {live.state === "idle" &&
+        settings.cardboardMode &&
+        !effectiveImmersion &&
+        !memoryOpen &&
+        !opticsOpen &&
+        !meshHubOpen && (
         <div className="pointer-events-none fixed inset-x-0 bottom-10 z-20 flex justify-center">
           <span className="font-mono text-[9px] font-semibold tracking-wider text-zinc-950 hud-label-ink">
-            двойной тап — эфир
+            {isLandscape ? "двойной тап — эфир" : "поверните телефон горизонтально"}
+          </span>
+        </div>
+      )}
+
+      {awaitingFsTap && settings.cardboardMode && isLandscape && !isFullscreen && (
+        <div className="pointer-events-none fixed inset-x-0 bottom-3 z-20 flex justify-center">
+          <span className="font-mono text-[9px] font-semibold tracking-wider text-zinc-950 hud-label-ink">
+            коснитесь экрана для полного экрана
           </span>
         </div>
       )}
@@ -1426,6 +2644,32 @@ export default function App() {
         settings={settings}
         onChange={updateSettings}
         onClose={() => setOpticsOpen(false)}
+      />
+
+      {/* Multi-Device & Multi-Camera Mesh Hub */}
+      <MeshHubDrawer
+        isOpen={meshHubOpen}
+        settings={settings}
+        connected={mesh.connected}
+        meshPingMs={mesh.meshPingMs}
+        meshError={mesh.meshError}
+        externalNodes={mesh.externalNodes}
+        remoteStreams={mesh.remoteStreams}
+        secondaryStream={mesh.secondaryStream}
+        availableCameras={mesh.availableCameras}
+        secondaryError={mesh.secondaryError}
+        effectiveViewerBearingDeg={mesh.effectiveViewerBearingDeg}
+        fusedContextSummary={mesh.fusedContextSummary}
+        pipNodeId={pipNodeId}
+        onSelectPipNode={setPipNodeId}
+        onChange={updateSettings}
+        onRefreshCameras={() => void mesh.refreshCameras()}
+        onRecenterCompass={mesh.recenterCompass}
+        onSendRemoteOptics={mesh.sendRemoteOptics}
+        onSendMessage={mesh.sendMeshMessage}
+        onSendSpatialPing={mesh.sendSpatialPing}
+        onRequestStream={mesh.requestPeerStream}
+        onClose={() => setMeshHubOpen(false)}
       />
     </div>
   );

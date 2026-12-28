@@ -152,6 +152,7 @@ interface InternalTrack {
   lastAiUpdateMs: number;
   missedAiCount: number;
   blurCoastFrames: number;
+  isLocalFallback?: boolean;
   /** Live skeleton joints stored in grid coords (0..GW, 0..GH), shifted in lockstep with track */
   poseGrid: PoseJoint[];
 }
@@ -621,6 +622,8 @@ export class FastObjectTracker {
   private lastFpSampleMs = 0;
   private lastVideoTime = -1;
   private hasLuma = false;
+  private localFallbackMode = false;
+  private lastLocalScanMs = 0;
 
   constructor() {
     if (typeof document !== "undefined") {
@@ -993,6 +996,27 @@ export class FastObjectTracker {
 
   public setHasExternalPins(flag: boolean): void {
     this.hasExternalPins = flag;
+  }
+
+  public setLocalFallbackMode(flag: boolean): void {
+    if (this.localFallbackMode === flag) return;
+    this.localFallbackMode = flag;
+    if (!flag) {
+      let cleared = false;
+      for (let i = 0; i < MAX_TRACKS; i++) {
+        if (this.pool[i].active && this.pool[i].isLocalFallback) {
+          this.pool[i].active = false;
+          this.pool[i].isLocalFallback = false;
+          this.slotOutputActive[i] = 0;
+          this.workerPool.clearSlot(i);
+          cleared = true;
+        }
+      }
+      if (cleared) {
+        this.rebuildOutputPool();
+        this.slotListeners.forEach((fn) => fn(-1));
+      }
+    }
   }
 
   public getCumulativeShift(): { x: number; y: number } {
@@ -1498,6 +1522,19 @@ export class FastObjectTracker {
 
     this.mergeAiFaces(faces, shiftX, shiftY, nowMs);
 
+    // Semantic AI detections always replace local-CV fallback tracks cleanly
+    if (objects.length > 0) {
+      this.localFallbackMode = false;
+      for (let i = 0; i < MAX_TRACKS; i++) {
+        if (this.pool[i].active && this.pool[i].isLocalFallback) {
+          this.pool[i].active = false;
+          this.pool[i].isLocalFallback = false;
+          this.slotOutputActive[i] = 0;
+          this.workerPool.clearSlot(i);
+        }
+      }
+    }
+
     const totalShiftNorm = Math.hypot(shiftX / GW, shiftY / GH);
     const largePanOccurred = totalShiftNorm > 0.42;
 
@@ -1725,12 +1762,12 @@ export class FastObjectTracker {
           this.shakeLevel > 0.2 || trackSpeed > 24 || totalShiftNorm > 0.08;
         let blend = 0;
         if (stationaryLock) {
-          blend = 0;
+          blend = errDist > 5 ? 0.52 : 0;
         } else if (isDynamic) {
-          blend = errDist > 24 ? 0.7 : errDist > 10 ? 0.45 : 0.0;
+          blend = errDist > 18 ? 0.85 : errDist > 6 ? 0.65 : 0.32;
         } else {
           blend =
-            errDist > 18 ? 0.88 : errDist > 7 ? 0.62 : errDist > 3.2 ? 0.35 : 0.0;
+            errDist > 14 ? 0.92 : errDist > 5 ? 0.72 : errDist > 2 ? 0.48 : 0.2;
         }
 
         if (blend > 0) {
@@ -1830,6 +1867,7 @@ export class FastObjectTracker {
           tr.lastAiUpdateMs = nowMs;
           tr.missedAiCount = 0;
           tr.blurCoastFrames = 0;
+          tr.isLocalFallback = false;
           tr.poseGrid = incomingPoseGrid;
           tr.patchReady = this.hasLuma
             ? samplePatch(this.luma, clampedCx, clampedCy, halfX, halfY, tr.patch)
@@ -1881,9 +1919,9 @@ export class FastObjectTracker {
       if (
         outEdge ||
         !patchAlive ||
-        tr.missedAiCount >= 2 ||
-        tr.confidence <= 0.22 ||
-        nowMs - tr.lastAiUpdateMs > 5000
+        tr.missedAiCount >= 1 ||
+        tr.confidence <= 0.28 ||
+        nowMs - tr.lastAiUpdateMs > 3400
       ) {
         tr.active = false;
         tr.poseGrid = [];
@@ -1997,9 +2035,11 @@ export class FastObjectTracker {
 
     if (!anyActive && !anyFace) {
       this.activeOutputCount = 0;
-      const sampleInterval = this.scanActive || this.hasExternalPins ? 28 : 260;
+      const sampleInterval =
+        this.localFallbackMode || this.scanActive || this.hasExternalPins ? 28 : 260;
       if (
-        ((this.scanActive || this.hasExternalPins) && isNewVideoFrame) ||
+        ((this.localFallbackMode || this.scanActive || this.hasExternalPins) &&
+          isNewVideoFrame) ||
         nowMs - this.lastFpSampleMs >= sampleInterval
       ) {
         if (this.ingestVideoFrame(video)) {
@@ -2015,9 +2055,13 @@ export class FastObjectTracker {
           }
           if (videoTime >= 0) this.lastVideoTime = videoTime;
           this.lastFpSampleMs = nowMs;
+          if (this.localFallbackMode && nowMs - this.lastLocalScanMs >= 380) {
+            this.lastLocalScanMs = nowMs;
+            this.runLocalVisionFallback(nowMs);
+          }
         }
       }
-      return 0;
+      return this.activeOutputCount;
     }
 
     const gotFrame = isNewVideoFrame ? this.ingestVideoFrame(video) : false;
@@ -2151,8 +2195,186 @@ export class FastObjectTracker {
       }
     }
 
+    if (this.localFallbackMode && nowMs - this.lastLocalScanMs >= 520) {
+      this.lastLocalScanMs = nowMs;
+      this.runLocalVisionFallback(nowMs);
+    }
+
     this.rebuildOutputPool();
     return this.activeOutputCount;
+  }
+
+  /**
+   * Pure on-device salient contrast & motion detector when AI Vision quota is rate-limited.
+   * Feeds into the exact same 60 FPS Web Worker tracker so AR corners & labels stay responsive.
+   */
+  private runLocalVisionFallback(nowMs: number): void {
+    if (!this.hasLuma) return;
+    const cols = 10;
+    const rows = 6;
+    const cellW = Math.floor(GW / cols);
+    const cellH = Math.floor(GH / rows);
+    const candidates: Array<{ cx: number; cy: number; score: number; moving: boolean }> = [];
+
+    for (let r = 0; r < rows; r++) {
+      const y0 = r * cellH + 2;
+      const y1 = Math.min(GH - 3, (r + 1) * cellH - 2);
+      for (let c = 0; c < cols; c++) {
+        const x0 = c * cellW + 2;
+        const x1 = Math.min(GW - 3, (c + 1) * cellW - 2);
+        let gradSum = 0;
+        let diffSum = 0;
+        let count = 0;
+        for (let y = y0; y <= y1; y += 2) {
+          const rowOff = y * GW;
+          for (let x = x0; x <= x1; x += 2) {
+            const p = rowOff + x;
+            const gx = Math.abs(this.luma[p + 1] - this.luma[p - 1]);
+            const gy = Math.abs(this.luma[p + GW] - this.luma[p - GW]);
+            gradSum += gx + gy;
+            if (this.hasPrevLuma && this.camSpeed < 1.5) {
+              diffSum += Math.abs(this.luma[p] - this.prevLuma[p]);
+            }
+            count++;
+          }
+        }
+        if (count === 0) continue;
+        const avgGrad = gradSum / count;
+        const avgDiff = diffSum / count;
+        // Weight edge center mildly so salient foreground subjects win over outer borders
+        const dxCenter = (c + 0.5) / cols - 0.5;
+        const dyCenter = (r + 0.5) / rows - 0.5;
+        const centerBoost = 1.18 - Math.hypot(dxCenter, dyCenter) * 0.45;
+        const score = (avgGrad * 0.85 + avgDiff * 1.9) * centerBoost;
+        if (avgGrad >= 18 || avgDiff >= 14) {
+          candidates.push({
+            cx: (c + 0.5) * cellW,
+            cy: (r + 0.5) * cellH,
+            score,
+            moving: avgDiff >= 15,
+          });
+        }
+      }
+    }
+
+    candidates.sort((a, b) => b.score - a.score);
+    const chosen: typeof candidates = [];
+    for (let i = 0; i < candidates.length && chosen.length < 4; i++) {
+      const cand = candidates[i];
+      if (chosen.some((k) => Math.hypot(k.cx - cand.cx, k.cy - cand.cy) < 34)) {
+        continue;
+      }
+      chosen.push(cand);
+    }
+
+    if (chosen.length === 0) return;
+
+    const useWorkers = this.workerPool.isAvailable();
+    const used = new Uint8Array(MAX_TRACKS);
+
+    for (let i = 0; i < chosen.length; i++) {
+      const det = chosen[i];
+      let matchSlot = -1;
+      let bestDist = 30;
+      for (let s = 0; s < MAX_TRACKS; s++) {
+        const tr = this.pool[s];
+        if (!tr.active || used[s]) continue;
+        const d = Math.hypot(tr.cx - det.cx, tr.cy - det.cy);
+        if (d < bestDist) {
+          bestDist = d;
+          matchSlot = s;
+        }
+      }
+
+      const kind: TrackKind = det.moving ? "action" : "object";
+      const label = det.moving ? "Движение" : `Объект ${i + 1}`;
+      const bw = det.moving ? 30 : 28;
+      const bh = det.moving ? 24 : 22;
+
+      if (matchSlot >= 0) {
+        used[matchSlot] = 1;
+        const tr = this.pool[matchSlot];
+        if (tr.isLocalFallback) {
+          tr.kind = kind;
+          tr.label = label;
+          tr.cx += (det.cx - tr.cx) * 0.45;
+          tr.cy += (det.cy - tr.cy) * 0.45;
+          tr.confidence = 0.85;
+          tr.lastAiUpdateMs = nowMs;
+        }
+      } else {
+        let freeSlot = -1;
+        for (let s = 0; s < MAX_TRACKS; s++) {
+          if (!this.pool[s].active) {
+            freeSlot = s;
+            break;
+          }
+        }
+        if (freeSlot >= 0) {
+          used[freeSlot] = 1;
+          const tr = this.pool[freeSlot];
+          tr.active = true;
+          tr.isLocalFallback = true;
+          tr.id = this.nextId++;
+          tr.kind = kind;
+          tr.label = label;
+          tr.action = det.moving ? "активность" : "локал. трек";
+          tr.detail = "";
+          tr.distance = "";
+          tr.cx = det.cx;
+          tr.cy = det.cy;
+          tr.w = bw;
+          tr.h = bh;
+          tr.segCx = det.cx;
+          tr.segCy = det.cy;
+          tr.segW = bw;
+          tr.segH = bh;
+          tr.motionEnergy = det.moving ? 0.65 : 0.1;
+          tr.vx = 0;
+          tr.vy = 0;
+          tr.depth = clamp(0.35 + (det.cy / GH) * 0.45, 0.2, 0.9);
+          tr.hasAiDepth = false;
+          tr.plane = "front";
+          tr.tiltX = 0;
+          tr.tiltY = 0;
+          tr.roll = 0;
+          tr.occluded = false;
+          tr.confidence = 0.84;
+          tr.lastAiUpdateMs = nowMs;
+          tr.missedAiCount = 0;
+          tr.blurCoastFrames = 0;
+          tr.poseGrid = [];
+          const halfX = clamp(bw * 0.32, 4, 22);
+          const halfY = clamp(bh * 0.32, 4, 16);
+          tr.patchReady = samplePatch(this.luma, det.cx, det.cy, halfX, halfY, tr.patch);
+          if (useWorkers) {
+            this.workerPool.initSlot(freeSlot, {
+              id: tr.id,
+              kind: tr.kind,
+              cx: tr.cx,
+              cy: tr.cy,
+              w: tr.w,
+              h: tr.h,
+              confidence: tr.confidence,
+              patch: tr.patchReady ? tr.patch : null,
+            });
+          }
+        }
+      }
+    }
+
+    for (let s = 0; s < MAX_TRACKS; s++) {
+      const tr = this.pool[s];
+      if (tr.active && tr.isLocalFallback && !used[s] && nowMs - tr.lastAiUpdateMs > 1500) {
+        tr.active = false;
+        tr.isLocalFallback = false;
+        this.slotOutputActive[s] = 0;
+        this.workerPool.clearSlot(s);
+      }
+    }
+
+    this.rebuildOutputPool();
+    this.slotListeners.forEach((fn) => fn(-1));
   }
 
   public getTrackCount(): number {

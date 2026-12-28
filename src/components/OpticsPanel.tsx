@@ -67,6 +67,24 @@ export function OpticsPanel({
             />
           </label>
           <label className="flex items-center justify-between py-1 cursor-pointer">
+            <span className="text-white/80">Полное погружение (скрыть кнопки и HUD)</span>
+            <input
+              type="checkbox"
+              checked={settings.immersionMode}
+              onChange={(e) => onChange({ immersionMode: e.target.checked })}
+              className="accent-white w-4 h-4"
+            />
+          </label>
+          <label className="flex items-center justify-between py-1 cursor-pointer">
+            <span className="text-white/80">Радар камер за пределами кадра</span>
+            <input
+              type="checkbox"
+              checked={settings.showEdgeRadar}
+              onChange={(e) => onChange({ showEdgeRadar: e.target.checked })}
+              className="accent-white w-4 h-4"
+            />
+          </label>
+          <label className="flex items-center justify-between py-1 cursor-pointer">
             <span className="text-white/80">Транскрипция речи</span>
             <input
               type="checkbox"
@@ -94,15 +112,6 @@ export function OpticsPanel({
             />
           </label>
           <label className="flex items-center justify-between py-1 cursor-pointer">
-            <span className="text-white/80">Метки объектов и описание кадра</span>
-            <input
-              type="checkbox"
-              checked={settings.showSpatialLabels}
-              onChange={(e) => onChange({ showSpatialLabels: e.target.checked })}
-              className="accent-white w-4 h-4"
-            />
-          </label>
-          <label className="flex items-center justify-between py-1 cursor-pointer">
             <span className="text-white/80">Прицел по центру</span>
             <input
               type="checkbox"
@@ -112,20 +121,11 @@ export function OpticsPanel({
             />
           </label>
           <label className="flex items-center justify-between py-1 cursor-pointer">
-            <span className="text-white/80">3D-маска лиц и узнавание</span>
+            <span className="text-white/80">Метки объектов и описание кадра</span>
             <input
               type="checkbox"
-              checked={settings.showFaceMask}
-              onChange={(e) => onChange({ showFaceMask: e.target.checked })}
-              className="accent-white w-4 h-4"
-            />
-          </label>
-          <label className="flex items-center justify-between py-1 cursor-pointer">
-            <span className="text-white/80">Скелеты людей</span>
-            <input
-              type="checkbox"
-              checked={settings.showSkeletons}
-              onChange={(e) => onChange({ showSkeletons: e.target.checked })}
+              checked={settings.showSpatialLabels}
+              onChange={(e) => onChange({ showSpatialLabels: e.target.checked })}
               className="accent-white w-4 h-4"
             />
           </label>
@@ -175,21 +175,66 @@ export function OpticsPanel({
 
         {/* Cardboard sliders */}
         <div className="flex flex-col gap-3 pt-2 border-t border-white/10 text-xs">
+          <p className="text-[11px] text-white/55 leading-snug">
+            Можно настраивать здесь, голосом («Око, раздвинь глаза / усиль погружение») или удалённо через сеть девайсов.
+          </p>
+
+          <label className="flex flex-col gap-1">
+            <span className="flex justify-between text-white/75 font-medium">
+              <span>Расстояние между глаз (разнос окон)</span>
+              <span className="font-mono tabular-nums text-white/95">
+                {settings.cardboardEyeGapPx}px
+              </span>
+            </span>
+            <input
+              type="range"
+              min={0}
+              max={140}
+              step={2}
+              value={settings.cardboardEyeGapPx}
+              onChange={(e) =>
+                onChange({ cardboardEyeGapPx: Number(e.target.value) })
+              }
+              className="accent-white w-full"
+            />
+          </label>
+
           <label className="flex flex-col gap-1">
             <span className="flex justify-between text-white/70">
-              <span>Смещение глаз (IPD)</span>
+              <span>Смещение центров (IPD)</span>
               <span className="font-mono tabular-nums text-white/90">
+                {settings.eyeSeparationPx > 0 ? "+" : ""}
                 {settings.eyeSeparationPx}px
               </span>
             </span>
             <input
               type="range"
-              min={-24}
-              max={24}
+              min={-48}
+              max={48}
               step={1}
               value={settings.eyeSeparationPx}
               onChange={(e) =>
                 onChange({ eyeSeparationPx: Number(e.target.value) })
+              }
+              className="accent-white w-full"
+            />
+          </label>
+
+          <label className="flex flex-col gap-1">
+            <span className="flex justify-between text-white/75 font-medium">
+              <span>Эффект погружения (Cardboard)</span>
+              <span className="font-mono tabular-nums text-white/95">
+                {settings.cardboardImmersion}%
+              </span>
+            </span>
+            <input
+              type="range"
+              min={0}
+              max={100}
+              step={5}
+              value={settings.cardboardImmersion}
+              onChange={(e) =>
+                onChange({ cardboardImmersion: Number(e.target.value) })
               }
               className="accent-white w-full"
             />
@@ -297,26 +342,6 @@ export function OpticsPanel({
 
           <label className="flex flex-col gap-1">
             <span className="flex justify-between text-white/70">
-              <span>Масштаб маски лица</span>
-              <span className="font-mono tabular-nums text-white/90">
-                {Math.round(settings.faceMaskScale * 100)}%
-              </span>
-            </span>
-            <input
-              type="range"
-              min={0.7}
-              max={1.4}
-              step={0.02}
-              value={settings.faceMaskScale}
-              onChange={(e) =>
-                onChange({ faceMaskScale: Number(e.target.value) })
-              }
-              className="accent-white w-full"
-            />
-          </label>
-
-          <label className="flex flex-col gap-1">
-            <span className="flex justify-between text-white/70">
               <span>Смещение камер (стереобаза)</span>
               <span className="font-mono tabular-nums text-white/90">
                 {settings.stereoCameraOffsetPx}px
@@ -359,7 +384,9 @@ export function OpticsPanel({
             type="button"
             onClick={() =>
               onChange({
+                cardboardEyeGapPx: 36,
                 eyeSeparationPx: 0,
+                cardboardImmersion: 65,
                 hudConvergencePx: 12,
                 lensZoom: 1,
                 floorTiltOffsetDeg: 0,

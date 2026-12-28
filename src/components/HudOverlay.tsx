@@ -4,6 +4,7 @@ import type {
   HudNotice,
   LiveConnectionState,
   LiveMetrics,
+  MeshNodeTelemetry,
   TranscriptEntry,
 } from "../types";
 
@@ -31,7 +32,13 @@ interface HudOverlayProps {
   cameraError: string | null;
   isSynced: boolean;
   greetingText: string;
+  immersionMode?: boolean;
+  meshNodesCount?: number;
+  meshConnected?: boolean;
+  meshNodes?: MeshNodeTelemetry[];
   onOpenMemory?: () => void;
+  onOpenMesh?: () => void;
+  onSelectMeshNode?: (node: MeshNodeTelemetry) => void;
 }
 
 const STATE_LABELS: Record<LiveConnectionState, string> = {
@@ -66,7 +73,13 @@ export function HudOverlay({
   cameraError,
   isSynced,
   greetingText,
+  immersionMode = false,
+  meshNodesCount = 0,
+  meshConnected = false,
+  meshNodes = [],
   onOpenMemory,
+  onOpenMesh,
+  onSelectMeshNode,
 }: HudOverlayProps) {
   const isLive = state === "listening" || state === "speaking";
 
@@ -109,18 +122,25 @@ export function HudOverlay({
   if (showSpatialLabels && isRateLimited) {
     metricParts.push("лимит ИИ");
   }
+  const p2pNodesCount = meshNodes.filter((n) => n.p2pStatus === "open").length;
+  if (p2pNodesCount > 0) {
+    metricParts.push(`P2P ⚡${p2pNodesCount}`);
+  } else if (meshNodesCount > 0) {
+    metricParts.push(`сеть ${meshNodesCount}`);
+  }
 
   return (
     <div
       className="pointer-events-none absolute inset-0 flex flex-col justify-between overflow-hidden"
       style={translateStyle}
     >
-      {/* Top minimal unboxed micro-status + FPS/latency metrics (crisp black ink) */}
-      <div
-        className={`flex flex-col gap-0.5 hud-safe-top ${
-          isStereo ? "px-4 pt-3" : "hud-safe-x pt-3"
-        }`}
-      >
+      {/* Top minimal unboxed micro-status + FPS/latency metrics (hidden during Full Immersion) */}
+      {!immersionMode ? (
+        <div
+          className={`flex flex-col gap-0.5 hud-safe-top ${
+            isStereo ? "px-4 pt-3" : "hud-safe-x pt-3"
+          }`}
+        >
         <div
           className={`flex items-center gap-2 font-mono tracking-wider hud-text ${
             isStereo ? "text-[9px]" : "text-[11px]"
@@ -167,6 +187,35 @@ export function HudOverlay({
               </span>
             </>
           )}
+          {meshConnected && (
+            <>
+              <span aria-hidden="true" className="text-zinc-900/50">
+                ·
+              </span>
+              {onOpenMesh ? (
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onOpenMesh();
+                  }}
+                  className={`pointer-events-auto font-semibold hover:opacity-75 transition-opacity cursor-pointer ${
+                    meshNodesCount > 0 ? "text-emerald-950" : "text-zinc-900/80"
+                  }`}
+                >
+                  {meshNodesCount > 0 ? `в сети ${meshNodesCount}` : "сеть онлайн"}
+                </button>
+              ) : (
+                <span
+                  className={`font-semibold ${
+                    meshNodesCount > 0 ? "text-emerald-950" : "text-zinc-900/80"
+                  }`}
+                >
+                  {meshNodesCount > 0 ? `в сети ${meshNodesCount}` : "сеть онлайн"}
+                </span>
+              )}
+            </>
+          )}
         </div>
 
         {/* Bare monospace real-time FPS & latency telemetry */}
@@ -190,7 +239,43 @@ export function HudOverlay({
             {sceneDescription}
           </p>
         )}
-      </div>
+
+        {/* Live auto-discovered peer devices strip (works in both Mono & Cardboard Stereo) */}
+        {meshNodes.length > 0 && (
+          <div
+            className={`flex flex-wrap items-center gap-x-2 gap-y-0.5 pt-0.5 font-mono font-semibold text-emerald-950 hud-label-ink ${
+              isStereo ? "text-[7.5px]" : "text-[10px]"
+            }`}
+          >
+            <span className="text-zinc-900/75">девайсы:</span>
+            {meshNodes.slice(0, isStereo ? 4 : 6).map((node) => (
+              <button
+                key={node.nodeId}
+                type="button"
+                onClick={(e) => {
+                  if (!onSelectMeshNode) return;
+                  e.stopPropagation();
+                  onSelectMeshNode(node);
+                }}
+                className={`inline-flex items-center gap-1 ${
+                  onSelectMeshNode
+                    ? "pointer-events-auto cursor-pointer hover:opacity-70 underline decoration-emerald-900/40"
+                    : ""
+                }`}
+              >
+                <span
+                  className="inline-block w-1.5 h-1.5 rounded-full bg-emerald-700"
+                  aria-hidden="true"
+                />
+                <span>{node.name}</span>
+              </button>
+            ))}
+          </div>
+        )}
+        </div>
+      ) : (
+        <div />
+      )}
 
       {/* Subtle center spatial reticle (pure hairline SVG in dark ink with optical halo) */}
       <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
@@ -268,8 +353,8 @@ export function HudOverlay({
           </div>
         )}
 
-        {/* Quiet bare greeting while idle */}
-        {state === "idle" && (
+        {/* Quiet bare greeting while idle (hidden in Full Immersion) */}
+        {!immersionMode && state === "idle" && (
           <p
             className={`mx-auto text-center font-sans font-semibold text-zinc-950 hud-label-ink leading-snug ${
               isStereo ? "text-[9px] max-w-[90%] mb-5" : "text-[12px] max-w-md mb-9"
@@ -317,38 +402,40 @@ export function HudOverlay({
         )}
 
         {/* Bottom bare corner line: real-time audio waveform visualizer + memory count */}
-        <div className="flex items-end justify-between pt-0.5 gap-2">
-          <div className="flex items-center gap-2">
-            <AudioVisualizer
-              samplesRef={waveformSamplesRef}
-              state={state}
-              isMuted={isMuted}
-              compact={isStereo}
-            />
-          </div>
-
-          {onOpenMemory && !isStereo ? (
-            <button
-              type="button"
-              onClick={onOpenMemory}
-              className="pointer-events-auto min-h-[36px] flex items-center gap-1.5 font-mono text-[10px] font-semibold tracking-wider text-zinc-950 hover:opacity-75 transition-opacity hud-label-ink whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              <span className="tabular-nums">люди {peopleCount}</span>
-              <span aria-hidden="true" className="text-zinc-900/50">
-                ·
-              </span>
-              <span className="tabular-nums">факты {memoriesCount}</span>
-            </button>
-          ) : (
-            <div
-              className={`font-mono font-semibold tracking-wider text-zinc-950 hud-label-ink tabular-nums whitespace-nowrap ${
-                isStereo ? "text-[8px]" : "text-[10px]"
-              }`}
-            >
-              люди {peopleCount} · факты {memoriesCount}
+        {!immersionMode && (
+          <div className="flex items-end justify-between pt-0.5 gap-2">
+            <div className="flex items-center gap-2">
+              <AudioVisualizer
+                samplesRef={waveformSamplesRef}
+                state={state}
+                isMuted={isMuted}
+                compact={isStereo}
+              />
             </div>
-          )}
-        </div>
+
+            {onOpenMemory && !isStereo ? (
+              <button
+                type="button"
+                onClick={onOpenMemory}
+                className="pointer-events-auto min-h-[36px] flex items-center gap-1.5 font-mono text-[10px] font-semibold tracking-wider text-zinc-950 hover:opacity-75 transition-opacity hud-label-ink whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <span className="tabular-nums">люди {peopleCount}</span>
+                <span aria-hidden="true" className="text-zinc-900/50">
+                  ·
+                </span>
+                <span className="tabular-nums">факты {memoriesCount}</span>
+              </button>
+            ) : (
+              <div
+                className={`font-mono font-semibold tracking-wider text-zinc-950 hud-label-ink tabular-nums whitespace-nowrap ${
+                  isStereo ? "text-[8px]" : "text-[10px]"
+                }`}
+              >
+                люди {peopleCount} · факты {memoriesCount}
+              </div>
+            )}
+          </div>
+        )}
       </div>
     </div>
   );

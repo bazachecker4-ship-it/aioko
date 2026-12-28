@@ -1,6 +1,5 @@
 import { useEffect, useRef, type MutableRefObject } from "react";
 import type {
-  FaceLandmark,
   FastObjectTracker,
   PlaneKind,
   TrackKind,
@@ -39,17 +38,16 @@ interface SpatialLabelsLayerProps {
 }
 
 const MAX_NODES = 15;
-const MAX_FACES = 4;
 const MAX_PINS = 12;
 const TWO_PI = Math.PI * 2;
 const DEG2RAD = Math.PI / 180;
 const SVG_NS = "http://www.w3.org/2000/svg";
 
-// Zero-lag tuned One Euro Filter + short forward velocity extrapolation
-const EURO_MIN_CUTOFF = 2.6;
-const EURO_BETA = 0.14;
-const EURO_D_CUTOFF = 1.2;
-const VELOCITY_LEAD_SEC = 0.032;
+// Zero-lag tuned One Euro Filter + brief velocity lead
+const EURO_MIN_CUTOFF = 3.2;
+const EURO_BETA = 0.16;
+const EURO_D_CUTOFF = 1.4;
+const VELOCITY_LEAD_SEC = 0.028;
 
 const PLANE_LABELS: Record<PlaneKind, string> = {
   wall: "стена",
@@ -60,181 +58,19 @@ const PLANE_LABELS: Record<PlaneKind, string> = {
   front: "",
 };
 
-// Canonical 3D anatomical face mesh (33 vertices: +z out toward viewer, -y up, +y down)
-// Inter-ocular span: |0.38 - (-0.38)| = 0.76 units; face height chin-forehead ≈ 2.12 units.
-const FACE_VERTS_3D: ReadonlyArray<readonly [number, number, number]> = [
-  [0.0, -1.04, 0.14], // 0: forehead center
-  [-0.56, -0.90, -0.05], // 1: forehead left
-  [0.56, -0.90, -0.05], // 2: forehead right
-  [-0.86, -0.44, -0.34], // 3: temple left
-  [0.86, -0.44, -0.34], // 4: temple right
-  [-0.88, 0.10, -0.22], // 5: cheekbone left
-  [0.88, 0.10, -0.22], // 6: cheekbone right
-  [-0.66, 0.64, -0.22], // 7: jaw left
-  [0.66, 0.64, -0.22], // 8: jaw right
-  [0.0, 1.04, 0.14], // 9: chin
-  [0.0, -0.42, 0.34], // 10: glabella
-  [-0.64, -0.46, 0.14], // 11: brow left outer
-  [-0.38, -0.54, 0.28], // 12: brow left peak
-  [-0.18, -0.46, 0.32], // 13: brow left inner
-  [0.18, -0.46, 0.32], // 14: brow right inner
-  [0.38, -0.54, 0.28], // 15: brow right peak
-  [0.64, -0.46, 0.14], // 16: brow right outer
-  [-0.56, -0.22, 0.15], // 17: left eye outer
-  [-0.38, -0.30, 0.26], // 18: left eye top
-  [-0.19, -0.21, 0.28], // 19: left eye inner
-  [-0.38, -0.14, 0.25], // 20: left eye bottom
-  [0.56, -0.22, 0.15], // 21: right eye outer
-  [0.38, -0.30, 0.26], // 22: right eye top
-  [0.19, -0.21, 0.28], // 23: right eye inner
-  [0.38, -0.14, 0.25], // 24: right eye bottom
-  [0.0, -0.10, 0.44], // 25: nose bridge mid
-  [0.0, 0.18, 0.60], // 26: nose tip
-  [-0.20, 0.22, 0.36], // 27: nose left wing
-  [0.20, 0.22, 0.36], // 28: nose right wing
-  [-0.36, 0.50, 0.22], // 29: lip left corner
-  [0.0, 0.43, 0.37], // 30: lip top center
-  [0.36, 0.50, 0.22], // 31: lip right corner
-  [0.0, 0.62, 0.34], // 32: lip bottom center
-  [-0.38, -0.22, 0.27], // 33: left iris center
-  [0.38, -0.22, 0.27], // 34: right iris center
-];
-const FACE_VERT_COUNT = FACE_VERTS_3D.length;
-
-// Smooth closed/open contour index chains for organic anatomical rendering
-const JAW_CHAIN = [0, 2, 4, 6, 8, 9, 7, 5, 3, 1];
-const BROW_L_CHAIN = [11, 12, 13];
-const BROW_R_CHAIN = [14, 15, 16];
-const EYE_L_CHAIN = [17, 18, 19, 20];
-const EYE_R_CHAIN = [21, 22, 23, 24];
-const NOSE_BRIDGE_CHAIN = [10, 25, 26];
-const NOSE_WING_CHAIN = [27, 26, 28];
-const LIP_UPPER_CHAIN = [29, 30, 31];
-const LIP_LOWER_CHAIN = [29, 32, 31];
-const MERIDIAN_CHAIN = [0, 10, 25, 26, 30, 32, 9];
-const CHEEK_ARC_CHAIN = [5, 27, 26, 28, 6];
-const FOREHEAD_ARC_CHAIN = [3, 11, 10, 16, 4];
-
-// Articulated skeleton connections
-const SKELETON_BONES: ReadonlyArray<readonly [string, string]> = [
-  ["le", "re"],
-  ["le", "nose"],
-  ["re", "nose"],
-  ["ls", "rs"],
-  ["ls", "lh"],
-  ["rs", "rh"],
-  ["lh", "rh"],
-  ["ls", "lel"],
-  ["lel", "lw"],
-  ["rs", "rel"],
-  ["rel", "rw"],
-  ["lh", "lk"],
-  ["lk", "la"],
-  ["rh", "rk"],
-  ["rk", "ra"],
-];
-
-const JOINT_IDS = [
-  "nose",
-  "le",
-  "re",
-  "ls",
-  "rs",
-  "lel",
-  "rel",
-  "lw",
-  "rw",
-  "lh",
-  "rh",
-  "lk",
-  "rk",
-  "la",
-  "ra",
-];
-
-const PLANE_QUAD_LOCAL: ReadonlyArray<readonly [number, number]> = [
-  [-1, -1],
-  [1, -1],
-  [1, 1],
-  [-1, 1],
-];
-
-const CORNER_POS = [
-  "top:0;left:0;border-top:1.5px solid;border-left:1.5px solid;border-top-left-radius:3px;",
-  "top:0;right:0;border-top:1.5px solid;border-right:1.5px solid;border-top-right-radius:3px;",
-  "bottom:0;left:0;border-bottom:1.5px solid;border-left:1.5px solid;border-bottom-left-radius:3px;",
-  "bottom:0;right:0;border-bottom:1.5px solid;border-right:1.5px solid;border-bottom-right-radius:3px;",
-];
-
-interface SkeletonRefs {
-  group: SVGGElement;
-  bones: SVGLineElement[];
-  neckLine: SVGLineElement;
-  spineLine: SVGLineElement;
-  headOval: SVGEllipseElement;
-  joints: Record<string, SVGCircleElement>;
-  visible: boolean;
-  lastStrokeW: string;
-  lastSig: string;
-  lastOpacity: string;
-}
-
-interface FaceNodeRefs {
-  group: SVGGElement;
-  jawPath: SVGPathElement;
-  meridianPath: SVGPathElement;
-  cheekArcPath: SVGPathElement;
-  foreheadArcPath: SVGPathElement;
-  browLPath: SVGPathElement;
-  browRPath: SVGPathElement;
-  eyeLPath: SVGPathElement;
-  eyeRPath: SVGPathElement;
-  noseBridgePath: SVGPathElement;
-  noseWingPath: SVGPathElement;
-  lipUpperPath: SVGPathElement;
-  lipLowerPath: SVGPathElement;
-  irisL: SVGCircleElement;
-  irisR: SVGCircleElement;
-  noseTip: SVGCircleElement;
-  normalRay: SVGLineElement;
-  label: HTMLDivElement;
-  accentBar: HTMLSpanElement;
-  title: HTMLSpanElement;
-  expr: HTMLSpanElement;
-  smoothYaw: number;
-  smoothPitch: number;
-  smoothRoll: number;
-  smoothCx: number;
-  smoothCy: number;
-  smoothW: number;
-  smoothH: number;
-  smoothDepth: number;
-  boundId: number;
-  projX: Float32Array;
-  projY: Float32Array;
-  projZ: Float32Array;
-  lastStateKey: string;
-  lastLabelTransform: string;
-  lastOpacity: string;
-  lastMatched: string;
-}
-
 interface LabelNodeRefs {
-  segBox: HTMLDivElement;
-  segCorners: HTMLSpanElement[];
-  anchorDot: HTMLDivElement;
+  anchorRoot: HTMLDivElement;
+  surfaceRing: HTMLSpanElement;
+  anchorShadow: HTMLSpanElement;
   anchorCore: HTMLSpanElement;
   anchorPulse: HTMLSpanElement;
   labelRoot: HTMLDivElement;
   accentBar: HTMLSpanElement;
   title: HTMLSpanElement;
+  distBadge: HTMLSpanElement;
   detail: HTMLSpanElement;
-  leaderLine: SVGLineElement;
-  planeShadow: SVGEllipseElement;
-  planePoly: SVGPolygonElement;
-  planeNormal: SVGLineElement;
-  velocityTick: SVGLineElement;
-  skeleton: SkeletonRefs;
+  tetherHalo: SVGPathElement;
+  tetherLine: SVGPathElement;
   boundId: number;
   kind: TrackKind;
   hasFilter: boolean;
@@ -245,10 +81,6 @@ interface LabelNodeRefs {
   lastFilterMs: number;
   smoothX: number;
   smoothY: number;
-  smoothSegX: number;
-  smoothSegY: number;
-  smoothSegW: number;
-  smoothSegH: number;
   labelX: number;
   labelY: number;
   smoothDepth: number;
@@ -260,21 +92,17 @@ interface LabelNodeRefs {
   boxW: number;
   boxH: number;
   occluded: boolean;
-  motionEnergy: number;
-  labelOffX: number;
-  labelOffY: number;
   lastAnchorTransform: string;
-  lastSegTransform: string;
-  lastSegW: string;
-  lastSegH: string;
+  lastRingTransform: string;
+  lastShadowTransform: string;
   lastLabelTransform: string;
   lastOpacity: string;
   lastZIndex: string;
-  lastLineState: string;
-  lastPlaneState: string;
-  lastShadowState: string;
-  lastVelState: string;
+  lastTetherState: string;
   lastKindStyle: string;
+  lastTitle: string;
+  lastDist: string;
+  lastDetail: string;
 }
 
 interface PlacedRect {
@@ -282,18 +110,6 @@ interface PlacedRect {
   y1: number;
   x2: number;
   y2: number;
-}
-
-interface NativeFaceDetector {
-  detect: (source: HTMLVideoElement) => Promise<
-    Array<{
-      boundingBox: { x: number; y: number; width: number; height: number };
-      landmarks?: Array<{
-        type: string;
-        locations: Array<{ x: number; y: number }>;
-      }>;
-    }>
-  >;
 }
 
 function clamp(v: number, min: number, max: number): number {
@@ -337,113 +153,19 @@ function rectsOverlap(
   return ax1 < b.x2 && ax2 > b.x1 && ay1 < b.y2 && ay2 > b.y1;
 }
 
-function rotate3D(
-  x: number,
-  y: number,
-  z: number,
-  sinY: number,
-  cosY: number,
-  sinP: number,
-  cosP: number,
-  sinR: number,
-  cosR: number
-): [number, number, number] {
-  const x1 = x * cosY + z * sinY;
-  const z1 = -x * sinY + z * cosY;
-  const y2 = y * cosP - z1 * sinP;
-  const z2 = y * sinP + z1 * cosP;
-  const x3 = x1 * cosR - y2 * sinR;
-  const y3 = x1 * sinR + y2 * cosR;
-  return [x3, y3, z2];
-}
-
-/** Builds a smooth organic quadratic Bezier SVG path through projected vertices. */
-function buildSmoothPath(
-  indices: readonly number[],
-  px: Float32Array,
-  py: Float32Array,
-  closed: boolean
-): string {
-  const n = indices.length;
-  if (n < 2) return "";
-  if (n === 2) {
-    return `M${px[indices[0]].toFixed(1)},${py[indices[0]].toFixed(1)}L${px[
-      indices[1]
-    ].toFixed(1)},${py[indices[1]].toFixed(1)}`;
-  }
-
-  if (closed) {
-    const last = indices[n - 1];
-    const first = indices[0];
-    let d = `M${((px[last] + px[first]) * 0.5).toFixed(1)},${(
-      (py[last] + py[first]) *
-      0.5
-    ).toFixed(1)}`;
-    for (let i = 0; i < n; i++) {
-      const curr = indices[i];
-      const next = indices[(i + 1) % n];
-      const mx = (px[curr] + px[next]) * 0.5;
-      const my = (py[curr] + py[next]) * 0.5;
-      d += `Q${px[curr].toFixed(1)},${py[curr].toFixed(1)},${mx.toFixed(1)},${my.toFixed(
-        1
-      )}`;
-    }
-    return d + "Z";
-  }
-
-  let d = `M${px[indices[0]].toFixed(1)},${py[indices[0]].toFixed(1)}`;
-  for (let i = 1; i < n - 1; i++) {
-    const curr = indices[i];
-    const next = indices[i + 1];
-    const mx = (px[curr] + px[next]) * 0.5;
-    const my = (py[curr] + py[next]) * 0.5;
-    d += `Q${px[curr].toFixed(1)},${py[curr].toFixed(1)},${mx.toFixed(1)},${my.toFixed(
-      1
-    )}`;
-  }
-  const tail = indices[n - 1];
-  return d + `L${px[tail].toFixed(1)},${py[tail].toFixed(1)}`;
-}
-
-/** Smoothly pulls a vertex (and optional neighbors) toward a real detected 2D landmark. */
-function pullVertexToward(
-  px: Float32Array,
-  py: Float32Array,
-  idx: number,
-  targetX: number,
-  targetY: number,
-  weight: number,
-  maxDelta: number
-): void {
-  const dx = clamp(targetX - px[idx], -maxDelta, maxDelta) * weight;
-  const dy = clamp(targetY - py[idx], -maxDelta, maxDelta) * weight;
-  px[idx] += dx;
-  py[idx] += dy;
-}
-
-function makePath(
-  stroke: string,
-  strokeWidth: string,
-  fill = "none",
-  dash = ""
-): SVGPathElement {
-  const p = document.createElementNS(SVG_NS, "path");
-  p.setAttribute("fill", fill);
-  p.setAttribute("stroke", stroke);
-  p.setAttribute("stroke-width", strokeWidth);
-  p.setAttribute("stroke-linecap", "round");
-  p.setAttribute("stroke-linejoin", "round");
-  if (dash) p.setAttribute("stroke-dasharray", dash);
-  return p;
+/** Converts normalized tracker depth [0..1] to human-friendly fallback distance when AI omits exact meters. */
+function estimateDisplayDistance(depth: number, explicitDistance: string): string {
+  if (explicitDistance) return explicitDistance;
+  const meters = clamp(0.55 + (1 - depth) * 4.4, 0.5, 6.0);
+  return `${meters.toFixed(1)}м`;
 }
 
 /**
- * Spatial AR Layer with:
- * - Anatomically fitted, landmark-anchored, un-foreshortened smooth-curved 3D Face Masks
- * - Automatic saved-people recognition display directly on each 3D face mask
- * - Surface/plane-aligned 3D labels (wall/floor/table/ceiling/angled) with manual floor/horizon calibration
- * - Interactive Room Spatial Voice Pins locked to camera ego-motion
- * - Live horizon & floor calibration grid during OpticsPanel adjustments
+ * Lightweight 60 FPS GPU-composited Spatial AR Layer:
+ * - True Z-depth projection (perspective translate3d Z, continuous depth scale, atmospheric attenuation)
+ * - Depth-weighted motion & gyroscope parallax illusion across foreground vs background planes
+ * - Grounded 3D surface rings, hairline holographic tethers, and sleek obsidian architectural plaques
+ * - Interactive spatial Room Voice Pins & Gaze-Focus dwell reticle
  */
 export function SpatialLabelsLayer({
   trackerRef,
@@ -456,15 +178,12 @@ export function SpatialLabelsLayer({
   hudConvergencePx = 0,
   eyeSign = 0,
   compact = false,
-  showFaceMask = true,
-  showSkeletons = true,
   showRoomPins = true,
   showReticle = true,
   gazeInteract = true,
   floorTiltOffsetDeg = 0,
   horizonRollOffsetDeg = 0,
   stereoDepthScale = 1,
-  faceMaskScale = 1,
   calibrating = false,
   roomPins = [],
   onPlayPin,
@@ -472,7 +191,6 @@ export function SpatialLabelsLayer({
 }: SpatialLabelsLayerProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const nodesRef = useRef<LabelNodeRefs[]>([]);
-  const faceNodesRef = useRef<FaceNodeRefs[]>([]);
   const pinElsRef = useRef<Array<HTMLDivElement | null>>([]);
   const calGroupRef = useRef<SVGGElement | null>(null);
   const calHorizonRef = useRef<SVGLineElement | null>(null);
@@ -497,15 +215,12 @@ export function SpatialLabelsLayer({
     hudConvergencePx,
     eyeSign,
     compact,
-    showFaceMask,
-    showSkeletons,
     showRoomPins,
     showReticle,
     gazeInteract,
     floorTiltOffsetDeg,
     horizonRollOffsetDeg,
     stereoDepthScale,
-    faceMaskScale,
     calibrating,
     roomPins,
   });
@@ -519,15 +234,12 @@ export function SpatialLabelsLayer({
       hudConvergencePx,
       eyeSign,
       compact,
-      showFaceMask,
-      showSkeletons,
       showRoomPins,
       showReticle,
       gazeInteract,
       floorTiltOffsetDeg,
       horizonRollOffsetDeg,
       stereoDepthScale,
-      faceMaskScale,
       calibrating,
       roomPins,
     };
@@ -540,33 +252,30 @@ export function SpatialLabelsLayer({
     hudConvergencePx,
     eyeSign,
     compact,
-    showFaceMask,
-    showSkeletons,
     showRoomPins,
     showReticle,
     gazeInteract,
     floorTiltOffsetDeg,
     horizonRollOffsetDeg,
     stereoDepthScale,
-    faceMaskScale,
     calibrating,
     roomPins,
   ]);
 
-  // Passive deviceorientation horizon roll & pitch helper with stationary IMU noise deadband
+  // Passive deviceorientation horizon roll & pitch helper for spatial parallax
   useEffect(() => {
     if (!enabled || typeof window === "undefined") return;
     const onOrient = (ev: DeviceOrientationEvent) => {
       if (typeof ev.gamma === "number" && Number.isFinite(ev.gamma)) {
-        const target = clamp(ev.gamma, -28, 28) * 0.25;
-        if (Math.abs(target - gyroRollRef.current) >= 0.45) {
-          gyroRollRef.current += (target - gyroRollRef.current) * 0.14;
+        const target = clamp(ev.gamma, -28, 28) * 0.28;
+        if (Math.abs(target - gyroRollRef.current) >= 0.35) {
+          gyroRollRef.current += (target - gyroRollRef.current) * 0.16;
         }
       }
       if (typeof ev.beta === "number" && Number.isFinite(ev.beta)) {
-        const pitchTarget = clamp(ev.beta - 75, -35, 35) * 0.35;
-        if (Math.abs(pitchTarget - gyroPitchRef.current) >= 0.6) {
-          gyroPitchRef.current += (pitchTarget - gyroPitchRef.current) * 0.12;
+        const pitchTarget = clamp(ev.beta - 75, -35, 35) * 0.38;
+        if (Math.abs(pitchTarget - gyroPitchRef.current) >= 0.45) {
+          gyroPitchRef.current += (pitchTarget - gyroPitchRef.current) * 0.15;
         }
       }
     };
@@ -574,7 +283,7 @@ export function SpatialLabelsLayer({
     return () => window.removeEventListener("deviceorientation", onOrient);
   }, [enabled]);
 
-  // Mounted 1x1 hidden video keeps frames actively decoded across browsers
+  // Mounted 2x2 hidden video keeps frames actively decoded for 60 FPS motion tracker
   useEffect(() => {
     const el = videoRef.current;
     if (!el) return;
@@ -589,81 +298,7 @@ export function SpatialLabelsLayer({
     };
   }, [stream]);
 
-  // Optional 0ms hardware-accelerated native browser FaceDetector (with landmarks)
-  useEffect(() => {
-    if (!enabled || !showFaceMask || !stream || eyeSign === -1) return;
-    const win = window as unknown as {
-      FaceDetector?: new (opts: { fastMode?: boolean; maxDetectedFaces?: number }) => NativeFaceDetector;
-    };
-    if (typeof win.FaceDetector !== "function") return;
-
-    let detector: NativeFaceDetector | null = null;
-    try {
-      detector = new win.FaceDetector({ fastMode: true, maxDetectedFaces: MAX_FACES });
-    } catch {
-      return;
-    }
-
-    let cancelled = false;
-    let busy = false;
-    const intervalId = window.setInterval(() => {
-      if (cancelled || busy || !detector) return;
-      const v = videoRef.current;
-      const tr = trackerRef.current;
-      if (!v || !tr || v.readyState < 2 || v.videoWidth === 0 || v.paused) return;
-      busy = true;
-      void detector
-        .detect(v)
-        .then((results) => {
-          if (cancelled || !tr) return;
-          const vw = v.videoWidth;
-          const vh = v.videoHeight;
-          const mapped = results.map((r) => {
-            const lm: FaceLandmark[] = [];
-            if (Array.isArray(r.landmarks)) {
-              let eyeIdx = 0;
-              for (let k = 0; k < r.landmarks.length; k++) {
-                const lmk = r.landmarks[k];
-                const loc = lmk.locations?.[0];
-                if (!loc) continue;
-                if (lmk.type === "eye") {
-                  lm.push({
-                    p: eyeIdx === 0 ? "le" : "re",
-                    x: loc.x / vw,
-                    y: loc.y / vh,
-                  });
-                  eyeIdx++;
-                } else if (lmk.type === "nose") {
-                  lm.push({ p: "nose", x: loc.x / vw, y: loc.y / vh });
-                } else if (lmk.type === "mouth") {
-                  lm.push({ p: "ml", x: loc.x / vw - 0.02, y: loc.y / vh });
-                  lm.push({ p: "mr", x: loc.x / vw + 0.02, y: loc.y / vh });
-                }
-              }
-            }
-            return {
-              x: r.boundingBox.x / vw,
-              y: r.boundingBox.y / vh,
-              w: r.boundingBox.width / vw,
-              h: r.boundingBox.height / vh,
-              lm: lm.length >= 2 ? lm : undefined,
-            };
-          });
-          tr.applyNativeFaces(mapped, performance.now());
-        })
-        .catch(() => {})
-        .finally(() => {
-          busy = false;
-        });
-    }, 80);
-
-    return () => {
-      cancelled = true;
-      window.clearInterval(intervalId);
-    };
-  }, [enabled, showFaceMask, stream, eyeSign, trackerRef]);
-
-  // Build fixed DOM pool: 15 independent label/skeleton slots (1:1 with worker slots) + 4 face masks + calibration floor grid
+  // Build fixed zero-filter DOM pool: 15 lightweight GPU-composited spatial nodes + calibration SVG
   useEffect(() => {
     const container = containerRef.current;
     if (!container) return;
@@ -680,16 +315,15 @@ export function SpatialLabelsLayer({
     // Live floor/horizon calibration guide (visible while OpticsPanel is open)
     const calGroup = document.createElementNS(SVG_NS, "g");
     calGroup.style.opacity = "0";
-    calGroup.style.filter = "drop-shadow(0 0 1.6px rgba(255,255,255,0.95))";
     const calHorizon = document.createElementNS(SVG_NS, "line");
-    calHorizon.setAttribute("stroke", "rgba(9,9,11,0.75)");
+    calHorizon.setAttribute("stroke", "rgba(255,255,255,0.72)");
     calHorizon.setAttribute("stroke-width", "1.2");
     calHorizon.setAttribute("stroke-dasharray", "5 4");
     calGroup.appendChild(calHorizon);
     const calGridLines: SVGLineElement[] = [];
     for (let i = 0; i < 6; i++) {
       const ln = document.createElementNS(SVG_NS, "line");
-      ln.setAttribute("stroke", "rgba(4,120,87,0.68)");
+      ln.setAttribute("stroke", "rgba(52,211,153,0.72)");
       ln.setAttribute("stroke-width", i < 3 ? "1.1" : "0.85");
       ln.setAttribute("stroke-dasharray", i < 3 ? "none" : "3 3");
       calGroup.appendChild(ln);
@@ -706,223 +340,154 @@ export function SpatialLabelsLayer({
     const gazeRing = document.createElementNS(SVG_NS, "circle");
     gazeRing.setAttribute("r", String(gazeR));
     gazeRing.setAttribute("fill", "none");
-    gazeRing.setAttribute("stroke", "rgba(4,120,87,0.92)");
-    gazeRing.setAttribute("stroke-width", compact ? "1.4" : "1.7");
+    gazeRing.setAttribute("stroke", "rgba(52,211,153,0.94)");
+    gazeRing.setAttribute("stroke-width", compact ? "1.5" : "1.8");
     gazeRing.setAttribute("stroke-linecap", "round");
     gazeRing.setAttribute("stroke-dasharray", gazeCirc);
     gazeRing.setAttribute("stroke-dashoffset", gazeCirc);
     gazeRing.style.opacity = "0";
-    gazeRing.style.filter = "drop-shadow(0 0 1.5px rgba(255,255,255,0.95))";
     svg.appendChild(gazeRing);
     gazeRingRef.current = gazeRing;
 
     const horizonTickL = document.createElementNS(SVG_NS, "line");
-    horizonTickL.setAttribute("stroke", "rgba(9,9,11,0.52)");
-    horizonTickL.setAttribute("stroke-width", "1.0");
+    horizonTickL.setAttribute("stroke", "rgba(255,255,255,0.68)");
+    horizonTickL.setAttribute("stroke-width", "1.1");
     horizonTickL.setAttribute("stroke-linecap", "round");
     horizonTickL.style.opacity = "0";
-    horizonTickL.style.filter = "drop-shadow(0 0 1.5px rgba(255,255,255,0.92))";
     svg.appendChild(horizonTickL);
     horizonTickLRef.current = horizonTickL;
 
     const horizonTickR = document.createElementNS(SVG_NS, "line");
-    horizonTickR.setAttribute("stroke", "rgba(9,9,11,0.52)");
-    horizonTickR.setAttribute("stroke-width", "1.0");
+    horizonTickR.setAttribute("stroke", "rgba(255,255,255,0.68)");
+    horizonTickR.setAttribute("stroke-width", "1.1");
     horizonTickR.setAttribute("stroke-linecap", "round");
     horizonTickR.style.opacity = "0";
-    horizonTickR.style.filter = "drop-shadow(0 0 1.5px rgba(255,255,255,0.92))";
     svg.appendChild(horizonTickR);
     horizonTickRRef.current = horizonTickR;
 
     const nodes: LabelNodeRefs[] = [];
-    const cornerSize = compact ? 7 : 10;
 
     for (let i = 0; i < MAX_NODES; i++) {
-      const planeShadow = document.createElementNS(SVG_NS, "ellipse");
-      planeShadow.setAttribute("fill", "rgba(0,0,0,0.28)");
-      planeShadow.style.opacity = "0";
-      planeShadow.style.filter = "drop-shadow(0 0 3px rgba(0,0,0,0.24))";
-      svg.appendChild(planeShadow);
+      // Dual-stroke tether path (outer dark contrast halo + crisp bright core, zero SVG filter lag)
+      const tetherHalo = document.createElementNS(SVG_NS, "path");
+      tetherHalo.setAttribute("fill", "none");
+      tetherHalo.setAttribute("stroke", "rgba(5,7,11,0.72)");
+      tetherHalo.setAttribute("stroke-width", compact ? "2.2" : "2.6");
+      tetherHalo.setAttribute("stroke-linecap", "round");
+      tetherHalo.setAttribute("stroke-linejoin", "round");
+      tetherHalo.style.opacity = "0";
+      svg.appendChild(tetherHalo);
 
-      const planePoly = document.createElementNS(SVG_NS, "polygon");
-      planePoly.setAttribute("fill", "rgba(255,255,255,0.06)");
-      planePoly.setAttribute("stroke", "rgba(9,9,11,0.58)");
-      planePoly.setAttribute("stroke-width", compact ? "0.9" : "1.1");
-      planePoly.style.opacity = "0";
-      planePoly.style.filter = "drop-shadow(0 0 1.4px rgba(255,255,255,0.95))";
-      svg.appendChild(planePoly);
+      const tetherLine = document.createElementNS(SVG_NS, "path");
+      tetherLine.setAttribute("fill", "none");
+      tetherLine.setAttribute("stroke", "rgba(255,255,255,0.86)");
+      tetherLine.setAttribute("stroke-width", compact ? "0.9" : "1.1");
+      tetherLine.setAttribute("stroke-linecap", "round");
+      tetherLine.setAttribute("stroke-linejoin", "round");
+      tetherLine.style.opacity = "0";
+      svg.appendChild(tetherLine);
 
-      const planeNormal = document.createElementNS(SVG_NS, "line");
-      planeNormal.setAttribute("stroke", "rgba(9,9,11,0.75)");
-      planeNormal.setAttribute("stroke-width", compact ? "1" : "1.25");
-      planeNormal.setAttribute("stroke-linecap", "round");
-      planeNormal.style.opacity = "0";
-      planeNormal.style.filter = "drop-shadow(0 0 1.4px rgba(255,255,255,0.95))";
-      svg.appendChild(planeNormal);
+      // 3D spatial anchor (contact shadow + perspective disc ring + glowing node)
+      const anchorRoot = document.createElement("div");
+      anchorRoot.setAttribute("data-spatial-pool", "1");
+      anchorRoot.className =
+        "pointer-events-none absolute top-0 left-0 will-change-transform opacity-0";
+      anchorRoot.style.transform = "translate3d(-200px, -200px, 0)";
+      anchorRoot.style.transformStyle = "preserve-3d";
 
-      const velocityTick = document.createElementNS(SVG_NS, "line");
-      velocityTick.setAttribute("stroke", "rgba(180,83,9,0.88)");
-      velocityTick.setAttribute("stroke-width", compact ? "1.15" : "1.5");
-      velocityTick.setAttribute("stroke-linecap", "round");
-      velocityTick.style.opacity = "0";
-      velocityTick.style.filter = "drop-shadow(0 0 1.5px rgba(255,255,255,0.92))";
-      svg.appendChild(velocityTick);
+      const anchorShadow = document.createElement("span");
+      const shSize = compact ? 18 : 24;
+      anchorShadow.style.cssText = `position:absolute;width:${shSize}px;height:${shSize}px;left:${
+        -shSize * 0.5
+      }px;top:${
+        -shSize * 0.5
+      }px;border-radius:9999px;background:radial-gradient(circle, rgba(0,0,0,0.48) 0%, rgba(0,0,0,0) 70%);pointer-events:none;transform-origin:center;`;
 
-      const leaderLine = document.createElementNS(SVG_NS, "line");
-      leaderLine.setAttribute("stroke", "rgba(9,9,11,0.68)");
-      leaderLine.setAttribute("stroke-width", "1.15");
-      leaderLine.setAttribute("stroke-linecap", "round");
-      leaderLine.style.opacity = "0";
-      leaderLine.style.filter = "drop-shadow(0 0 1.5px rgba(255,255,255,0.95))";
-      svg.appendChild(leaderLine);
-
-      const skelGroup = document.createElementNS(SVG_NS, "g");
-      skelGroup.style.opacity = "0";
-      skelGroup.style.filter = "drop-shadow(0 0 2px rgba(255,255,255,0.95))";
-
-      const headOval = document.createElementNS(SVG_NS, "ellipse");
-      headOval.setAttribute("fill", "none");
-      headOval.setAttribute("stroke", "rgba(9,9,11,0.6)");
-      headOval.setAttribute("stroke-width", compact ? "0.95" : "1.2");
-      headOval.setAttribute("stroke-dasharray", "2.5 2");
-      headOval.style.display = "none";
-      skelGroup.appendChild(headOval);
-
-      const spineLine = document.createElementNS(SVG_NS, "line");
-      spineLine.setAttribute("stroke", "rgba(4,120,87,0.85)");
-      spineLine.setAttribute("stroke-width", compact ? "1.1" : "1.5");
-      spineLine.setAttribute("stroke-dasharray", "3 2");
-      spineLine.setAttribute("stroke-linecap", "round");
-      spineLine.style.display = "none";
-      skelGroup.appendChild(spineLine);
-
-      const bones: SVGLineElement[] = [];
-      for (let b = 0; b < SKELETON_BONES.length; b++) {
-        const line = document.createElementNS(SVG_NS, "line");
-        line.setAttribute("stroke", "rgba(9,9,11,0.88)");
-        line.setAttribute("stroke-width", compact ? "1.3" : "1.8");
-        line.setAttribute("stroke-linecap", "round");
-        line.style.display = "none";
-        skelGroup.appendChild(line);
-        bones.push(line);
-      }
-
-      const neckLine = document.createElementNS(SVG_NS, "line");
-      neckLine.setAttribute("stroke", "rgba(9,9,11,0.82)");
-      neckLine.setAttribute("stroke-width", compact ? "1.2" : "1.6");
-      neckLine.setAttribute("stroke-linecap", "round");
-      neckLine.style.display = "none";
-      skelGroup.appendChild(neckLine);
-
-      const joints: Record<string, SVGCircleElement> = {};
-      for (let j = 0; j < JOINT_IDS.length; j++) {
-        const jId = JOINT_IDS[j];
-        const circle = document.createElementNS(SVG_NS, "circle");
-        circle.setAttribute("r", jId === "nose" ? (compact ? "2.4" : "3.2") : compact ? "1.8" : "2.4");
-        circle.setAttribute("fill", jId === "lw" || jId === "rw" ? "#f59e0b" : "#10b981");
-        circle.setAttribute("stroke", "#050507");
-        circle.setAttribute("stroke-width", compact ? "0.9" : "1.1");
-        circle.style.display = "none";
-        skelGroup.appendChild(circle);
-        joints[jId] = circle;
-      }
-      svg.appendChild(skelGroup);
-
-      const segBox = document.createElement("div");
-      segBox.setAttribute("data-spatial-pool", "1");
-      segBox.className =
-        "pointer-events-none absolute top-0 left-0 will-change-transform opacity-0 hud-seg-glow";
-      segBox.style.transform = "translate3d(-200px, -200px, 0)";
-      const segCorners: HTMLSpanElement[] = [];
-      for (let c = 0; c < 4; c++) {
-        const corner = document.createElement("span");
-        corner.style.cssText = `position:absolute;width:${cornerSize}px;height:${cornerSize}px;border-color:rgba(9,9,11,0.85);${CORNER_POS[c]}`;
-        segBox.appendChild(corner);
-        segCorners.push(corner);
-      }
-      container.appendChild(segBox);
-
-      const anchorDot = document.createElement("div");
-      anchorDot.setAttribute("data-spatial-pool", "1");
-      anchorDot.className =
-        "pointer-events-none absolute top-0 left-0 will-change-transform opacity-0 hud-seg-glow";
-      anchorDot.style.transform = "translate3d(-200px, -200px, 0)";
+      const ringSize = compact ? 14 : 18;
+      const surfaceRing = document.createElement("span");
+      surfaceRing.style.cssText = `position:absolute;width:${ringSize}px;height:${ringSize}px;left:${
+        -ringSize * 0.5
+      }px;top:${
+        -ringSize * 0.5
+      }px;border-radius:9999px;border:1.25px solid rgba(255,255,255,0.78);box-shadow:0 0 6px rgba(0,0,0,0.45);pointer-events:none;transform-origin:center;`;
 
       const anchorPulse = document.createElement("span");
       anchorPulse.className = "seg-action-pulse";
-      anchorPulse.style.cssText = `position:absolute;width:${compact ? 14 : 18}px;height:${
-        compact ? 14 : 18
-      }px;left:${compact ? -7 : -9}px;top:${
-        compact ? -7 : -9
-      }px;border:1.4px solid rgba(217,119,6,0.95);border-radius:9999px;display:none;`;
+      const pSize = compact ? 16 : 22;
+      anchorPulse.style.cssText = `position:absolute;width:${pSize}px;height:${pSize}px;left:${
+        -pSize * 0.5
+      }px;top:${
+        -pSize * 0.5
+      }px;border:1.3px solid rgba(251,191,36,0.92);border-radius:9999px;display:none;`;
 
+      const coreSize = compact ? 5 : 6.5;
       const anchorCore = document.createElement("span");
-      anchorCore.style.cssText = `position:absolute;width:${compact ? 5 : 6}px;height:${
-        compact ? 5 : 6
-      }px;left:${compact ? -2.5 : -3}px;top:${
-        compact ? -2.5 : -3
-      }px;border:1.5px solid #050507;background:rgba(255,255,255,0.96);border-radius:9999px;display:block;`;
+      anchorCore.style.cssText = `position:absolute;width:${coreSize}px;height:${coreSize}px;left:${
+        -coreSize * 0.5
+      }px;top:${
+        -coreSize * 0.5
+      }px;background:#ffffff;border:1.25px solid #05070b;border-radius:9999px;box-shadow:0 0 6px rgba(255,255,255,0.75);display:block;`;
 
-      anchorDot.appendChild(anchorPulse);
-      anchorDot.appendChild(anchorCore);
-      container.appendChild(anchorDot);
+      anchorRoot.appendChild(anchorShadow);
+      anchorRoot.appendChild(surfaceRing);
+      anchorRoot.appendChild(anchorPulse);
+      anchorRoot.appendChild(anchorCore);
+      container.appendChild(anchorRoot);
 
+      // Sleek architectural obsidian spatial plaque with 3D perspective & depth accent
       const labelRoot = document.createElement("div");
       labelRoot.setAttribute("data-spatial-pool", "1");
       labelRoot.className =
-        "pointer-events-none absolute top-0 left-0 will-change-transform flex items-stretch gap-1.5 opacity-0 origin-left hud-plane-label";
+        "pointer-events-none absolute top-0 left-0 will-change-transform opacity-0 origin-left hud-spatial-plate flex items-stretch overflow-hidden";
       labelRoot.style.transform = "translate3d(-200px, -200px, 0)";
+      labelRoot.style.padding = compact ? "2.5px 6px 2.5px 0" : "4px 8px 4px 0";
 
       const accentBar = document.createElement("span");
       accentBar.style.cssText =
-        "width:2px;border-radius:9999px;background:#050507;flex-shrink:0;box-shadow:0 0 3px rgba(255,255,255,0.98);margin:1px 0;";
+        "width:2.5px;background:#38bdf8;flex-shrink:0;margin-right:6px;";
 
-      const textWrap = document.createElement("span");
-      textWrap.className = "flex flex-col leading-none whitespace-nowrap";
+      const contentWrap = document.createElement("div");
+      contentWrap.className = "flex flex-col leading-none whitespace-nowrap min-w-0";
+
+      const headerRow = document.createElement("div");
+      headerRow.className = "flex items-baseline justify-between gap-2";
 
       const title = document.createElement("span");
       title.className = compact
-        ? "font-sans text-[9.5px] font-bold tracking-[0.015em] hud-label-ink"
-        : "font-sans text-[12px] font-bold tracking-[0.015em] hud-label-ink";
+        ? "font-sans text-[9.5px] font-bold tracking-[0.015em] text-white"
+        : "font-sans text-[11.5px] font-bold tracking-[0.015em] text-white";
+
+      const distBadge = document.createElement("span");
+      distBadge.className = compact
+        ? "font-mono text-[7.5px] font-semibold text-white/75 tabular-nums"
+        : "font-mono text-[9px] font-semibold text-white/75 tabular-nums";
 
       const detail = document.createElement("span");
       detail.className = compact
-        ? "font-mono text-[8px] font-semibold mt-[1.5px] tracking-tight hud-label-ink-sub"
-        : "font-mono text-[9.5px] font-semibold mt-[2px] tracking-tight hud-label-ink-sub";
+        ? "font-mono text-[7.5px] font-medium text-white/70 mt-[2px] tracking-tight"
+        : "font-mono text-[9px] font-medium text-white/72 mt-[2.5px] tracking-tight";
 
-      textWrap.appendChild(title);
-      textWrap.appendChild(detail);
+      headerRow.appendChild(title);
+      headerRow.appendChild(distBadge);
+      contentWrap.appendChild(headerRow);
+      contentWrap.appendChild(detail);
       labelRoot.appendChild(accentBar);
-      labelRoot.appendChild(textWrap);
+      labelRoot.appendChild(contentWrap);
       container.appendChild(labelRoot);
 
       nodes.push({
-        segBox,
-        segCorners,
-        anchorDot,
+        anchorRoot,
+        surfaceRing,
+        anchorShadow,
         anchorCore,
         anchorPulse,
         labelRoot,
         accentBar,
         title,
+        distBadge,
         detail,
-        leaderLine,
-        planeShadow,
-        planePoly,
-        planeNormal,
-        velocityTick,
-        skeleton: {
-          group: skelGroup,
-          bones,
-          neckLine,
-          spineLine,
-          headOval,
-          joints,
-          visible: false,
-          lastStrokeW: "",
-          lastSig: "",
-          lastOpacity: "0",
-        },
+        tetherHalo,
+        tetherLine,
         boundId: -1,
         kind: "object",
         hasFilter: false,
@@ -933,10 +498,6 @@ export function SpatialLabelsLayer({
         lastFilterMs: 0,
         smoothX: -200,
         smoothY: -200,
-        smoothSegX: -200,
-        smoothSegY: -200,
-        smoothSegW: 60,
-        smoothSegH: 60,
         labelX: -200,
         labelY: -200,
         smoothDepth: 0.4,
@@ -948,163 +509,24 @@ export function SpatialLabelsLayer({
         boxW: 60,
         boxH: 60,
         occluded: false,
-        motionEnergy: 0,
-        labelOffX: 12,
-        labelOffY: 0,
         lastAnchorTransform: "translate3d(-200px, -200px, 0)",
-        lastSegTransform: "translate3d(-200px, -200px, 0)",
-        lastSegW: "",
-        lastSegH: "",
+        lastRingTransform: "",
+        lastShadowTransform: "",
         lastLabelTransform: "translate3d(-200px, -200px, 0)",
         lastOpacity: "0",
         lastZIndex: "10",
-        lastLineState: "0",
-        lastPlaneState: "0",
-        lastShadowState: "0",
-        lastVelState: "0",
+        lastTetherState: "0",
         lastKindStyle: "",
-      });
-    }
-
-    // Build reusable pool of 4 smooth curved anatomical 3D Face Masks
-    const faceNodes: FaceNodeRefs[] = [];
-    const mainW = compact ? "1.1" : "1.45";
-    const fineW = compact ? "0.6" : "0.8";
-    const featW = compact ? "0.95" : "1.25";
-    for (let i = 0; i < MAX_FACES; i++) {
-      const group = document.createElementNS(SVG_NS, "g");
-      group.style.opacity = "0";
-      group.style.filter = "drop-shadow(0 0 1.8px rgba(255,255,255,0.96))";
-
-      const jawPath = makePath("rgba(5,5,7,0.90)", mainW, "rgba(255,255,255,0.05)");
-      const meridianPath = makePath("rgba(17,24,39,0.44)", fineW, "none", "2.5 2.5");
-      const cheekArcPath = makePath("rgba(17,24,39,0.42)", fineW);
-      const foreheadArcPath = makePath("rgba(17,24,39,0.38)", fineW);
-      const browLPath = makePath("rgba(5,5,7,0.88)", featW);
-      const browRPath = makePath("rgba(5,5,7,0.88)", featW);
-      const eyeLPath = makePath("rgba(5,5,7,0.92)", featW, "rgba(255,255,255,0.14)");
-      const eyeRPath = makePath("rgba(5,5,7,0.92)", featW, "rgba(255,255,255,0.14)");
-      const noseBridgePath = makePath("rgba(5,5,7,0.88)", featW);
-      const noseWingPath = makePath("rgba(5,5,7,0.86)", compact ? "0.85" : "1.1");
-      const lipUpperPath = makePath("rgba(5,5,7,0.86)", compact ? "0.85" : "1.1");
-      const lipLowerPath = makePath("rgba(5,5,7,0.80)", compact ? "0.8" : "1.05");
-
-      const normalRay = document.createElementNS(SVG_NS, "line");
-      normalRay.setAttribute("stroke", "rgba(4,120,87,0.88)");
-      normalRay.setAttribute("stroke-width", compact ? "1.0" : "1.3");
-      normalRay.setAttribute("stroke-linecap", "round");
-
-      const irisL = document.createElementNS(SVG_NS, "circle");
-      irisL.setAttribute("r", compact ? "1.5" : "2.1");
-      irisL.setAttribute("fill", "#050507");
-      irisL.setAttribute("stroke", "rgba(255,255,255,0.95)");
-      irisL.setAttribute("stroke-width", "0.7");
-
-      const irisR = document.createElementNS(SVG_NS, "circle");
-      irisR.setAttribute("r", compact ? "1.5" : "2.1");
-      irisR.setAttribute("fill", "#050507");
-      irisR.setAttribute("stroke", "rgba(255,255,255,0.95)");
-      irisR.setAttribute("stroke-width", "0.7");
-
-      const noseTip = document.createElementNS(SVG_NS, "circle");
-      noseTip.setAttribute("r", compact ? "1.5" : "2.1");
-      noseTip.setAttribute("fill", "#10b981");
-      noseTip.setAttribute("stroke", "#050507");
-      noseTip.setAttribute("stroke-width", "0.8");
-
-      group.appendChild(jawPath);
-      group.appendChild(foreheadArcPath);
-      group.appendChild(cheekArcPath);
-      group.appendChild(meridianPath);
-      group.appendChild(browLPath);
-      group.appendChild(browRPath);
-      group.appendChild(eyeLPath);
-      group.appendChild(eyeRPath);
-      group.appendChild(noseBridgePath);
-      group.appendChild(noseWingPath);
-      group.appendChild(lipUpperPath);
-      group.appendChild(lipLowerPath);
-      group.appendChild(normalRay);
-      group.appendChild(irisL);
-      group.appendChild(irisR);
-      group.appendChild(noseTip);
-      svg.appendChild(group);
-
-      const label = document.createElement("div");
-      label.setAttribute("data-spatial-pool", "1");
-      label.className =
-        "pointer-events-none absolute top-0 left-0 will-change-transform flex items-stretch gap-1.5 opacity-0 origin-top hud-plane-label";
-      label.style.transform = "translate3d(-200px, -200px, 0)";
-
-      const accentBar = document.createElement("span");
-      accentBar.style.cssText =
-        "width:2px;border-radius:9999px;background:#050507;flex-shrink:0;box-shadow:0 0 3px rgba(255,255,255,0.98);margin:1px 0;display:none;";
-
-      const textWrap = document.createElement("span");
-      textWrap.className = "flex flex-col items-center leading-none whitespace-nowrap";
-
-      const title = document.createElement("span");
-      title.className = compact
-        ? "font-sans text-[8.5px] font-bold tracking-wide hud-label-ink"
-        : "font-sans text-[11px] font-bold tracking-wide hud-label-ink";
-      const expr = document.createElement("span");
-      expr.className = compact
-        ? "font-mono text-[7.5px] font-semibold mt-[1px] hud-label-ink-sub"
-        : "font-mono text-[9px] font-semibold mt-[1px] hud-label-ink-sub";
-
-      textWrap.appendChild(title);
-      textWrap.appendChild(expr);
-      label.appendChild(accentBar);
-      label.appendChild(textWrap);
-      container.appendChild(label);
-
-      faceNodes.push({
-        group,
-        jawPath,
-        meridianPath,
-        cheekArcPath,
-        foreheadArcPath,
-        browLPath,
-        browRPath,
-        eyeLPath,
-        eyeRPath,
-        noseBridgePath,
-        noseWingPath,
-        lipUpperPath,
-        lipLowerPath,
-        irisL,
-        irisR,
-        noseTip,
-        normalRay,
-        label,
-        accentBar,
-        title,
-        expr,
-        smoothYaw: 0,
-        smoothPitch: 0,
-        smoothRoll: 0,
-        smoothCx: -200,
-        smoothCy: -200,
-        smoothW: 60,
-        smoothH: 76,
-        smoothDepth: 0.65,
-        boundId: -1,
-        projX: new Float32Array(FACE_VERT_COUNT),
-        projY: new Float32Array(FACE_VERT_COUNT),
-        projZ: new Float32Array(FACE_VERT_COUNT),
-        lastStateKey: "",
-        lastLabelTransform: "translate3d(-200px, -200px, 0)",
-        lastOpacity: "0",
-        lastMatched: "",
+        lastTitle: "",
+        lastDist: "",
+        lastDetail: "",
       });
     }
 
     nodesRef.current = nodes;
-    faceNodesRef.current = faceNodes;
 
     return () => {
       nodesRef.current = [];
-      faceNodesRef.current = [];
       calGroupRef.current = null;
       gazeRingRef.current = null;
       horizonTickLRef.current = null;
@@ -1114,24 +536,24 @@ export function SpatialLabelsLayer({
     };
   }, [compact]);
 
-  // Isolated zero-lag render loop + independent O(1) per-slot worker DOM updates
+  // Isolated 60 FPS GPU render loop + O(1) slot listener
   useEffect(() => {
     let rafId = 0;
     const slotActiveFlag = new Uint8Array(MAX_NODES);
     const depthOrder = new Int8Array(MAX_NODES);
     const placedRects: PlacedRect[] = [];
-    for (let i = 0; i < MAX_NODES + MAX_FACES; i++) {
+    for (let i = 0; i < MAX_NODES; i++) {
       placedRects.push({ x1: 0, y1: 0, x2: 0, y2: 0 });
     }
-    const jointScreen: Record<string, { x: number; y: number }> = {};
 
-    // Cached viewport projection metrics updated on every frame for O(1) single-slot worker updates
     let cachedCw = 0;
     let cachedCh = 0;
     let cachedRenderW = 0;
     let cachedRenderH = 0;
     let cachedCropOffX = 0;
     let cachedCropOffY = 0;
+    let smoothParallaxX = 0;
+    let smoothParallaxY = 0;
 
     const computeProjection = (container: HTMLDivElement, video: HTMLVideoElement | null) => {
       const cw = container.clientWidth;
@@ -1167,7 +589,6 @@ export function SpatialLabelsLayer({
       cachedCropOffY = cropOffY;
     };
 
-    // Cached pin, calibration, luminance, and gaze dwell state
     const lastPinTransforms = new Array<string>(MAX_PINS).fill("");
     const lastPinOpacities = new Array<string>(MAX_PINS).fill("");
     const lastPinPtrs = new Array<string>(MAX_PINS).fill("");
@@ -1175,7 +596,6 @@ export function SpatialLabelsLayer({
     const pinPosY = new Float32Array(MAX_PINS);
     const pinVisible = new Uint8Array(MAX_PINS);
     let lastCalKey = "";
-    let lastLumaBucket = -1;
     let gazeTargetKey = "";
     let gazeStartMs = 0;
     let gazeFocusedNodeId = -1;
@@ -1189,237 +609,29 @@ export function SpatialLabelsLayer({
       node.hasFilter = false;
       if (node.lastOpacity !== "0") {
         node.lastOpacity = "0";
-        node.anchorDot.style.opacity = "0";
-        node.segBox.style.opacity = "0";
+        node.anchorRoot.style.opacity = "0";
         node.labelRoot.style.opacity = "0";
-        node.leaderLine.style.opacity = "0";
-        node.planeShadow.style.opacity = "0";
-        node.planePoly.style.opacity = "0";
-        node.planeNormal.style.opacity = "0";
-        node.velocityTick.style.opacity = "0";
-        node.skeleton.group.style.opacity = "0";
-        node.skeleton.visible = false;
-        node.skeleton.lastOpacity = "0";
-        node.skeleton.lastSig = "";
-        node.lastLineState = "0";
-        node.lastPlaneState = "0";
-        node.lastShadowState = "0";
-        node.lastVelState = "0";
+        node.tetherHalo.style.opacity = "0";
+        node.tetherLine.style.opacity = "0";
+        node.lastTetherState = "0";
       }
     };
 
     const fadeSlotNode = (node: LabelNodeRefs) => {
       if (node.smoothOpacity <= 0) return;
-      // Swift 60ms vanish when an object disappears so zero ghost labels remain
-      node.smoothOpacity *= 0.52;
+      node.smoothOpacity *= 0.48;
       if (node.smoothOpacity < 0.05) {
         clearSlotVisual(node);
       } else {
         const nextOpacity = node.smoothOpacity.toFixed(2);
         if (nextOpacity !== node.lastOpacity) {
           node.lastOpacity = nextOpacity;
-          node.anchorDot.style.opacity = nextOpacity;
-          node.segBox.style.opacity =
-            node.kind === "person" || node.kind === "action"
-              ? (node.smoothOpacity * 0.7).toFixed(2)
-              : "0";
+          node.anchorRoot.style.opacity = nextOpacity;
           node.labelRoot.style.opacity = nextOpacity;
-          if (node.skeleton.visible) node.skeleton.group.style.opacity = nextOpacity;
-          if (node.lastLineState !== "0") {
-            node.leaderLine.style.opacity = (node.smoothOpacity * 0.6).toFixed(2);
+          if (node.lastTetherState !== "0") {
+            node.tetherHalo.style.opacity = (node.smoothOpacity * 0.7).toFixed(2);
+            node.tetherLine.style.opacity = (node.smoothOpacity * 0.88).toFixed(2);
           }
-          if (node.lastShadowState !== "0") {
-            node.planeShadow.style.opacity = (node.smoothOpacity * 0.3).toFixed(2);
-          }
-          if (node.lastPlaneState !== "0") {
-            node.planePoly.style.opacity = (node.smoothOpacity * 0.6).toFixed(2);
-            node.planeNormal.style.opacity = (node.smoothOpacity * 0.65).toFixed(2);
-          }
-        }
-      }
-    };
-
-    /** Ultra-fast independent per-label update driven directly by worker slotIdx (zero cross-label blocking). */
-    const updateSingleSlot = (slotIdx: number, nowMs: number) => {
-      const container = containerRef.current;
-      const nodes = nodesRef.current;
-      const tracker = trackerRef.current;
-      if (!container || !tracker || slotIdx < 0 || slotIdx >= nodes.length) return;
-      const {
-        enabled: isOn,
-        facingMode: mode,
-        offsetX: eyeShiftX,
-        zoom: z,
-        lensDistortion: distK,
-        hudConvergencePx: convBase,
-        eyeSign: stereoSign,
-        compact: isCompact,
-        floorTiltOffsetDeg: floorOff,
-        horizonRollOffsetDeg: rollOff,
-        stereoDepthScale: depthMult,
-      } = propsRef.current;
-      if (!isOn) return;
-
-      const node = nodes[slotIdx];
-      const tr = tracker.getSlotSnapshot(slotIdx);
-      if (!tr) {
-        clearSlotVisual(node);
-        return;
-      }
-
-      if (cachedCw === 0 || cachedCh === 0) {
-        computeProjection(container, videoRef.current);
-      }
-      const cw = cachedCw;
-      const ch = cachedCh;
-      const renderW = cachedRenderW;
-      const renderH = cachedRenderH;
-      const cropOffX = cachedCropOffX;
-      const cropOffY = cachedCropOffY;
-      if (cw === 0 || ch === 0) return;
-
-      const mirror = mode === "user";
-      const leadDirX = mirror ? -1 : 1;
-      const minY = 34;
-      const maxY = Math.max(minY + 10, ch - 52);
-      const baseLabelW = isCompact ? 88 : 126;
-      const baseLabelH = isCompact ? 22 : 29;
-      const { shakeLevel } = tracker.getMotionTelemetry();
-      const gyroRoll = gyroRollRef.current + rollOff;
-
-      const stereoDepthShift =
-        stereoSign !== 0
-          ? stereoSign * (convBase + (tr.depth - 0.35) * 16 * depthMult)
-          : convBase;
-      const leadPxX = clamp(
-        tr.vx * VELOCITY_LEAD_SEC * renderW * z * leadDirX,
-        -24,
-        24
-      );
-      const leadPxY = clamp(tr.vy * VELOCITY_LEAD_SEC * renderH * z, -24, 24);
-      const rawCx =
-        tr.kind === "action"
-          ? tr.segCx
-          : tr.kind === "person"
-            ? tr.cx * 0.65 + tr.segCx * 0.35
-            : tr.cx;
-      const rawCy =
-        tr.kind === "action"
-          ? tr.segCy
-          : tr.kind === "person"
-            ? tr.cy * 0.65 + tr.segCy * 0.35
-            : tr.cy;
-      const nx = mirror ? 1 - rawCx : rawCx;
-      const bx = cropOffX + nx * renderW;
-      const by = cropOffY + rawCy * renderH;
-      const flatX = cw * 0.5 + (bx - cw * 0.5) * z + eyeShiftX + stereoDepthShift + leadPxX;
-      const flatY = ch * 0.5 + (by - ch * 0.5) * z + leadPxY;
-      const [rawScreenX, rawScreenY] = warpBarrelPx(flatX, flatY, cw, ch, distK);
-
-      // Never glue off-screen labels onto viewport edges
-      if (rawScreenX < -8 || rawScreenX > cw + 8 || rawScreenY < -8 || rawScreenY > ch + 8) {
-        clearSlotVisual(node);
-        return;
-      }
-
-      const targetX = clamp(rawScreenX, 8, cw - 14);
-      const targetY = clamp(rawScreenY, minY, maxY);
-
-      const isNewBinding = node.boundId !== tr.id;
-      const stationary =
-        shakeLevel < 0.08 &&
-        Math.hypot(tr.vx, tr.vy) < 0.015 &&
-        tr.motionEnergy < 0.08;
-
-      if (isNewBinding || !node.hasFilter) {
-        node.boundId = tr.id;
-        node.hasFilter = true;
-        node.smoothX = targetX;
-        node.smoothY = targetY;
-        node.xPrev = targetX;
-        node.yPrev = targetY;
-        node.dxPrev = 0;
-        node.dyPrev = 0;
-        node.lastFilterMs = nowMs;
-        node.labelOffX = 12;
-        node.labelOffY = 0;
-        node.labelX = clamp(targetX + 12, 12, cw - baseLabelW * node.smoothScale);
-        node.labelY = targetY;
-        node.smoothDepth = tr.depth;
-        node.smoothScale = 0.6 + Math.pow(tr.depth, 1.05) * 1.02;
-        const isHorizPlane = tr.plane === "floor" || tr.plane === "table";
-        node.smoothTiltX = clamp(
-          tr.tiltX + (isHorizPlane ? floorOff : tr.plane === "ceiling" ? -floorOff : 0),
-          -65,
-          65
-        );
-        node.smoothTiltY = tr.tiltY;
-        node.smoothRoll = tr.roll;
-      } else {
-        const dxShift = targetX - node.smoothX;
-        const dyShift = targetY - node.smoothY;
-        const moveDist = Math.hypot(dxShift, dyShift);
-        // Zero motion for motionless objects under 2.2px sensor/compression shimmer
-        if (stationary && moveDist < 2.2) {
-          return;
-        }
-        const objDyn = clamp(
-          Math.max(tr.motionEnergy * 0.7, (Math.hypot(tr.vx, tr.vy) - 0.04) / 0.55),
-          0,
-          1
-        );
-        if (moveDist > 10 || Math.max(shakeLevel, objDyn) > 0.35) {
-          node.smoothX = targetX;
-          node.smoothY = targetY;
-          node.xPrev = targetX;
-          node.yPrev = targetY;
-        } else {
-          node.smoothX += dxShift * 0.84;
-          node.smoothY += dyShift * 0.84;
-        }
-        const maxLabelX = Math.max(12, cw - baseLabelW * node.smoothScale - 8);
-        node.labelX = clamp(node.smoothX + node.labelOffX, 8, maxLabelX);
-        node.labelY = clamp(node.smoothY + node.labelOffY, minY, maxY);
-        node.lastFilterMs = nowMs;
-      }
-
-      const nextAnchorTransform = `translate3d(${node.smoothX.toFixed(1)}px, ${node.smoothY.toFixed(1)}px, 0)`;
-      if (nextAnchorTransform !== node.lastAnchorTransform) {
-        node.lastAnchorTransform = nextAnchorTransform;
-        node.anchorDot.style.transform = nextAnchorTransform;
-      }
-
-      const rawTiltX = node.smoothTiltX;
-      const rawTiltY = mirror ? -node.smoothTiltY : node.smoothTiltY;
-      const rawRoll = (mirror ? -node.smoothRoll : node.smoothRoll) + gyroRoll * 0.45;
-      const cssRx = clamp(rawTiltX * 0.62, -38, 38);
-      const cssRy = clamp(rawTiltY * 0.58, -36, 36);
-      const cssRz = clamp(rawRoll * 0.65, -24, 24);
-      const nextLabelTransform = `perspective(680px) translate3d(${node.labelX.toFixed(
-        1
-      )}px, ${(node.labelY - baseLabelH * 0.5).toFixed(1)}px, 0) rotateX(${cssRx.toFixed(
-        1
-      )}deg) rotateY(${cssRy.toFixed(1)}deg) rotateZ(${cssRz.toFixed(
-        1
-      )}deg) scale(${node.smoothScale.toFixed(3)})`;
-      if (nextLabelTransform !== node.lastLabelTransform) {
-        node.lastLabelTransform = nextLabelTransform;
-        node.labelRoot.style.transform = nextLabelTransform;
-      }
-
-      if (tr.kind === "person" || tr.kind === "action") {
-        const snx = mirror ? 1 - tr.segCx : tr.segCx;
-        const sbx = cropOffX + snx * renderW;
-        const sby = cropOffY + tr.segCy * renderH;
-        const flatSegX = cw * 0.5 + (sbx - cw * 0.5) * z + eyeShiftX + stereoDepthShift + leadPxX;
-        const flatSegY = ch * 0.5 + (sby - ch * 0.5) * z + leadPxY;
-        const [targetSegX, targetSegY] = warpBarrelPx(flatSegX, flatSegY, cw, ch, distK);
-        const sx = targetSegX - node.smoothSegW * 0.5;
-        const sy = targetSegY - node.smoothSegH * 0.5;
-        const nextSegTransform = `translate3d(${sx.toFixed(1)}px, ${sy.toFixed(1)}px, 0)`;
-        if (nextSegTransform !== node.lastSegTransform) {
-          node.lastSegTransform = nextSegTransform;
-          node.segBox.style.transform = nextSegTransform;
         }
       }
     };
@@ -1427,7 +639,6 @@ export function SpatialLabelsLayer({
     const renderScene = (nowMs: number, sampleCamera: boolean) => {
       const container = containerRef.current;
       const nodes = nodesRef.current;
-      const faceNodes = faceNodesRef.current;
       const tracker = trackerRef.current;
       const {
         enabled: isOn,
@@ -1438,50 +649,19 @@ export function SpatialLabelsLayer({
         hudConvergencePx: convBase,
         eyeSign: stereoSign,
         compact: isCompact,
-        showFaceMask: faceOn,
-        showSkeletons: skelOn,
         showRoomPins: pinsOn,
         showReticle: reticleOn,
         gazeInteract: gazeOn,
         floorTiltOffsetDeg: floorOff,
         horizonRollOffsetDeg: rollOff,
         stereoDepthScale: depthMult,
-        faceMaskScale: maskScale,
         calibrating: isCal,
         roomPins: pins,
       } = propsRef.current;
 
       if (!container || nodes.length === 0 || !tracker || !isOn) {
         for (let i = 0; i < nodes.length; i++) {
-          const n = nodes[i];
-          n.smoothOpacity = 0;
-          n.boundId = -1;
-          n.hasFilter = false;
-          if (n.lastOpacity !== "0") {
-            n.lastOpacity = "0";
-            n.anchorDot.style.opacity = "0";
-            n.segBox.style.opacity = "0";
-            n.labelRoot.style.opacity = "0";
-            n.leaderLine.style.opacity = "0";
-            n.planeShadow.style.opacity = "0";
-            n.planePoly.style.opacity = "0";
-            n.planeNormal.style.opacity = "0";
-            n.velocityTick.style.opacity = "0";
-            n.skeleton.group.style.opacity = "0";
-            n.lastLineState = "0";
-            n.lastPlaneState = "0";
-            n.lastShadowState = "0";
-            n.lastVelState = "0";
-          }
-        }
-        for (let i = 0; i < faceNodes.length; i++) {
-          const fn = faceNodes[i];
-          fn.boundId = -1;
-          if (fn.lastOpacity !== "0") {
-            fn.lastOpacity = "0";
-            fn.group.style.opacity = "0";
-            fn.label.style.opacity = "0";
-          }
+          clearSlotVisual(nodes[i]);
         }
         if (calGroupRef.current) calGroupRef.current.style.opacity = "0";
         if (gazeRingRef.current) gazeRingRef.current.style.opacity = "0";
@@ -1494,25 +674,21 @@ export function SpatialLabelsLayer({
       const ch = container.clientHeight;
       const video = videoRef.current;
 
-      const activeCount = sampleCamera
-        ? tracker.step(video, nowMs)
-        : tracker.getActiveCount();
-      void activeCount;
-      const faceCount = faceOn ? tracker.getActiveFaceCount() : 0;
-      const faces = tracker.getFacePool();
-      const { shakeLevel, cumShiftX, cumShiftY, avgLuma } = tracker.getMotionTelemetry();
-      const gyroRoll = gyroRollRef.current + rollOff;
-
-      // Adaptive optical halo contrast: boosts white halo in dim rooms, crisp subtle halo in daylight
-      const lumaBucket = Math.round(avgLuma / 16);
-      if (lumaBucket !== lastLumaBucket) {
-        lastLumaBucket = lumaBucket;
-        const darkness = clamp((150 - avgLuma) / 110, 0, 1);
-        container.style.setProperty("--hud-halo-alpha", (0.86 + darkness * 0.14).toFixed(2));
-        container.style.setProperty("--hud-halo-far", (0.64 + darkness * 0.34).toFixed(2));
+      if (sampleCamera) {
+        tracker.step(video, nowMs);
       }
+      const { shakeLevel, camShiftX, camShiftY, cumShiftX, cumShiftY } =
+        tracker.getMotionTelemetry();
+      const gyroRoll = gyroRollRef.current + rollOff;
+      const gyroPitch = gyroPitchRef.current;
 
-      // Live Calibration Guide (horizon line + tilted perspective floor grid) with cached DOM key
+      // Smooth motion-parallax offset for 3D foreground-vs-background depth illusion
+      const targetParallaxX = clamp(-camShiftX * 2.2 - gyroRoll * 0.55, -24, 24);
+      const targetParallaxY = clamp(-camShiftY * 2.0 - gyroPitch * 0.45, -18, 18);
+      smoothParallaxX += (targetParallaxX - smoothParallaxX) * 0.22;
+      smoothParallaxY += (targetParallaxY - smoothParallaxY) * 0.22;
+
+      // Live Calibration Guide (visible while OpticsPanel is open)
       const calGroup = calGroupRef.current;
       const calHorizon = calHorizonRef.current;
       if (calGroup && calHorizon) {
@@ -1558,43 +734,38 @@ export function SpatialLabelsLayer({
       const renderH = cachedRenderH;
       const cropOffX = cachedCropOffX;
       const cropOffY = cachedCropOffY;
+      if (cw === 0 || ch === 0) return;
 
       const mirror = mode === "user";
       const leadDirX = mirror ? -1 : 1;
       const nodeCount = nodes.length;
-      const baseLabelW = isCompact ? 88 : 126;
-      const baseLabelH = isCompact ? 22 : 29;
+      const baseLabelW = isCompact ? 96 : 136;
+      const baseLabelH = isCompact ? 26 : 34;
       const minY = 34;
-      const maxY = Math.max(minY + 10, ch - 52);
+      const maxY = Math.max(minY + 12, ch - 52);
 
-      const projectX = (rawX: number, parallaxShift: number): number => {
-        const nx = mirror ? 1 - rawX : rawX;
-        const bx = cropOffX + nx * renderW;
-        return cw * 0.5 + (bx - cw * 0.5) * z + eyeShiftX + parallaxShift;
-      };
-      const projectY = (rawY: number): number => {
-        const by = cropOffY + rawY * renderH;
-        return ch * 0.5 + (by - ch * 0.5) * z;
-      };
       const projectWarp = (
         rawX: number,
         rawY: number,
-        parallaxShift: number,
+        parallaxShiftX: number,
         leadX = 0,
         leadY = 0
       ): [number, number] => {
-        const fx = projectX(rawX, parallaxShift) + leadX;
-        const fy = projectY(rawY) + leadY;
+        const nx = mirror ? 1 - rawX : rawX;
+        const bx = cropOffX + nx * renderW;
+        const by = cropOffY + rawY * renderH;
+        const fx = cw * 0.5 + (bx - cw * 0.5) * z + eyeShiftX + parallaxShiftX + leadX;
+        const fy = ch * 0.5 + (by - ch * 0.5) * z + leadY;
         return warpBarrelPx(fx, fy, cw, ch, distK);
       };
 
-      // AR stereo horizon ticks around reticle (shows live head roll & vertical pitch)
+      // AR stereo horizon ticks around reticle
       const hTickL = horizonTickLRef.current;
       const hTickR = horizonTickRRef.current;
       if (hTickL && hTickR) {
         if (reticleOn && (isCompact || Math.abs(gyroRoll) > 1.2)) {
           const retX = cw * 0.5 + (stereoSign !== 0 ? stereoSign * convBase : 0);
-          const retY = clamp(ch * 0.5 + gyroPitchRef.current, ch * 0.25, ch * 0.75);
+          const retY = clamp(ch * 0.5 + gyroPitch, ch * 0.25, ch * 0.75);
           const rRad = gyroRoll * DEG2RAD;
           const cosR = Math.cos(rRad);
           const sinR = Math.sin(rRad);
@@ -1621,7 +792,7 @@ export function SpatialLabelsLayer({
         }
       }
 
-      // Update Room Spatial Voice Pins with cached style writes & lens barrel alignment
+      // 1) Room Spatial Voice Pins locked to camera ego-motion + 3D perspective
       pinVisible.fill(0);
       for (let i = 0; i < MAX_PINS; i++) {
         const el = pinElsRef.current[i];
@@ -1642,7 +813,7 @@ export function SpatialLabelsLayer({
         const rawY = pin.y + (cumShiftY - pin.baseCumY);
         const pShift =
           stereoSign !== 0
-            ? stereoSign * (convBase + (pin.depth - 0.35) * 16 * depthMult)
+            ? stereoSign * (convBase + (pin.depth - 0.35) * 18 * depthMult)
             : convBase;
         const [px, py] = projectWarp(rawX, rawY, pShift);
         const inView = px > -40 && px < cw + 40 && py > -40 && py < ch + 40;
@@ -1660,19 +831,24 @@ export function SpatialLabelsLayer({
         pinVisible[i] = 1;
         pinPosX[i] = px;
         pinPosY[i] = py;
-        const pScale = 0.72 + pin.depth * 0.68;
-        const cssRx = clamp((pin.tiltX + (pin.plane === "floor" || pin.plane === "table" ? floorOff : 0)) * 0.5, -34, 34);
-        const cssRy = clamp((mirror ? -pin.tiltY : pin.tiltY) * 0.5, -32, 32);
-        const pinT = `perspective(680px) translate3d(${px.toFixed(1)}px, ${py.toFixed(
+        const pScale = 0.78 + pin.depth * 0.48;
+        const pZ = (pin.depth - 0.45) * 120;
+        const cssRx = clamp(
+          (pin.tiltX + (pin.plane === "floor" || pin.plane === "table" ? floorOff : 0)) * 0.45,
+          -30,
+          30
+        );
+        const cssRy = clamp((mirror ? -pin.tiltY : pin.tiltY) * 0.45, -30, 30);
+        const pinT = `translate3d(${px.toFixed(1)}px, ${py.toFixed(1)}px, ${pZ.toFixed(
           1
-        )}px, 0) translate(-50%, -50%) rotateX(${cssRx.toFixed(1)}deg) rotateY(${cssRy.toFixed(
+        )}px) translate(-50%, -50%) rotateX(${cssRx.toFixed(1)}deg) rotateY(${cssRy.toFixed(
           1
         )}deg) rotateZ(${gyroRoll.toFixed(1)}deg) scale(${pScale.toFixed(3)})`;
         if (pinT !== lastPinTransforms[i]) {
           lastPinTransforms[i] = pinT;
           el.style.transform = pinT;
         }
-        const pinOp = (0.68 + pin.depth * 0.31).toFixed(2);
+        const pinOp = (0.72 + pin.depth * 0.27).toFixed(2);
         if (lastPinOpacities[i] !== pinOp) {
           lastPinOpacities[i] = pinOp;
           el.style.opacity = pinOp;
@@ -1684,299 +860,21 @@ export function SpatialLabelsLayer({
         }
       }
 
-      // 1) TRUE landmark-anchored, un-foreshortened smooth-curved 3D Face Masks
-      let basePlacedCount = 0;
-      for (let i = 0; i < faceNodes.length; i++) {
-        const fn = faceNodes[i];
-        if (!faceOn || i >= faceCount) {
-          fn.boundId = -1;
-          if (fn.lastOpacity !== "0") {
-            fn.lastOpacity = "0";
-            fn.group.style.opacity = "0";
-            fn.label.style.opacity = "0";
-          }
-          continue;
-        }
-
-        const f = faces[i];
-        const isNew = fn.boundId !== f.id;
-        fn.boundId = f.id;
-
-        const targetYaw = mirror ? -f.yaw : f.yaw;
-        const targetPitch = f.pitch;
-        const targetRoll = (mirror ? -f.roll : f.roll) + gyroRoll * 0.2;
-
-        if (isNew) {
-          fn.smoothCx = f.cx;
-          fn.smoothCy = f.cy;
-          fn.smoothW = f.w;
-          fn.smoothH = f.h;
-          fn.smoothDepth = f.depth;
-          fn.smoothYaw = targetYaw;
-          fn.smoothPitch = targetPitch;
-          fn.smoothRoll = targetRoll;
-        } else {
-          fn.smoothCx = f.cx;
-          fn.smoothCy = f.cy;
-          fn.smoothW += (f.w - fn.smoothW) * 0.38;
-          fn.smoothH += (f.h - fn.smoothH) * 0.38;
-          fn.smoothDepth += (f.depth - fn.smoothDepth) * 0.25;
-          fn.smoothYaw += (targetYaw - fn.smoothYaw) * 0.42;
-          fn.smoothPitch += (targetPitch - fn.smoothPitch) * 0.42;
-          fn.smoothRoll += (targetRoll - fn.smoothRoll) * 0.45;
-        }
-
-        const fShift =
-          stereoSign !== 0
-            ? stereoSign * (convBase + (fn.smoothDepth - 0.35) * 18 * depthMult)
-            : convBase;
-        const [fx, fy] = projectWarp(fn.smoothCx, fn.smoothCy, fShift);
-        const fw = Math.max(isCompact ? 34 : 48, fn.smoothW * renderW * z);
-        const fh = Math.max(isCompact ? 42 : 58, fn.smoothH * renderH * z);
-
-        // Extract screen-projected real landmarks when present
-        let lmLe: { x: number; y: number } | undefined;
-        let lmRe: { x: number; y: number } | undefined;
-        let lmNose: { x: number; y: number } | undefined;
-        let lmMl: { x: number; y: number } | undefined;
-        let lmMr: { x: number; y: number } | undefined;
-        let lmChin: { x: number; y: number } | undefined;
-        let lmKey = "";
-        for (let k = 0; k < f.lm.length; k++) {
-          const pt = f.lm[k];
-          const [lx, ly] = projectWarp(pt.x, pt.y, fShift);
-          lmKey += `${pt.p}${lx.toFixed(0)},${ly.toFixed(0)}`;
-          if (pt.p === "le") lmLe = { x: lx, y: ly };
-          else if (pt.p === "re") lmRe = { x: lx, y: ly };
-          else if (pt.p === "nose") lmNose = { x: lx, y: ly };
-          else if (pt.p === "ml") lmMl = { x: lx, y: ly };
-          else if (pt.p === "mr") lmMr = { x: lx, y: ly };
-          else if (pt.p === "chin") lmChin = { x: lx, y: ly };
-        }
-        // Normalize left/right ordering on screen (mirror may swap le/re horizontally)
-        if (lmLe && lmRe && lmLe.x > lmRe.x) {
-          const tmp = lmLe;
-          lmLe = lmRe;
-          lmRe = tmp;
-        }
-        if (lmMl && lmMr && lmMl.x > lmMr.x) {
-          const tmp = lmMl;
-          lmMl = lmMr;
-          lmMr = tmp;
-        }
-
-        const yRad = fn.smoothYaw * DEG2RAD;
-        const pRad = fn.smoothPitch * DEG2RAD;
-        const rRad = fn.smoothRoll * DEG2RAD;
-        const cosYAbs = Math.max(0.55, Math.abs(Math.cos(yRad)));
-        const cosPAbs = Math.max(0.62, Math.abs(Math.cos(pRad)));
-
-        // Un-foreshortened true skull radii (prevents double-squish when turning head in profile!)
-        let rx = Math.max(fh * 0.37, (fw * 0.48) / cosYAbs) * maskScale;
-        const ry = Math.max(fw * 0.42, (fh * 0.47) / cosPAbs) * maskScale;
-
-        // If real eyes are present, refine mask scale directly from true inter-ocular span
-        let realEyeMidX: number | undefined;
-        let realEyeMidY: number | undefined;
-        if (lmLe && lmRe) {
-          const eyeDist = Math.hypot(lmRe.x - lmLe.x, lmRe.y - lmLe.y);
-          if (eyeDist > 6) {
-            const lmRx = (eyeDist / (0.76 * cosYAbs)) * maskScale;
-            rx = clamp(lmRx * 0.65 + rx * 0.35, fh * 0.28, fh * 0.68);
-            realEyeMidX = (lmLe.x + lmRe.x) * 0.5;
-            realEyeMidY = (lmLe.y + lmRe.y) * 0.5;
-          }
-        }
-
-        // Reserve face mask footprint in collision list
-        const fRect = placedRects[basePlacedCount++];
-        fRect.x1 = fx - rx;
-        fRect.y1 = fy - ry;
-        fRect.x2 = fx + rx;
-        fRect.y2 = fy + ry + 20;
-
-        const stateKey = `${fx.toFixed(1)},${fy.toFixed(1)},${rx.toFixed(
-          0
-        )},${ry.toFixed(0)},${fn.smoothYaw.toFixed(1)},${fn.smoothPitch.toFixed(
-          1
-        )},${fn.smoothRoll.toFixed(1)},${fShift.toFixed(1)},${lmKey}`;
-
-        if (stateKey !== fn.lastStateKey) {
-          fn.lastStateKey = stateKey;
-          const sinY = Math.sin(yRad);
-          const cosY = Math.cos(yRad);
-          const sinP = Math.sin(pRad);
-          const cosP = Math.cos(pRad);
-          const sinR = Math.sin(rRad);
-          const cosR = Math.cos(rRad);
-          const perspF = 3.2;
-
-          for (let v = 0; v < FACE_VERT_COUNT; v++) {
-            const [vx, vy, vz] = FACE_VERTS_3D[v];
-            const [px3, py3, pz3] = rotate3D(
-              vx,
-              vy,
-              vz,
-              sinY,
-              cosY,
-              sinP,
-              cosP,
-              sinR,
-              cosR
-            );
-            const pScale = perspF / (perspF - pz3 * 0.85);
-            const vStereo =
-              stereoSign !== 0 ? stereoSign * pz3 * 4.8 * depthMult : 0;
-            fn.projX[v] = fx + px3 * rx * pScale + vStereo;
-            fn.projY[v] = fy + py3 * ry * pScale;
-            fn.projZ[v] = pz3;
-          }
-
-          // Anchor ENTIRE 3D mask directly onto actual inter-ocular midpoint!
-          if (realEyeMidX !== undefined && realEyeMidY !== undefined) {
-            const canMidX = (fn.projX[33] + fn.projX[34]) * 0.5;
-            const canMidY = (fn.projY[33] + fn.projY[34]) * 0.5;
-            const shiftX = clamp(realEyeMidX - canMidX, -rx * 0.45, rx * 0.45);
-            const shiftY = clamp(realEyeMidY - canMidY, -ry * 0.45, ry * 0.45);
-            for (let v = 0; v < FACE_VERT_COUNT; v++) {
-              fn.projX[v] += shiftX;
-              fn.projY[v] += shiftY;
-            }
-          }
-
-          // Gently deform nose, lips, and chin onto exact detected landmarks!
-          const maxPull = ry * 0.36;
-          if (lmNose) {
-            pullVertexToward(fn.projX, fn.projY, 26, lmNose.x, lmNose.y, 0.72, maxPull);
-            pullVertexToward(
-              fn.projX,
-              fn.projY,
-              25,
-              (lmNose.x + fn.projX[10]) * 0.5,
-              (lmNose.y + fn.projY[10]) * 0.5,
-              0.42,
-              maxPull
-            );
-          }
-          if (lmMl) pullVertexToward(fn.projX, fn.projY, 29, lmMl.x, lmMl.y, 0.65, maxPull);
-          if (lmMr) pullVertexToward(fn.projX, fn.projY, 31, lmMr.x, lmMr.y, 0.65, maxPull);
-          if (lmMl && lmMr) {
-            const mx = (lmMl.x + lmMr.x) * 0.5;
-            const my = (lmMl.y + lmMr.y) * 0.5;
-            pullVertexToward(fn.projX, fn.projY, 30, mx, my - ry * 0.05, 0.55, maxPull);
-            pullVertexToward(fn.projX, fn.projY, 32, mx, my + ry * 0.09, 0.55, maxPull);
-          }
-          if (lmChin) {
-            pullVertexToward(fn.projX, fn.projY, 9, lmChin.x, lmChin.y, 0.72, maxPull);
-          }
-
-          // Write smooth organic Bezier contour paths
-          fn.jawPath.setAttribute("d", buildSmoothPath(JAW_CHAIN, fn.projX, fn.projY, true));
-          fn.browLPath.setAttribute("d", buildSmoothPath(BROW_L_CHAIN, fn.projX, fn.projY, false));
-          fn.browRPath.setAttribute("d", buildSmoothPath(BROW_R_CHAIN, fn.projX, fn.projY, false));
-          fn.eyeLPath.setAttribute("d", buildSmoothPath(EYE_L_CHAIN, fn.projX, fn.projY, true));
-          fn.eyeRPath.setAttribute("d", buildSmoothPath(EYE_R_CHAIN, fn.projX, fn.projY, true));
-          fn.noseBridgePath.setAttribute("d", buildSmoothPath(NOSE_BRIDGE_CHAIN, fn.projX, fn.projY, false));
-          fn.noseWingPath.setAttribute("d", buildSmoothPath(NOSE_WING_CHAIN, fn.projX, fn.projY, false));
-          fn.lipUpperPath.setAttribute("d", buildSmoothPath(LIP_UPPER_CHAIN, fn.projX, fn.projY, false));
-          fn.lipLowerPath.setAttribute("d", buildSmoothPath(LIP_LOWER_CHAIN, fn.projX, fn.projY, false));
-          fn.meridianPath.setAttribute("d", buildSmoothPath(MERIDIAN_CHAIN, fn.projX, fn.projY, false));
-          fn.cheekArcPath.setAttribute("d", buildSmoothPath(CHEEK_ARC_CHAIN, fn.projX, fn.projY, false));
-          fn.foreheadArcPath.setAttribute("d", buildSmoothPath(FOREHEAD_ARC_CHAIN, fn.projX, fn.projY, false));
-
-          // Iris & nose tip
-          fn.irisL.setAttribute("cx", fn.projX[33].toFixed(1));
-          fn.irisL.setAttribute("cy", fn.projY[33].toFixed(1));
-          fn.irisR.setAttribute("cx", fn.projX[34].toFixed(1));
-          fn.irisR.setAttribute("cy", fn.projY[34].toFixed(1));
-          fn.noseTip.setAttribute("cx", fn.projX[26].toFixed(1));
-          fn.noseTip.setAttribute("cy", fn.projY[26].toFixed(1));
-
-          // Gaze / head-facing normal ray out from nose tip
-          const [nx, ny, nz] = rotate3D(0, 0, 1.05, sinY, cosY, sinP, cosP, sinR, cosR);
-          const nScale = perspF / (perspF - nz * 0.85);
-          const nStereo = stereoSign !== 0 ? stereoSign * nz * 4.8 * depthMult : 0;
-          fn.normalRay.setAttribute("x1", fn.projX[26].toFixed(1));
-          fn.normalRay.setAttribute("y1", fn.projY[26].toFixed(1));
-          fn.normalRay.setAttribute(
-            "x2",
-            (fn.projX[26] + nx * rx * 0.42 * nScale + nStereo).toFixed(1)
-          );
-          fn.normalRay.setAttribute(
-            "y2",
-            (fn.projY[26] + ny * ry * 0.42 * nScale).toFixed(1)
-          );
-        }
-
-        // Highlight saved recognized person cleanly on the 3D mask (zero background box!)
-        const isMatched = Boolean(f.matchedName);
-        if ((isMatched ? "1" : "0") !== fn.lastMatched) {
-          fn.lastMatched = isMatched ? "1" : "0";
-          fn.jawPath.setAttribute(
-            "stroke",
-            isMatched ? "rgba(4,120,87,0.95)" : "rgba(5,5,7,0.90)"
-          );
-          fn.accentBar.style.display = isMatched ? "block" : "none";
-          fn.accentBar.style.background = "#047857";
-        }
-
-        const fScale = 0.68 + Math.pow(fn.smoothDepth, 1.05) * 0.88;
-        const labelRx = clamp(fn.smoothPitch * 0.4, -22, 22);
-        const labelRy = clamp(fn.smoothYaw * 0.42, -26, 26);
-        const labelRz = clamp(fn.smoothRoll * 0.52, -22, 22);
-        const chinScreenY = fn.projY[9] > fy ? fn.projY[9] : fy + ry;
-        const lblTransform = `perspective(680px) translate3d(${fn.projX[9].toFixed(
-          1
-        )}px, ${(chinScreenY + 6).toFixed(1)}px, 0) translateX(-50%) rotateX(${labelRx.toFixed(
-          1
-        )}deg) rotateY(${labelRy.toFixed(1)}deg) rotateZ(${labelRz.toFixed(
-          1
-        )}deg) scale(${fScale.toFixed(3)})`;
-        if (lblTransform !== fn.lastLabelTransform) {
-          fn.lastLabelTransform = lblTransform;
-          fn.label.style.transform = lblTransform;
-        }
-
-        const displayTitle = isMatched ? f.matchedName : f.label;
-        if (fn.title.textContent !== displayTitle) fn.title.textContent = displayTitle;
-        const subText = isMatched
-          ? f.expression || `${Math.round(f.matchConfidence * 100)}%`
-          : f.expression ||
-            (Math.abs(fn.smoothYaw) > 12 || Math.abs(fn.smoothPitch) > 10
-              ? `${fn.smoothYaw >= 0 ? "+" : ""}${Math.round(fn.smoothYaw)}°/${Math.round(
-                  fn.smoothPitch
-                )}°`
-              : "");
-        if (fn.expr.textContent !== subText) {
-          fn.expr.textContent = subText;
-          fn.expr.style.display = subText ? "block" : "none";
-        }
-
-        const op = Math.min(0.96, f.confidence).toFixed(2);
-        if (op !== fn.lastOpacity) {
-          fn.lastOpacity = op;
-          fn.group.style.opacity = op;
-          fn.label.style.opacity = op;
-        }
-      }
-
-      // 2) 15 independent worker-bound object/person/action slots (strict 1:1 with worker threads!)
+      // 2) Spatial 3D Object/Person/Action Nodes
       slotActiveFlag.fill(0);
       let validActive = 0;
       for (let s = 0; s < nodeCount; s++) {
         const tr = tracker.getSlotSnapshot(s);
         if (!tr) continue;
 
-        const isNewBinding = nodes[s].boundId !== tr.id;
+        const node = nodes[s];
+        const isNewBinding = node.boundId !== tr.id;
+        const dEst = isNewBinding ? tr.depth : node.smoothDepth;
         const stereoDepthShiftInit =
           stereoSign !== 0
-            ? stereoSign * (convBase + ((isNewBinding ? tr.depth : nodes[s].smoothDepth) - 0.35) * 16 * depthMult)
+            ? stereoSign * (convBase + (dEst - 0.35) * 18 * depthMult)
             : convBase;
-        const leadPxX = clamp(
-          tr.vx * VELOCITY_LEAD_SEC * renderW * z * leadDirX,
-          -24,
-          24
-        );
+        const leadPxX = clamp(tr.vx * VELOCITY_LEAD_SEC * renderW * z * leadDirX, -24, 24);
         const leadPxY = clamp(tr.vy * VELOCITY_LEAD_SEC * renderH * z, -24, 24);
         const rawCx =
           tr.kind === "action"
@@ -1998,23 +896,19 @@ export function SpatialLabelsLayer({
           leadPxX,
           leadPxY
         );
-        // Skip & clear immediately if object center left the visible screen (never stick to edges!)
-        if (rawScreenX < -8 || rawScreenX > cw + 8 || rawScreenY < -8 || rawScreenY > ch + 8) {
+        if (rawScreenX < -10 || rawScreenX > cw + 10 || rawScreenY < -10 || rawScreenY > ch + 10) {
           continue;
         }
 
         slotActiveFlag[s] = 1;
-        const node = nodes[s];
         const stationaryObj =
-          shakeLevel < 0.08 &&
-          Math.hypot(tr.vx, tr.vy) < 0.015 &&
-          tr.motionEnergy < 0.08;
+          shakeLevel < 0.08 && Math.hypot(tr.vx, tr.vy) < 0.015 && tr.motionEnergy < 0.08;
 
         const isHorizPlane = tr.plane === "floor" || tr.plane === "table";
         const adjTiltX = clamp(
           tr.tiltX + (isHorizPlane ? floorOff : tr.plane === "ceiling" ? -floorOff : 0),
-          -65,
-          65
+          -62,
+          62
         );
 
         if (isNewBinding) {
@@ -2023,23 +917,23 @@ export function SpatialLabelsLayer({
           node.smoothTiltY = tr.tiltY;
           node.smoothRoll = tr.roll;
         } else {
-          if (Math.abs(tr.depth - node.smoothDepth) > 0.02) {
-            node.smoothDepth += (tr.depth - node.smoothDepth) * 0.2;
+          if (Math.abs(tr.depth - node.smoothDepth) > 0.015) {
+            node.smoothDepth += (tr.depth - node.smoothDepth) * 0.24;
           }
-          if (Math.abs(adjTiltX - node.smoothTiltX) > 1.2) {
+          if (Math.abs(adjTiltX - node.smoothTiltX) > 1.0) {
             node.smoothTiltX += (adjTiltX - node.smoothTiltX) * 0.28;
           }
-          if (Math.abs(tr.tiltY - node.smoothTiltY) > 1.2) {
-            node.smoothTiltY += (tr.tiltY - node.smoothTiltY) * 0.26;
+          if (Math.abs(tr.tiltY - node.smoothTiltY) > 1.0) {
+            node.smoothTiltY += (tr.tiltY - node.smoothTiltY) * 0.28;
           }
-          if (Math.abs(tr.roll - node.smoothRoll) > 1.2) {
+          if (Math.abs(tr.roll - node.smoothRoll) > 1.0) {
             node.smoothRoll += (tr.roll - node.smoothRoll) * 0.28;
           }
         }
 
         const stereoDepthShift =
           stereoSign !== 0
-            ? stereoSign * (convBase + (node.smoothDepth - 0.35) * 16 * depthMult)
+            ? stereoSign * (convBase + (node.smoothDepth - 0.35) * 18 * depthMult)
             : convBase;
 
         const [warpAnchorX, warpAnchorY] = projectWarp(
@@ -2049,27 +943,21 @@ export function SpatialLabelsLayer({
           leadPxX,
           leadPxY
         );
-        const targetX = clamp(warpAnchorX, 8, cw - 14);
+        const targetX = clamp(warpAnchorX, 10, cw - 14);
         const targetY = clamp(warpAnchorY, minY, maxY);
-
-        const [targetSegX, targetSegY] = projectWarp(
-          tr.segCx,
-          tr.segCy,
-          stereoDepthShift,
-          leadPxX,
-          leadPxY
-        );
-        const targetSegW = clamp(tr.segW * renderW * z, isCompact ? 24 : 34, cw * 0.85);
-        const targetSegH = clamp(tr.segH * renderH * z, isCompact ? 24 : 34, ch * 0.85);
 
         node.kind = tr.kind;
         node.boxW = tr.w * renderW * z;
         node.boxH = tr.h * renderH * z;
         node.occluded = tr.occluded;
-        node.motionEnergy = tr.motionEnergy;
 
+        // Depth-scaled spatial scale curve + subtle gaze spotlight
         const gazeBoost = gazeFocusedNodeId === tr.id ? 1.1 : 1;
-        const targetScale = (0.6 + Math.pow(node.smoothDepth, 1.05) * 1.02) * gazeBoost;
+        const targetScale = clamp(
+          (0.72 + Math.pow(node.smoothDepth, 1.05) * 0.56) * gazeBoost,
+          0.68,
+          1.34
+        );
 
         if (isNewBinding || !node.hasFilter) {
           node.boundId = tr.id;
@@ -2081,35 +969,27 @@ export function SpatialLabelsLayer({
           node.lastFilterMs = nowMs;
           node.smoothX = targetX;
           node.smoothY = targetY;
-          node.smoothSegX = targetSegX;
-          node.smoothSegY = targetSegY;
-          node.smoothSegW = targetSegW;
-          node.smoothSegH = targetSegH;
-          node.labelOffX = 12;
-          node.labelOffY = 0;
-          node.labelX = clamp(targetX + 12, 12, cw - baseLabelW * targetScale);
-          node.labelY = targetY;
+          node.labelX = clamp(targetX + 18, 12, cw - baseLabelW * targetScale);
+          node.labelY = clamp(targetY - (isCompact ? 16 : 22), minY, maxY);
           node.smoothScale = targetScale;
         } else {
           const dtSec = clamp((nowMs - node.lastFilterMs) / 1000, 0.004, 0.08);
           node.lastFilterMs = nowMs;
           const rawDist = Math.hypot(targetX - node.smoothX, targetY - node.smoothY);
-          // Rock-solid stationary hysteresis lock: motionless objects stay 0.00px still!
-          if (stationaryObj && rawDist < 2.2) {
+          if (stationaryObj && rawDist < 1.8) {
             node.xPrev = node.smoothX;
             node.yPrev = node.smoothY;
             node.dxPrev = 0;
             node.dyPrev = 0;
           } else {
-            const objNormSpeed = Math.hypot(tr.vx, tr.vy);
             const objDyn = clamp(
-              Math.max(tr.motionEnergy * 0.7, (objNormSpeed - 0.04) / 0.55),
+              Math.max(tr.motionEnergy * 0.7, (Math.hypot(tr.vx, tr.vy) - 0.04) / 0.55),
               0,
               1
             );
             const dyn = Math.max(shakeLevel, objDyn);
             const prevDist = Math.hypot(targetX - node.xPrev, targetY - node.yPrev);
-            if (prevDist > 16 || dyn > 0.45) {
+            if (prevDist > 14 || dyn > 0.45) {
               node.xPrev = targetX;
               node.yPrev = targetY;
               node.smoothX = targetX;
@@ -2117,45 +997,37 @@ export function SpatialLabelsLayer({
             } else {
               const minCutoff = EURO_MIN_CUTOFF + dyn * 5.0;
               const beta = EURO_BETA + dyn * 0.14;
-              const rawGate = 0.25 - dyn * 0.18;
-              const outDeadband = 0.15 - dyn * 0.1;
-              const measX = prevDist < rawGate ? node.xPrev : targetX;
-              const measY = prevDist < rawGate ? node.yPrev : targetY;
               const dAlpha = euroAlpha(EURO_D_CUTOFF, dtSec);
-              const fDx = dAlpha * ((measX - node.xPrev) / dtSec) + (1 - dAlpha) * node.dxPrev;
-              const fDy = dAlpha * ((measY - node.yPrev) / dtSec) + (1 - dAlpha) * node.dyPrev;
+              const fDx = dAlpha * ((targetX - node.xPrev) / dtSec) + (1 - dAlpha) * node.dxPrev;
+              const fDy = dAlpha * ((targetY - node.yPrev) / dtSec) + (1 - dAlpha) * node.dyPrev;
               node.dxPrev = fDx;
               node.dyPrev = fDy;
               const aX = euroAlpha(minCutoff + beta * Math.abs(fDx), dtSec);
               const aY = euroAlpha(minCutoff + beta * Math.abs(fDy), dtSec);
-              const filteredX = aX * measX + (1 - aX) * node.xPrev;
-              const filteredY = aY * measY + (1 - aY) * node.yPrev;
-              node.xPrev = filteredX;
-              node.yPrev = filteredY;
-              if (Math.hypot(filteredX - node.smoothX, filteredY - node.smoothY) >= outDeadband) {
-                node.smoothX = filteredX;
-                node.smoothY = filteredY;
-              }
+              node.xPrev = aX * targetX + (1 - aX) * node.xPrev;
+              node.yPrev = aY * targetY + (1 - aY) * node.yPrev;
+              node.smoothX = node.xPrev;
+              node.smoothY = node.yPrev;
             }
           }
-          if (!stationaryObj || Math.hypot(targetSegX - node.smoothSegX, targetSegY - node.smoothSegY) >= 2.2) {
-            node.smoothSegX = targetSegX;
-            node.smoothSegY = targetSegY;
+          if (Math.abs(targetScale - node.smoothScale) >= 0.01) {
+            node.smoothScale += (targetScale - node.smoothScale) * 0.28;
           }
-          if (Math.abs(targetSegW - node.smoothSegW) >= 2) {
-            node.smoothSegW += (targetSegW - node.smoothSegW) * 0.35;
-          }
-          if (Math.abs(targetSegH - node.smoothSegH) >= 2) {
-            node.smoothSegH += (targetSegH - node.smoothSegH) * 0.35;
-          }
-          if (Math.abs(targetScale - node.smoothScale) >= 0.012) {
-            node.smoothScale += (targetScale - node.smoothScale) * 0.24;
-          }
+        }
+
+        // Update cached DOM strings only when text actually changes
+        if (tr.label !== node.lastTitle) {
+          node.lastTitle = tr.label;
+          node.title.textContent = tr.label;
+        }
+        const distText = estimateDisplayDistance(node.smoothDepth, tr.distance);
+        if (distText !== node.lastDist) {
+          node.lastDist = distText;
+          node.distBadge.textContent = distText;
         }
 
         let subParts = "";
         if (tr.action) subParts = tr.action;
-        if (tr.distance) subParts = subParts ? `${subParts} · ${tr.distance}` : tr.distance;
         const planeHint = PLANE_LABELS[tr.plane];
         if (planeHint && tr.kind === "object") {
           subParts = subParts ? `${subParts} · ${planeHint}` : planeHint;
@@ -2163,150 +1035,16 @@ export function SpatialLabelsLayer({
         if (!tr.action && tr.detail) {
           subParts = subParts ? `${subParts} · ${tr.detail}` : tr.detail;
         }
-
-        if (node.title.textContent !== tr.label) node.title.textContent = tr.label;
-        if (node.detail.textContent !== subParts) {
+        if (subParts !== node.lastDetail) {
+          node.lastDetail = subParts;
           node.detail.textContent = subParts;
           node.detail.style.display = subParts ? "block" : "none";
-        }
-
-        // Articulated human pose skeleton with signature cache (zero redundant DOM updates when still!)
-        const skel = node.skeleton;
-        if (skelOn && tr.kind === "person" && tr.pose.length >= 2) {
-          const boneStrokeW = (
-            (isCompact ? 1.05 : 1.35) + node.smoothDepth * (isCompact ? 0.7 : 1.15)
-          ).toFixed(2);
-          let skelSig = `${boneStrokeW}:`;
-          for (let j = 0; j < tr.pose.length; j++) {
-            const pt = tr.pose[j];
-            const [jx, jy] = projectWarp(pt.x, pt.y, stereoDepthShift, leadPxX, leadPxY);
-            jointScreen[pt.p] = { x: jx, y: jy };
-            skelSig += `${pt.p}${jx.toFixed(0)},${jy.toFixed(0)}`;
-          }
-
-          if (skelSig !== skel.lastSig) {
-            skel.lastSig = skelSig;
-            const updateStrokeW = boneStrokeW !== skel.lastStrokeW;
-            if (updateStrokeW) skel.lastStrokeW = boneStrokeW;
-
-            for (let j = 0; j < JOINT_IDS.length; j++) {
-              const jId = JOINT_IDS[j];
-              const coords = jointScreen[jId];
-              const circle = skel.joints[jId];
-              if (coords && circle) {
-                circle.setAttribute("cx", coords.x.toFixed(1));
-                circle.setAttribute("cy", coords.y.toFixed(1));
-                if (updateStrokeW) {
-                  const jr =
-                    jId === "nose"
-                      ? (isCompact ? 2.0 : 2.6) + node.smoothDepth * 1.3
-                      : (isCompact ? 1.5 : 1.9) + node.smoothDepth * 1.1;
-                  circle.setAttribute("r", jr.toFixed(1));
-                }
-                circle.style.display = "block";
-              } else if (circle) {
-                circle.style.display = "none";
-              }
-            }
-            for (let b = 0; b < SKELETON_BONES.length; b++) {
-              const [pA, pB] = SKELETON_BONES[b];
-              const a = jointScreen[pA];
-              const c = jointScreen[pB];
-              const line = skel.bones[b];
-              if (a && c) {
-                line.setAttribute("x1", a.x.toFixed(1));
-                line.setAttribute("y1", a.y.toFixed(1));
-                line.setAttribute("x2", c.x.toFixed(1));
-                line.setAttribute("y2", c.y.toFixed(1));
-                if (updateStrokeW) line.setAttribute("stroke-width", boneStrokeW);
-                line.style.display = "block";
-              } else {
-                line.style.display = "none";
-              }
-            }
-
-            const nose = jointScreen.nose;
-            const le = jointScreen.le;
-            const re = jointScreen.re;
-            const ls = jointScreen.ls;
-            const rs = jointScreen.rs;
-            const lh = jointScreen.lh;
-            const rh = jointScreen.rh;
-
-            if (nose && ls && rs) {
-              skel.neckLine.setAttribute("x1", nose.x.toFixed(1));
-              skel.neckLine.setAttribute("y1", nose.y.toFixed(1));
-              skel.neckLine.setAttribute("x2", ((ls.x + rs.x) * 0.5).toFixed(1));
-              skel.neckLine.setAttribute("y2", ((ls.y + rs.y) * 0.5).toFixed(1));
-              skel.neckLine.style.display = "block";
-            } else {
-              skel.neckLine.style.display = "none";
-            }
-
-            if (ls && rs && lh && rh) {
-              skel.spineLine.setAttribute("x1", ((ls.x + rs.x) * 0.5).toFixed(1));
-              skel.spineLine.setAttribute("y1", ((ls.y + rs.y) * 0.5).toFixed(1));
-              skel.spineLine.setAttribute("x2", ((lh.x + rh.x) * 0.5).toFixed(1));
-              skel.spineLine.setAttribute("y2", ((lh.y + rh.y) * 0.5).toFixed(1));
-              skel.spineLine.style.display = "block";
-            } else {
-              skel.spineLine.style.display = "none";
-            }
-
-            if (le && re && nose) {
-              const hCx = (le.x + re.x + nose.x) / 3;
-              const hCy = (le.y + re.y) * 0.5 + (nose.y - (le.y + re.y) * 0.5) * 0.28;
-              const eyeDist = Math.hypot(re.x - le.x, re.y - le.y);
-              const rxHead = Math.max(8, eyeDist * 1.15);
-              const ryHead = Math.max(10, eyeDist * 1.48);
-              const headAngle = (Math.atan2(re.y - le.y, re.x - le.x) * 180) / Math.PI;
-              let coveredByMask = false;
-              if (faceOn) {
-                for (let fi = 0; fi < faceCount; fi++) {
-                  const fpx = projectX(faces[fi].cx, stereoDepthShift);
-                  const fpy = projectY(faces[fi].cy);
-                  if (Math.hypot(fpx - hCx, fpy - hCy) < rxHead * 2.2) {
-                    coveredByMask = true;
-                    break;
-                  }
-                }
-              }
-              if (!coveredByMask) {
-                skel.headOval.setAttribute("cx", hCx.toFixed(1));
-                skel.headOval.setAttribute("cy", hCy.toFixed(1));
-                skel.headOval.setAttribute("rx", rxHead.toFixed(1));
-                skel.headOval.setAttribute("ry", ryHead.toFixed(1));
-                skel.headOval.setAttribute(
-                  "transform",
-                  `rotate(${headAngle.toFixed(1)} ${hCx.toFixed(1)} ${hCy.toFixed(1)})`
-                );
-                skel.headOval.style.display = "block";
-              } else {
-                skel.headOval.style.display = "none";
-              }
-            } else {
-              skel.headOval.style.display = "none";
-            }
-          }
-          for (let j = 0; j < JOINT_IDS.length; j++) {
-            delete jointScreen[JOINT_IDS[j]];
-          }
-
-          const skelOp = Math.min(0.95, tr.confidence).toFixed(2);
-          if (skelOp !== skel.lastOpacity) {
-            skel.lastOpacity = skelOp;
-            skel.group.style.opacity = skelOp;
-          }
-          skel.visible = true;
-        } else if (skel.visible) {
-          skel.lastOpacity = "0";
-          skel.group.style.opacity = "0";
-          skel.visible = false;
         }
 
         depthOrder[validActive++] = s;
       }
 
+      // Sort near-to-far for collision placement & Z-layering
       for (let i = 1; i < validActive; i++) {
         const keyS = depthOrder[i];
         const keyDepth = nodes[keyS].smoothDepth;
@@ -2318,7 +1056,8 @@ export function SpatialLabelsLayer({
         depthOrder[j + 1] = keyS;
       }
 
-      let placedCount = basePlacedCount;
+      let placedCount = 0;
+      const liftY = isCompact ? 16 : 22;
       for (let k = 0; k < validActive; k++) {
         const s = depthOrder[k];
         const node = nodes[s];
@@ -2330,20 +1069,26 @@ export function SpatialLabelsLayer({
         const halfH = estLabelH * 0.5;
         const maxLabelX = Math.max(12, cw - estLabelW - 8);
 
-        let chosenX = clamp(node.smoothX + 12, 8, maxLabelX);
-        let chosenY = clamp(node.smoothY, minY, maxY);
-        let deflected = false;
+        // Elevated architectural floating plaque (slightly above & right of anchor for natural AR tether)
+        let chosenX = clamp(node.smoothX + 18, 8, maxLabelX);
+        let chosenY = clamp(node.smoothY - liftY, minY, maxY);
 
         if (placedCount > 0 || node.occluded) {
-          const offsetsX = [12, 12, 12, -(estLabelW + 10), 12, -(estLabelW + 10), 12];
+          const offsetsX = [
+            18,
+            -(estLabelW + 16),
+            18,
+            -(estLabelW + 16),
+            18,
+            -(estLabelW + 16),
+          ];
           const offsetsY = [
-            0,
-            -(estLabelH + 10),
-            estLabelH + 10,
-            0,
-            -(estLabelH * 2 + 12),
-            -(estLabelH + 8),
-            estLabelH * 2 + 12,
+            -liftY,
+            -liftY,
+            liftY,
+            liftY,
+            -(estLabelH + liftY + 8),
+            estLabelH + liftY + 8,
           ];
           let bestScore = Infinity;
           for (let c = 0; c < offsetsX.length; c++) {
@@ -2361,41 +1106,15 @@ export function SpatialLabelsLayer({
                 break;
               }
             }
-
-            let insideForeground = false;
-            if (k > 0) {
-              for (let fk = 0; fk < k; fk++) {
-                const fn = nodes[depthOrder[fk]];
-                if (fn.smoothDepth > node.smoothDepth + 0.16) {
-                  const fx1 = fn.smoothX - fn.boxW * 0.42;
-                  const fy1 = fn.smoothY - fn.boxH * 0.42;
-                  const fx2 = fn.smoothX + fn.boxW * 0.42;
-                  const fy2 = fn.smoothY + fn.boxH * 0.42;
-                  if (
-                    tx + estLabelW * 0.5 > fx1 &&
-                    tx + estLabelW * 0.5 < fx2 &&
-                    ty > fy1 &&
-                    ty < fy2
-                  ) {
-                    insideForeground = true;
-                    break;
-                  }
-                }
-              }
-            }
-
             const penalty =
               (hitsLabel ? 1000 : 0) +
-              (insideForeground ? 140 : 0) +
-              c * 8 +
-              Math.hypot(tx - (node.smoothX + 12), ty - node.smoothY) * 0.2;
-
+              c * 12 +
+              Math.hypot(tx - (node.smoothX + 18), ty - (node.smoothY - liftY)) * 0.18;
             if (penalty < bestScore) {
               bestScore = penalty;
               chosenX = tx;
               chosenY = ty;
-              deflected = c > 0 || insideForeground;
-              if (!hitsLabel && !insideForeground) break;
+              if (!hitsLabel) break;
             }
           }
         }
@@ -2408,262 +1127,156 @@ export function SpatialLabelsLayer({
           placedCount++;
         }
 
-        if (!deflected) {
-          if (Math.hypot(chosenX - node.labelX, chosenY - node.labelY) >= 1.5) {
-            node.labelX = chosenX;
-            node.labelY = chosenY;
-          }
-        } else {
-          const d = Math.hypot(chosenX - node.labelX, chosenY - node.labelY);
-          if (d > 120) {
-            node.labelX = chosenX;
-            node.labelY = chosenY;
-          } else if (d >= 1.5) {
-            node.labelX += (chosenX - node.labelX) * 0.45;
-            node.labelY += (chosenY - node.labelY) * 0.45;
-          }
+        const dispToTarget = Math.hypot(chosenX - node.labelX, chosenY - node.labelY);
+        if (dispToTarget > 96) {
+          node.labelX = chosenX;
+          node.labelY = chosenY;
+        } else if (dispToTarget >= 1.2) {
+          node.labelX += (chosenX - node.labelX) * 0.42;
+          node.labelY += (chosenY - node.labelY) * 0.42;
         }
-        node.labelOffX = node.labelX - node.smoothX;
-        node.labelOffY = node.labelY - node.smoothY;
 
-        // Atmospheric depth cue: far objects soften naturally while near objects remain crisp
-        const depthFade = 0.52 + Math.pow(node.smoothDepth, 0.9) * 0.48;
-        const occFactor = node.occluded ? 0.84 : 1.0;
-        const gazeAlpha = gazeFocusedNodeId === tr.id ? 1.0 : 0.99;
+        // Depth-weighted parallax & stereo pop-out for unmistakable 3D spatial depth illusion
+        const depthFactor = node.smoothDepth - 0.42;
+        const pOffX = smoothParallaxX * depthFactor * 0.85;
+        const pOffY = smoothParallaxY * depthFactor * 0.85;
+        const zOffsetPx = depthFactor * 180;
+        const labelExtraZ = zOffsetPx + 38;
+        const labelStereoPop = stereoSign !== 0 ? stereoSign * 3.5 * depthMult : 0;
+
+        const depthFade = 0.58 + Math.pow(node.smoothDepth, 0.85) * 0.41;
+        const occFactor = node.occluded ? 0.78 : 1.0;
+        const gazeAlpha = gazeFocusedNodeId === tr.id ? 1.0 : 0.98;
         const targetOpacity = clamp(
-          (tr.confidence - 0.14) * 1.45 * depthFade * occFactor,
+          (tr.confidence - 0.12) * 1.45 * depthFade * occFactor,
           0,
           gazeAlpha
         );
-        node.smoothOpacity += (targetOpacity - node.smoothOpacity) * 0.38;
+        node.smoothOpacity += (targetOpacity - node.smoothOpacity) * 0.4;
 
-        const zStr = String(10 + Math.round(node.smoothDepth * 29));
+        const zStr = String(12 + Math.round(node.smoothDepth * 28));
         if (zStr !== node.lastZIndex) {
           node.lastZIndex = zStr;
-          node.anchorDot.style.zIndex = zStr;
-          node.segBox.style.zIndex = String(
-            Math.max(8, 10 + Math.round(node.smoothDepth * 29) - 1)
-          );
-          node.labelRoot.style.zIndex = String(14 + Math.round(node.smoothDepth * 29));
+          node.anchorRoot.style.zIndex = zStr;
+          node.labelRoot.style.zIndex = String(16 + Math.round(node.smoothDepth * 28));
         }
 
         const kindKey = `${node.kind}:${node.occluded ? 1 : 0}`;
         if (kindKey !== node.lastKindStyle) {
           node.lastKindStyle = kindKey;
+          node.labelRoot.className = `pointer-events-none absolute top-0 left-0 will-change-transform origin-left flex items-stretch overflow-hidden ${
+            node.occluded ? "hud-spatial-plate-occ" : "hud-spatial-plate"
+          }`;
           if (node.kind === "person") {
-            node.accentBar.style.background = "#047857";
-            node.anchorCore.style.background = "#10b981";
+            node.accentBar.style.background = "#34d399";
+            node.anchorCore.style.background = "#34d399";
+            node.surfaceRing.style.borderColor = "rgba(52,211,153,0.85)";
+            node.tetherLine.setAttribute("stroke", "rgba(110,231,183,0.92)");
             node.anchorPulse.style.display = "none";
-            for (let c = 0; c < 4; c++) {
-              node.segCorners[c].style.borderColor = "rgba(4,120,87,0.92)";
-            }
           } else if (node.kind === "action") {
-            node.accentBar.style.background = "#b45309";
-            node.anchorCore.style.background = "#f59e0b";
+            node.accentBar.style.background = "#fbbf24";
+            node.anchorCore.style.background = "#fbbf24";
+            node.surfaceRing.style.borderColor = "rgba(251,191,36,0.88)";
+            node.tetherLine.setAttribute("stroke", "rgba(252,211,77,0.92)");
             node.anchorPulse.style.display = "block";
-            for (let c = 0; c < 4; c++) {
-              node.segCorners[c].style.borderColor = "rgba(180,83,9,0.92)";
-            }
           } else {
-            node.accentBar.style.background = "#050507";
-            node.anchorCore.style.background = "rgba(255,255,255,0.96)";
+            node.accentBar.style.background = node.occluded ? "#7dd3fc" : "#38bdf8";
+            node.anchorCore.style.background = "#ffffff";
+            node.surfaceRing.style.borderColor = node.occluded
+              ? "rgba(125,211,252,0.72)"
+              : "rgba(255,255,255,0.82)";
+            node.tetherLine.setAttribute(
+              "stroke",
+              node.occluded ? "rgba(125,211,252,0.78)" : "rgba(255,255,255,0.88)"
+            );
             node.anchorPulse.style.display = "none";
           }
-          node.title.className = isCompact
-            ? `font-sans text-[9.5px] font-bold tracking-[0.015em] ${
-                node.occluded ? "hud-label-ink-occ" : "hud-label-ink"
-              }`
-            : `font-sans text-[12px] font-bold tracking-[0.015em] ${
-                node.occluded ? "hud-label-ink-occ" : "hud-label-ink"
-              }`;
         }
 
         const rawTiltX = node.smoothTiltX;
         const rawTiltY = mirror ? -node.smoothTiltY : node.smoothTiltY;
-        const rawRoll = (mirror ? -node.smoothRoll : node.smoothRoll) + gyroRoll * 0.45;
-        const showPlane =
-          tr.plane !== "front" || Math.abs(rawTiltX) > 9 || Math.abs(rawTiltY) > 9;
-        const nextOpacity = node.smoothOpacity.toFixed(2);
+        const rawRoll = (mirror ? -node.smoothRoll : node.smoothRoll) + gyroRoll * 0.4;
 
-        // Grounding contact shadow projected onto horizontal/supporting planes
-        const showShadow =
-          tr.plane === "floor" || tr.plane === "table" || node.kind === "person";
-        if (showShadow) {
-          const shCx = node.smoothX;
-          const shCy = clamp(
-            node.smoothY +
-              (node.kind === "person" ? node.smoothSegH * 0.44 : node.boxH * 0.34),
-            12,
-            ch - 8
-          );
-          const shRx = clamp(node.boxW * 0.36, isCompact ? 10 : 14, isCompact ? 38 : 54);
-          const shRy = clamp(shRx * (0.28 + (1 - Math.abs(rawTiltX) / 90) * 0.14), 3, 18);
-          const shOp = (node.smoothOpacity * (0.22 + node.smoothDepth * 0.32)).toFixed(2);
-          const shKey = `${shCx.toFixed(0)},${shCy.toFixed(0)},${shRx.toFixed(0)},${shRy.toFixed(0)},${shOp}`;
-          if (shKey !== node.lastShadowState) {
-            node.lastShadowState = shKey;
-            node.planeShadow.setAttribute("cx", shCx.toFixed(1));
-            node.planeShadow.setAttribute("cy", shCy.toFixed(1));
-            node.planeShadow.setAttribute("rx", shRx.toFixed(1));
-            node.planeShadow.setAttribute("ry", shRy.toFixed(1));
-            node.planeShadow.setAttribute(
-              "transform",
-              `rotate(${gyroRoll.toFixed(1)} ${shCx.toFixed(1)} ${shCy.toFixed(1)})`
-            );
-            node.planeShadow.style.opacity = shOp;
-          }
-        } else if (node.lastShadowState !== "0") {
-          node.lastShadowState = "0";
-          node.planeShadow.style.opacity = "0";
-        }
-
-        if (showPlane) {
-          const tX = rawTiltX * DEG2RAD;
-          const tY = rawTiltY * DEG2RAD;
-          const tR = rawRoll * DEG2RAD;
-          const sinX = Math.sin(tX);
-          const cosX = Math.cos(tX);
-          const sinY = Math.sin(tY);
-          const cosY = Math.cos(tY);
-          const sinR = Math.sin(tR);
-          const cosR = Math.cos(tR);
-          const qRadius = (isCompact ? 11 : 16) * (0.72 + node.smoothDepth * 0.52);
-
-          let ptsStr = "";
-          for (let q = 0; q < 4; q++) {
-            const [lx, ly] = PLANE_QUAD_LOCAL[q];
-            const [rx3, ry3, rz3] = rotate3D(lx, ly, 0, sinY, cosY, sinX, cosX, sinR, cosR);
-            const pS = 3.0 / (3.0 - rz3 * 0.72);
-            ptsStr +=
-              (q === 0 ? "" : " ") +
-              `${(node.smoothX + rx3 * qRadius * pS).toFixed(1)},${(
-                node.smoothY +
-                ry3 * qRadius * pS
-              ).toFixed(1)}`;
-          }
-          const [nx3, ny3, nz3] = rotate3D(0, 0, 1.45, sinY, cosY, sinX, cosX, sinR, cosR);
-          const nS = 3.0 / (3.0 - nz3 * 0.72);
-          const nx2 = (node.smoothX + nx3 * qRadius * nS).toFixed(1);
-          const ny2 = (node.smoothY + ny3 * qRadius * nS).toFixed(1);
-          const pKey = `${ptsStr}|${nx2},${ny2}|${nextOpacity}`;
-          if (pKey !== node.lastPlaneState) {
-            node.lastPlaneState = pKey;
-            node.planePoly.setAttribute("points", ptsStr);
-            node.planePoly.style.opacity = (node.smoothOpacity * 0.78).toFixed(2);
-            node.planeNormal.setAttribute("x1", node.smoothX.toFixed(1));
-            node.planeNormal.setAttribute("y1", node.smoothY.toFixed(1));
-            node.planeNormal.setAttribute("x2", nx2);
-            node.planeNormal.setAttribute("y2", ny2);
-            node.planeNormal.style.opacity = (node.smoothOpacity * 0.85).toFixed(2);
-          }
-        } else if (node.lastPlaneState !== "0") {
-          node.lastPlaneState = "0";
-          node.planePoly.style.opacity = "0";
-          node.planeNormal.style.opacity = "0";
-        }
-
-        const vPxX = tr.vx * renderW * z * leadDirX * 0.095;
-        const vPxY = tr.vy * renderH * z * 0.095;
-        const vLen = Math.hypot(vPxX, vPxY);
-        if (vLen > 8) {
-          const cap = Math.min(34, vLen) / vLen;
-          const vx2 = (node.smoothX + vPxX * cap).toFixed(1);
-          const vy2 = (node.smoothY + vPxY * cap).toFixed(1);
-          const vKey = `${node.smoothX.toFixed(1)},${node.smoothY.toFixed(1)},${vx2},${vy2},${nextOpacity}`;
-          if (vKey !== node.lastVelState) {
-            node.lastVelState = vKey;
-            node.velocityTick.setAttribute("x1", node.smoothX.toFixed(1));
-            node.velocityTick.setAttribute("y1", node.smoothY.toFixed(1));
-            node.velocityTick.setAttribute("x2", vx2);
-            node.velocityTick.setAttribute("y2", vy2);
-            node.velocityTick.style.opacity = (node.smoothOpacity * 0.85).toFixed(2);
-          }
-        } else if (node.lastVelState !== "0") {
-          node.lastVelState = "0";
-          node.velocityTick.style.opacity = "0";
-        }
-
-        const nextAnchorTransform = `translate3d(${node.smoothX.toFixed(1)}px, ${node.smoothY.toFixed(
+        // Grounded 3D anchor transform (sits on surface plane with real perspective ellipse)
+        const ax = node.smoothX + pOffX * 0.45;
+        const ay = node.smoothY + pOffY * 0.45;
+        const nextAnchorTransform = `translate3d(${ax.toFixed(1)}px, ${ay.toFixed(
           1
-        )}px, 0)`;
+        )}px, ${zOffsetPx.toFixed(1)}px)`;
         if (nextAnchorTransform !== node.lastAnchorTransform) {
           node.lastAnchorTransform = nextAnchorTransform;
-          node.anchorDot.style.transform = nextAnchorTransform;
+          node.anchorRoot.style.transform = nextAnchorTransform;
         }
 
-        const showSeg = node.kind === "person" || node.kind === "action";
-        if (showSeg) {
-          const sx = node.smoothSegX - node.smoothSegW * 0.5;
-          const sy = node.smoothSegY - node.smoothSegH * 0.5;
-          const nextSegTransform = `translate3d(${sx.toFixed(1)}px, ${sy.toFixed(1)}px, 0)`;
-          if (nextSegTransform !== node.lastSegTransform) {
-            node.lastSegTransform = nextSegTransform;
-            node.segBox.style.transform = nextSegTransform;
-          }
-          const nextSegW = `${node.smoothSegW.toFixed(0)}px`;
-          const nextSegH = `${node.smoothSegH.toFixed(0)}px`;
-          if (nextSegW !== node.lastSegW) {
-            node.lastSegW = nextSegW;
-            node.segBox.style.width = nextSegW;
-          }
-          if (nextSegH !== node.lastSegH) {
-            node.lastSegH = nextSegH;
-            node.segBox.style.height = nextSegH;
-          }
+        // Surface perspective ring tilt (creates realistic surface grounding on floor/table/wall)
+        const discTiltX =
+          tr.plane === "floor" || tr.plane === "table"
+            ? clamp(62 + rawTiltX * 0.25, 48, 76)
+            : tr.plane === "ceiling"
+              ? -64
+              : clamp(22 + Math.abs(rawTiltX) * 0.4, 15, 58);
+        const discTiltY = clamp(rawTiltY * 0.45, -36, 36);
+        const ringScale = 0.8 + node.smoothDepth * 0.55;
+        const nextRingT = `rotateX(${discTiltX.toFixed(0)}deg) rotateY(${discTiltY.toFixed(
+          0
+        )}deg) scale(${ringScale.toFixed(2)})`;
+        if (nextRingT !== node.lastRingTransform) {
+          node.lastRingTransform = nextRingT;
+          node.surfaceRing.style.transform = nextRingT;
         }
 
-        const cssRx = clamp(rawTiltX * 0.62, -38, 38);
-        const cssRy = clamp(rawTiltY * 0.58, -36, 36);
-        const cssRz = clamp(rawRoll * 0.65, -24, 24);
-        const nextLabelTransform = `perspective(680px) translate3d(${node.labelX.toFixed(
+        const shadowScaleX = ringScale * 1.15;
+        const shadowScaleY = ringScale * 0.55;
+        const nextShadowT = `translate3d(0px, ${(isCompact ? 4 : 6).toFixed(
+          0
+        )}px, -4px) scale(${shadowScaleX.toFixed(2)}, ${shadowScaleY.toFixed(2)})`;
+        if (nextShadowT !== node.lastShadowTransform) {
+          node.lastShadowTransform = nextShadowT;
+          node.anchorShadow.style.transform = nextShadowT;
+        }
+
+        // Elevated 3D Spatial Plaque (tilted gently into perspective + Z-depth + parallax)
+        const pxFinal = node.labelX + pOffX + labelStereoPop;
+        const pyFinal = node.labelY - baseLabelH * 0.5 + pOffY;
+        const cssRx = clamp(rawTiltX * 0.28 + gyroPitch * 0.14, -22, 22);
+        const cssRy = clamp(rawTiltY * 0.36 + (node.smoothX / cw - 0.5) * -14, -26, 26);
+        const cssRz = clamp(rawRoll * 0.28, -14, 14);
+        const nextLabelTransform = `translate3d(${pxFinal.toFixed(1)}px, ${pyFinal.toFixed(
           1
-        )}px, ${(node.labelY - baseLabelH * 0.5).toFixed(1)}px, 0) rotateX(${cssRx.toFixed(
+        )}px, ${labelExtraZ.toFixed(1)}px) rotateX(${cssRx.toFixed(1)}deg) rotateY(${cssRy.toFixed(
           1
-        )}deg) rotateY(${cssRy.toFixed(1)}deg) rotateZ(${cssRz.toFixed(
-          1
-        )}deg) scale(${node.smoothScale.toFixed(3)})`;
+        )}deg) rotateZ(${cssRz.toFixed(1)}deg) scale(${node.smoothScale.toFixed(3)})`;
         if (nextLabelTransform !== node.lastLabelTransform) {
           node.lastLabelTransform = nextLabelTransform;
           node.labelRoot.style.transform = nextLabelTransform;
         }
 
+        const nextOpacity = node.smoothOpacity.toFixed(2);
         if (nextOpacity !== node.lastOpacity) {
           node.lastOpacity = nextOpacity;
-          node.anchorDot.style.opacity = node.occluded
-            ? (node.smoothOpacity * 0.72).toFixed(2)
-            : nextOpacity;
-          node.segBox.style.opacity = showSeg
-            ? (node.smoothOpacity * (node.kind === "person" ? 0.85 : 0.78)).toFixed(2)
-            : "0";
+          node.anchorRoot.style.opacity = nextOpacity;
           node.labelRoot.style.opacity = nextOpacity;
-        } else if (!showSeg && node.segBox.style.opacity !== "0") {
-          node.segBox.style.opacity = "0";
         }
 
-        const disp = Math.hypot(node.labelX - node.smoothX, node.labelY - node.smoothY);
-        if (disp > 18 || node.occluded) {
-          const lx1 = node.smoothX.toFixed(1);
-          const ly1 = node.smoothY.toFixed(1);
-          const lx2 = (
-            node.labelX > node.smoothX
-              ? node.labelX - 2
-              : node.labelX + estLabelW * 0.9
-          ).toFixed(1);
-          const ly2 = node.labelY.toFixed(1);
-          const dash = node.occluded ? "2.5 3" : "none";
-          const lState = `${lx1},${ly1},${lx2},${ly2},${dash},${nextOpacity}`;
-          if (lState !== node.lastLineState) {
-            node.lastLineState = lState;
-            node.leaderLine.setAttribute("x1", lx1);
-            node.leaderLine.setAttribute("y1", ly1);
-            node.leaderLine.setAttribute("x2", lx2);
-            node.leaderLine.setAttribute("y2", ly2);
-            node.leaderLine.setAttribute("stroke-dasharray", dash);
-            node.leaderLine.style.opacity = (node.smoothOpacity * 0.7).toFixed(2);
-          }
-        } else if (node.lastLineState !== "0") {
-          node.lastLineState = "0";
-          node.leaderLine.style.opacity = "0";
+        // Architectural 2-segment angled holographic stem connecting anchor dot to plaque edge
+        const isRight = pxFinal >= ax;
+        const endX = isRight ? pxFinal : pxFinal + estLabelW * 0.92;
+        const endY = pyFinal + estLabelH * 0.45;
+        const elbowX = ax + (endX - ax) * 0.34;
+        const elbowY = endY;
+        const dash = node.occluded ? "2.5 3" : "none";
+        const pathD = `M${ax.toFixed(1)},${ay.toFixed(1)} L${elbowX.toFixed(1)},${elbowY.toFixed(
+          1
+        )} L${endX.toFixed(1)},${endY.toFixed(1)}`;
+        const tState = `${pathD}|${dash}|${nextOpacity}`;
+        if (tState !== node.lastTetherState) {
+          node.lastTetherState = tState;
+          node.tetherHalo.setAttribute("d", pathD);
+          node.tetherLine.setAttribute("d", pathD);
+          node.tetherHalo.setAttribute("stroke-dasharray", dash);
+          node.tetherLine.setAttribute("stroke-dasharray", dash);
+          node.tetherHalo.style.opacity = (node.smoothOpacity * 0.68).toFixed(2);
+          node.tetherLine.style.opacity = (node.smoothOpacity * 0.88).toFixed(2);
         }
       }
 
@@ -2672,7 +1285,7 @@ export function SpatialLabelsLayer({
         fadeSlotNode(nodes[i]);
       }
 
-      // 3) Hands-free Gaze-Focus Dwell: aim center reticle at a room pin or object
+      // 3) Hands-free Gaze-Focus Dwell: aim center reticle at a room pin or tracked object
       const gRing = gazeRingRef.current;
       if (gRing) {
         if (gazeOn && reticleOn) {
@@ -2715,7 +1328,7 @@ export function SpatialLabelsLayer({
               gazeStartMs = nowMs;
               gazeFocusedNodeId = -1;
             }
-            const dwellDuration = hitPinIdx >= 0 ? 1000 : 550;
+            const dwellDuration = hitPinIdx >= 0 ? 1000 : 520;
             const elapsed = nowMs - gazeStartMs;
             const prog = clamp(elapsed / dwellDuration, 0, 1);
             const gR = isCompact ? 15 : 19;
@@ -2727,7 +1340,7 @@ export function SpatialLabelsLayer({
               gRing.setAttribute("cx", retX.toFixed(1));
               gRing.setAttribute("cy", retY.toFixed(1));
               gRing.setAttribute("stroke-dashoffset", offset.toFixed(2));
-              gRing.style.opacity = "0.9";
+              gRing.style.opacity = "0.92";
             }
 
             if (prog >= 1) {
@@ -2737,7 +1350,6 @@ export function SpatialLabelsLayer({
                 if (nowMs >= cdUntil) {
                   pinCooldownUntil.set(pin.id, nowMs + 4500);
                   gazeStartMs = nowMs + 800;
-                  // Only trigger callback from left/mono eye so stereo mode doesn't double-fire!
                   if (stereoSign >= 0) {
                     onPlayPinRef.current?.(pin);
                   }
@@ -2765,12 +1377,8 @@ export function SpatialLabelsLayer({
       }
     };
 
-    const unsub = trackerRef.current?.addSlotListener((slotIdx) => {
-      if (slotIdx >= 0) {
-        updateSingleSlot(slotIdx, performance.now());
-      } else {
-        renderScene(performance.now(), false);
-      }
+    const unsub = trackerRef.current?.addSlotListener(() => {
+      renderScene(performance.now(), false);
     });
     const tick = (nowMs: number) => {
       renderScene(nowMs, true);
@@ -2787,7 +1395,7 @@ export function SpatialLabelsLayer({
   return (
     <div
       ref={containerRef}
-      className="pointer-events-none absolute inset-0 overflow-hidden z-[5]"
+      className="pointer-events-none absolute inset-0 overflow-hidden z-[5] hud-spatial-stage"
       style={{ contain: "layout style" }}
       aria-hidden="true"
     >
@@ -2796,22 +1404,22 @@ export function SpatialLabelsLayer({
         muted
         playsInline
         autoPlay
-        className="pointer-events-none absolute w-[1px] h-[1px] opacity-0 -left-10 -top-10"
+        className="pointer-events-none absolute left-0 top-0 w-[2px] h-[2px] opacity-[0.001]"
         aria-hidden="true"
       />
 
-      {/* Bare black-ink Spatial Room Voice Pins (move 1:1 with room ego-motion) */}
+      {/* Spatial Room Voice Pins locked to 3D room ego-motion */}
       {roomPins.slice(0, MAX_PINS).map((pin, idx) => (
         <div
           key={pin.id}
           ref={(el) => {
             pinElsRef.current[idx] = el;
           }}
-          className="absolute top-0 left-0 will-change-transform flex items-center gap-1 opacity-0 hud-plane-label z-30"
+          className="absolute top-0 left-0 will-change-transform flex items-center gap-1.5 opacity-0 hud-spatial-plate px-2 py-1 z-30"
           style={{ transform: "translate3d(-200px, -200px, 0)" }}
         >
           <span
-            className="inline-block w-2 h-2 rotate-45 border-[1.5px] border-zinc-950 bg-emerald-500 hud-seg-glow shrink-0"
+            className="inline-block w-2 h-2 rotate-45 bg-emerald-400 shrink-0"
             aria-hidden="true"
           />
           <button
@@ -2824,7 +1432,7 @@ export function SpatialLabelsLayer({
             title={pin.audioUrl ? "Воспроизвести заметку" : pin.transcript}
           >
             <span
-              className={`font-sans font-bold hud-label-ink ${
+              className={`font-sans font-bold text-white ${
                 compact ? "text-[8.5px]" : "text-[11px]"
               }`}
             >
@@ -2832,7 +1440,7 @@ export function SpatialLabelsLayer({
             </span>
             {pin.transcript && (
               <span
-                className={`font-mono font-semibold hud-label-ink-sub max-w-[140px] truncate ${
+                className={`font-mono font-medium text-white/75 max-w-[140px] truncate ${
                   compact ? "text-[7px]" : "text-[9px]"
                 }`}
               >
@@ -2847,7 +1455,7 @@ export function SpatialLabelsLayer({
                 e.stopPropagation();
                 onRemovePin(pin.id);
               }}
-              className="ml-0.5 text-[11px] font-bold text-zinc-950/70 hover:text-zinc-950 hud-label-ink cursor-pointer leading-none px-1"
+              className="ml-0.5 text-[11px] font-bold text-white/60 hover:text-white cursor-pointer leading-none px-1"
               aria-label="Удалить заметку"
               title="Удалить заметку"
             >
