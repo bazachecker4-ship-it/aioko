@@ -1,20 +1,46 @@
-import { X } from "lucide-react";
-import type { AssistantSettings, VisionResolution, VoiceName } from "../types";
+import { Trash2, X } from "lucide-react";
+import type { LabelAliasEntry } from "../lib/localDataCache";
+import type {
+  AssistantSettings,
+  StreamFilterId,
+  VisionResolution,
+  VoiceName,
+} from "../types";
 
 interface OpticsPanelProps {
   isOpen: boolean;
   settings: AssistantSettings;
+  labelAliases?: LabelAliasEntry[];
+  localCacheStats?: {
+    peopleCount: number;
+    memoriesCount: number;
+    pinsCount: number;
+    aliasesCount: number;
+    roomsCount: number;
+    hasSceneCache: boolean;
+    sizeKb: number;
+  };
+  onRemoveAlias?: (rawKey: string) => void;
+  onClearVolatileCaches?: () => void;
   onChange: (patch: Partial<AssistantSettings>) => void;
   onClose: () => void;
 }
 
-const VOICES: Array<{ id: VoiceName; label: string }> = [
-  { id: "Zephyr", label: "Zephyr" },
-  { id: "Kore", label: "Kore" },
-  { id: "Puck", label: "Puck" },
-  { id: "Charon", label: "Charon" },
-  { id: "Fenrir", label: "Fenrir" },
+const VOICES: Array<{
+  id: VoiceName;
+  label: string;
+  gender: "female" | "male";
+  hint: string;
+}> = [
+  { id: "Zephyr", label: "Zephyr", gender: "female", hint: "жен · мягкий" },
+  { id: "Kore", label: "Kore", gender: "female", hint: "жен · чёткий" },
+  { id: "Charon", label: "Charon", gender: "male", hint: "муж · спокойный" },
+  { id: "Fenrir", label: "Fenrir", gender: "male", hint: "муж · глубокий" },
+  { id: "Orus", label: "Orus", gender: "male", hint: "муж · деловой" },
+  { id: "Puck", label: "Puck", gender: "male", hint: "муж · живой" },
 ];
+
+const MALE_VOICES = new Set<VoiceName>(["Charon", "Fenrir", "Orus", "Puck"]);
 
 const RES_PRESETS: Array<{ value: VisionResolution; label: string; hint: string }> = [
   { value: 256, label: "256px", hint: "турбо" },
@@ -25,10 +51,22 @@ const RES_PRESETS: Array<{ value: VisionResolution; label: string; hint: string 
 export function OpticsPanel({
   isOpen,
   settings,
+  labelAliases = [],
+  localCacheStats,
+  onRemoveAlias,
+  onClearVolatileCaches,
   onChange,
   onClose,
 }: OpticsPanelProps) {
   if (!isOpen) return null;
+
+  const toggleStreamFilter = (id: StreamFilterId) => {
+    const exists = settings.activeStreamFilters.includes(id);
+    const next = exists
+      ? settings.activeStreamFilters.filter((f) => f !== id)
+      : [...settings.activeStreamFilters, id];
+    onChange({ activeStreamFilters: next });
+  };
 
   return (
     <div
@@ -425,27 +463,223 @@ export function OpticsPanel({
         </div>
 
         {/* Voice picker */}
-        <div className="flex flex-col gap-2 pt-2 border-t border-white/10">
-          <span className="text-xs text-white/70">
-            Голос ассистента (применится при новом подключении)
-          </span>
-          <div className="flex flex-wrap gap-2">
-            {VOICES.map((voice) => (
+        <div className="flex flex-col gap-2.5 pt-2 border-t border-white/10">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-xs text-white/75 font-medium">
+              Голос Око (применяется сразу)
+            </span>
+            <div className="inline-flex border border-white/15 bg-white/[0.03] p-0.5 rounded-lg">
               <button
-                key={voice.id}
                 type="button"
-                onClick={() => onChange({ voiceName: voice.id })}
-                className={`px-2.5 py-1.5 text-[11px] font-mono border transition-colors cursor-pointer ${
-                  settings.voiceName === voice.id
-                    ? "border-white text-white bg-white/10"
-                    : "border-white/15 text-white/55 hover:text-white/90"
+                onClick={() => {
+                  if (MALE_VOICES.has(settings.voiceName)) {
+                    onChange({ voiceName: "Zephyr" });
+                  }
+                }}
+                aria-pressed={!MALE_VOICES.has(settings.voiceName)}
+                className={`px-2.5 py-1 text-[10.5px] font-medium rounded-md transition-colors cursor-pointer ${
+                  !MALE_VOICES.has(settings.voiceName)
+                    ? "bg-white/18 text-white"
+                    : "text-white/55 hover:text-white/90"
                 }`}
               >
-                {voice.label}
+                Женский
               </button>
-            ))}
+              <button
+                type="button"
+                onClick={() => {
+                  if (!MALE_VOICES.has(settings.voiceName)) {
+                    onChange({ voiceName: "Charon" });
+                  }
+                }}
+                aria-pressed={MALE_VOICES.has(settings.voiceName)}
+                className={`px-2.5 py-1 text-[10.5px] font-medium rounded-md transition-colors cursor-pointer ${
+                  MALE_VOICES.has(settings.voiceName)
+                    ? "bg-emerald-500/25 text-emerald-200"
+                    : "text-white/55 hover:text-white/90"
+                }`}
+              >
+                Мужской
+              </button>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-2 gap-1.5">
+            {VOICES.map((voice) => {
+              const selected = settings.voiceName === voice.id;
+              return (
+                <button
+                  key={voice.id}
+                  type="button"
+                  aria-pressed={selected}
+                  onClick={() => onChange({ voiceName: voice.id })}
+                  className={`px-2.5 py-2 text-left border transition-colors cursor-pointer flex flex-col gap-0.5 ${
+                    selected
+                      ? voice.gender === "male"
+                        ? "border-emerald-400/70 text-white bg-emerald-500/15"
+                        : "border-white text-white bg-white/12"
+                      : "border-white/15 text-white/60 hover:text-white/90 hover:border-white/30"
+                  }`}
+                >
+                  <span className="text-[11px] font-mono font-semibold">
+                    {voice.label}
+                  </span>
+                  <span className="text-[9.5px] opacity-70">{voice.hint}</span>
+                </button>
+              );
+            })}
           </div>
         </div>
+
+        {/* Independent Web Worker video stream filters */}
+        <div className="flex flex-col gap-2.5 pt-2 border-t border-white/10 text-xs">
+          <div className="flex items-center justify-between">
+            <span className="text-white/85 font-medium">
+              Фильтры видеопотока (отдельные воркеры)
+            </span>
+            {settings.activeStreamFilters.length > 0 && (
+              <button
+                type="button"
+                onClick={() => onChange({ activeStreamFilters: [] })}
+                className="text-[10.5px] font-mono text-white/65 hover:text-white underline cursor-pointer"
+              >
+                Выкл. все
+              </button>
+            )}
+          </div>
+
+          <div className="flex flex-col gap-1.5">
+            {(
+              [
+                {
+                  id: "hidden-objects" as StreamFilterId,
+                  label: "Скрытые объекты и тени",
+                  hint: "Контуры Собеля + микроконтраст в тенях",
+                },
+                {
+                  id: "hidden-cameras" as StreamFilterId,
+                  label: "Скрытые камеры и ИК-диоды",
+                  hint: "Блики оптики, линзы и ближний ИК-спектр",
+                },
+                {
+                  id: "em-field" as StreamFilterId,
+                  label: "ЭМ-излучение и компас",
+                  hint: "Магнитометр мкТл, азимут и наводки матрицы",
+                },
+              ] as const
+            ).map((item) => {
+              const active = settings.activeStreamFilters.includes(item.id);
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => toggleStreamFilter(item.id)}
+                  aria-pressed={active}
+                  className={`px-2.5 py-2 text-left border transition-colors cursor-pointer flex items-center justify-between gap-2 ${
+                    active
+                      ? "border-cyan-400/70 bg-cyan-500/12 text-white"
+                      : "border-white/15 bg-white/[0.02] text-white/75 hover:border-white/35"
+                  }`}
+                >
+                  <div className="flex flex-col gap-0.5 min-w-0">
+                    <span className="text-[11.5px] font-medium">
+                      {item.label}
+                    </span>
+                    <span className="text-[10px] text-white/55 truncate">
+                      {item.hint}
+                    </span>
+                  </div>
+                  <span
+                    className={`text-[10px] font-mono shrink-0 ${
+                      active ? "text-cyan-300" : "text-white/45"
+                    }`}
+                  >
+                    {active ? "ВКЛ" : "ВЫКЛ"}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+
+          <label className="flex flex-col gap-1">
+            <span className="flex justify-between text-[11px] text-white/70">
+              <span>Чувствительность фильтров</span>
+              <span className="font-mono tabular-nums text-white/90">
+                {settings.streamFilterSensitivity}%
+              </span>
+            </span>
+            <input
+              type="range"
+              min={20}
+              max={100}
+              step={5}
+              value={settings.streamFilterSensitivity}
+              onChange={(e) =>
+                onChange({ streamFilterSensitivity: Number(e.target.value) })
+              }
+              className="accent-white w-full"
+            />
+          </label>
+        </div>
+
+        {/* Local offline data cache & custom recognition aliases */}
+        {localCacheStats && (
+          <div className="flex flex-col gap-2 pt-2 border-t border-white/10 text-xs">
+            <div className="flex items-center justify-between">
+              <span className="text-white/85 font-medium">
+                Локальные данные ({localCacheStats.sizeKb} КБ)
+              </span>
+              {onClearVolatileCaches && (
+                <button
+                  type="button"
+                  onClick={onClearVolatileCaches}
+                  className="text-[10px] font-mono text-white/60 hover:text-rose-300 underline cursor-pointer"
+                >
+                  Очистить кэш меток
+                </button>
+              )}
+            </div>
+            <p className="text-[10.5px] font-mono text-white/60 leading-relaxed tabular-nums">
+              Люди: {localCacheStats.peopleCount} · Факты:{" "}
+              {localCacheStats.memoriesCount} · Точки:{" "}
+              {localCacheStats.pinsCount} · Переименовано:{" "}
+              {localCacheStats.aliasesCount} · Комнаты:{" "}
+              {localCacheStats.roomsCount}
+              {localCacheStats.hasSceneCache ? " · Снимок сцены" : ""}
+            </p>
+            <p className="text-[10.5px] text-white/50 leading-snug">
+              Всё хранится локально в браузере для мгновенного отображения меток, лиц и сетевых потоков без лишней нагрузки на сеть. Нажмите на любую метку на видео, чтобы обновить имя или название объекта.
+            </p>
+
+            {labelAliases.length > 0 && (
+              <div className="flex flex-col gap-1 max-h-28 overflow-y-auto pt-1">
+                {labelAliases.slice(0, 8).map((alias) => (
+                  <div
+                    key={alias.rawKey}
+                    className="flex items-center justify-between gap-2 text-[10.5px] font-mono border border-white/10 px-2 py-1 bg-white/[0.02]"
+                  >
+                    <span className="truncate text-white/75">
+                      {alias.rawLabel} →{" "}
+                      <span className="text-emerald-300">
+                        {alias.customLabel}
+                      </span>
+                    </span>
+                    {onRemoveAlias && (
+                      <button
+                        type="button"
+                        onClick={() => onRemoveAlias(alias.rawKey)}
+                        className="text-white/45 hover:text-rose-300 cursor-pointer shrink-0"
+                        aria-label={`Удалить переименование ${alias.rawLabel}`}
+                      >
+                        <Trash2 className="w-3 h-3" />
+                      </button>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
       </div>
     </div>
   );

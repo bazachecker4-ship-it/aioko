@@ -1,6 +1,61 @@
 import { useState, useMemo, useRef, useEffect, useCallback } from "react";
-import { Search, Mic, MicOff, X, Radio, User, BookOpen, Sparkles, Eye } from "lucide-react";
+import {
+  Search,
+  Mic,
+  MicOff,
+  X,
+  Radio,
+  User,
+  BookOpen,
+  Sparkles,
+  Eye,
+  ScanText,
+  ScanFace,
+  Globe,
+  Camera,
+  Loader2,
+  ExternalLink,
+  RefreshCw,
+} from "lucide-react";
 import type { PersonMemory, FactMemory, MeshNodeTelemetry } from "../types";
+
+interface FrameTextMatch {
+  text: string;
+  category: "sign" | "label" | "document" | "product" | "name" | "other";
+  context: string;
+  searchQuery: string;
+}
+
+interface FrameFaceMatch {
+  label: string;
+  appearance: string;
+  expression: string;
+  matchedName: string;
+  matchConfidence: number;
+  nametagOrHint: string;
+}
+
+interface FrameScanResult {
+  summary: string;
+  texts: FrameTextMatch[];
+  faces: FrameFaceMatch[];
+  suggestedQueries: string[];
+}
+
+interface WebSearchResult {
+  query: string;
+  answer: string;
+  sources: Array<{ title: string; url: string }>;
+}
+
+const TEXT_CATEGORY_LABELS: Record<FrameTextMatch["category"], string> = {
+  sign: "вывеска",
+  label: "этикетка",
+  document: "документ",
+  product: "товар",
+  name: "имя",
+  other: "текст",
+};
 
 interface VoiceSearchModalProps {
   isOpen: boolean;
@@ -9,6 +64,7 @@ interface VoiceSearchModalProps {
   memories: FactMemory[];
   meshNodes: MeshNodeTelemetry[];
   sceneDescription: string;
+  captureSearchFrame?: () => string | null;
   onSelectNode: (node: MeshNodeTelemetry) => void;
   onNotice: (text: string, kind?: "system" | "person" | "error") => void;
 }
@@ -20,12 +76,23 @@ export function VoiceSearchModal({
   memories,
   meshNodes,
   sceneDescription,
+  captureSearchFrame,
   onSelectNode,
   onNotice,
 }: VoiceSearchModalProps) {
   const [query, setQuery] = useState("");
   const [isListening, setIsListening] = useState(false);
   const recognitionRef = useRef<any>(null);
+
+  const [isScanningFrame, setIsScanningFrame] = useState(false);
+  const [scanMode, setScanMode] = useState<"all" | "text" | "faces">("all");
+  const [snapshotUrl, setSnapshotUrl] = useState<string | null>(null);
+  const [frameResult, setFrameResult] = useState<FrameScanResult | null>(null);
+  const [scanError, setScanError] = useState<string | null>(null);
+
+  const [isSearchingWeb, setIsSearchingWeb] = useState(false);
+  const [webResult, setWebResult] = useState<WebSearchResult | null>(null);
+  const [webError, setWebError] = useState<string | null>(null);
 
   const startListening = useCallback(() => {
     const SpeechRecognition =
@@ -88,6 +155,109 @@ export function VoiceSearchModal({
     }
   }, [isOpen, stopListening]);
 
+  const runFrameScan = useCallback(
+    async (mode: "all" | "text" | "faces") => {
+      if (!captureSearchFrame) {
+        setScanError("Камера недоступна для снимка кадра.");
+        return;
+      }
+      const base64 = captureSearchFrame();
+      if (!base64) {
+        setScanError("Камера ещё не готова. Попробуйте через секунду.");
+        return;
+      }
+
+      setScanMode(mode);
+      setIsScanningFrame(true);
+      setScanError(null);
+      setWebError(null);
+      setSnapshotUrl(`data:image/jpeg;base64,${base64}`);
+
+      try {
+        const res = await fetch("/api/search/frame", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            image: base64,
+            mode,
+            query: query.trim(),
+            people: people.slice(0, 25).map((p) => ({
+              name: p.name,
+              role: p.role,
+              appearance: p.appearance,
+              notes: p.notes,
+            })),
+          }),
+        });
+        const data = (await res.json()) as Partial<FrameScanResult> & { error?: string };
+        if (!res.ok) {
+          throw new Error(data.error || "Ошибка сканирования кадра");
+        }
+        const parsed: FrameScanResult = {
+          summary: typeof data.summary === "string" ? data.summary : "",
+          texts: Array.isArray(data.texts) ? data.texts : [],
+          faces: Array.isArray(data.faces) ? data.faces : [],
+          suggestedQueries: Array.isArray(data.suggestedQueries) ? data.suggestedQueries : [],
+        };
+        setFrameResult(parsed);
+
+        if (parsed.faces.length === 1 && parsed.faces[0].matchedName) {
+          setQuery(parsed.faces[0].matchedName);
+        }
+        onNotice(
+          mode === "text"
+            ? `Распознано текстов: ${parsed.texts.length}`
+            : mode === "faces"
+              ? `Найдено лиц: ${parsed.faces.length}`
+              : `Текстов: ${parsed.texts.length}, лиц: ${parsed.faces.length}`,
+          "system"
+        );
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "Не удалось проанализировать кадр.";
+        setScanError(msg);
+        onNotice("ошибка поиска по кадру", "error");
+      } finally {
+        setIsScanningFrame(false);
+      }
+    },
+    [captureSearchFrame, query, people, onNotice]
+  );
+
+  const runWebSearch = useCallback(
+    async (searchQuery: string, contextText?: string) => {
+      const clean = searchQuery.trim();
+      if (!clean) return;
+      setQuery(clean);
+      setIsSearchingWeb(true);
+      setWebError(null);
+      try {
+        const res = await fetch("/api/search/web", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            query: clean,
+            context: contextText || frameResult?.summary || sceneDescription || "",
+          }),
+        });
+        const data = (await res.json()) as Partial<WebSearchResult> & { error?: string };
+        if (!res.ok) {
+          throw new Error(data.error || "Ошибка поиска в сети");
+        }
+        setWebResult({
+          query: data.query || clean,
+          answer: data.answer || "Ничего не найдено.",
+          sources: Array.isArray(data.sources) ? data.sources : [],
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "Не удалось выполнить поиск в сети.";
+        setWebError(msg);
+      } finally {
+        setIsSearchingWeb(false);
+      }
+    },
+    [frameResult?.summary, sceneDescription]
+  );
+
   // Search filter across people, memories, and mesh node streams/entities
   const lowerQuery = query.trim().toLowerCase();
 
@@ -132,27 +302,27 @@ export function VoiceSearchModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-md p-4 animate-in fade-in duration-200"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-md p-3 sm:p-4 animate-in fade-in duration-200"
       onClick={onClose}
     >
       <div
-        className="w-full max-w-xl bg-neutral-950 border border-white/20 text-white shadow-2xl overflow-hidden flex flex-col max-h-[85dvh]"
+        className="w-full max-w-xl bg-neutral-950 border border-white/20 text-white shadow-2xl overflow-hidden flex flex-col max-h-[88dvh]"
         onClick={(e) => e.stopPropagation()}
         role="dialog"
-        aria-label="Голосовой поиск по памяти и камерам"
+        aria-label="Поиск по памяти, лицам, тексту и камерам"
       >
         {/* Header */}
-        <div className="flex items-center justify-between px-5 py-4 border-b border-white/10 bg-white/[0.02]">
-          <div className="flex items-center gap-2.5">
-            <Sparkles className="w-5 h-5 text-amber-400" />
-            <h2 className="text-sm font-semibold tracking-wide">
-              Голосовой поиск по памяти и камерам
+        <div className="flex items-center justify-between px-4 sm:px-5 py-3.5 border-b border-white/10 bg-white/[0.02]">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <Sparkles className="w-4 h-4 text-amber-400 shrink-0" />
+            <h2 className="text-sm font-semibold tracking-wide truncate">
+              Поиск по памяти, лицам и тексту
             </h2>
           </div>
           <button
             type="button"
             onClick={onClose}
-            className="w-8 h-8 flex items-center justify-center text-white/60 hover:text-white rounded-full bg-white/5 hover:bg-white/10 transition-colors"
+            className="w-8 h-8 flex items-center justify-center text-white/60 hover:text-white rounded-full bg-white/5 hover:bg-white/10 transition-colors cursor-pointer shrink-0"
             aria-label="Закрыть поиск"
           >
             <X className="w-4 h-4" />
@@ -160,43 +330,368 @@ export function VoiceSearchModal({
         </div>
 
         {/* Input Bar */}
-        <div className="p-4 border-b border-white/10 flex items-center gap-2.5 bg-neutral-900/50">
-          <div className="relative flex-1 flex items-center">
-            <Search className="absolute left-3.5 w-4 h-4 text-white/40" />
-            <input
-              type="text"
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-              placeholder="Спросите про людей, факты, ключи или камеры..."
-              className="w-full bg-black/60 border border-white/15 pl-10 pr-4 py-2.5 text-xs text-white placeholder-white/40 focus:outline-none focus:border-white/50 transition-colors"
-              autoFocus
-            />
-            {query && (
+        <div className="p-3 sm:p-4 border-b border-white/10 flex flex-col gap-2.5 bg-neutral-900/50">
+          <div className="flex items-center gap-2">
+            <div className="relative flex-1 flex items-center">
+              <Search className="absolute left-3 w-4 h-4 text-white/40 pointer-events-none" />
+              <input
+                type="text"
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && query.trim()) {
+                    void runWebSearch(query);
+                  }
+                }}
+                placeholder="Имя, текст с кадра, заметка или запрос..."
+                className="w-full bg-black/60 border border-white/15 pl-9 pr-16 py-2.5 text-xs text-white placeholder-white/40 focus:outline-none focus:border-white/50 transition-colors"
+                autoFocus
+              />
+              {query && (
+                <button
+                  type="button"
+                  onClick={() => setQuery("")}
+                  className="absolute right-2.5 text-white/45 hover:text-white text-[11px] cursor-pointer"
+                >
+                  Сброс
+                </button>
+              )}
+            </div>
+            <button
+              type="button"
+              onClick={isListening ? stopListening : startListening}
+              className={`px-3 py-2.5 flex items-center gap-1.5 text-xs font-medium border transition-all cursor-pointer shrink-0 ${
+                isListening
+                  ? "bg-red-500/20 border-red-500/60 text-red-300 animate-pulse"
+                  : "bg-white/10 hover:bg-white/20 border-white/20 text-white"
+              }`}
+              title="Голосовой ввод"
+            >
+              {isListening ? <MicOff className="w-4 h-4" /> : <Mic className="w-4 h-4" />}
+              <span className="hidden sm:inline">{isListening ? "Слушаю" : "Голос"}</span>
+            </button>
+            <button
+              type="button"
+              disabled={!query.trim() || isSearchingWeb}
+              onClick={() => void runWebSearch(query)}
+              className="px-3 py-2.5 flex items-center gap-1.5 text-xs font-medium border border-sky-500/40 bg-sky-500/15 hover:bg-sky-500/25 disabled:opacity-40 text-sky-200 transition-colors cursor-pointer shrink-0"
+              title="Найти информацию в сети"
+            >
+              {isSearchingWeb ? (
+                <Loader2 className="w-4 h-4 animate-spin" />
+              ) : (
+                <Globe className="w-4 h-4" />
+              )}
+              <span className="hidden sm:inline">В сети</span>
+            </button>
+          </div>
+
+          {/* Visual Frame Scan Actions */}
+          {captureSearchFrame && (
+            <div className="flex flex-wrap items-center gap-1.5">
               <button
                 type="button"
-                onClick={() => setQuery("")}
-                className="absolute right-3 text-white/40 hover:text-white text-xs"
+                disabled={isScanningFrame}
+                onClick={() => void runFrameScan("all")}
+                className={`px-2.5 py-1.5 text-[11px] font-medium border flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50 ${
+                  scanMode === "all" && frameResult
+                    ? "border-amber-400/60 bg-amber-500/15 text-amber-200"
+                    : "border-white/15 bg-white/5 hover:bg-white/12 text-white/90"
+                }`}
               >
-                Очистить
+                {isScanningFrame && scanMode === "all" ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Camera className="w-3.5 h-3.5" />
+                )}
+                <span>Скан кадра</span>
               </button>
-            )}
-          </div>
-          <button
-            type="button"
-            onClick={isListening ? stopListening : startListening}
-            className={`px-4 py-2.5 flex items-center gap-2 text-xs font-medium border transition-all ${
-              isListening
-                ? "bg-red-500/20 border-red-500/60 text-red-300 animate-pulse"
-                : "bg-white/10 hover:bg-white/20 border-white/20 text-white"
-            }`}
-          >
-            {isListening ? <MicOff className="w-4 h-4" /> : <Mic className="w-4 h-4" />}
-            <span>{isListening ? "Слушаю..." : "Голос"}</span>
-          </button>
+
+              <button
+                type="button"
+                disabled={isScanningFrame}
+                onClick={() => void runFrameScan("text")}
+                className={`px-2.5 py-1.5 text-[11px] font-medium border flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50 ${
+                  scanMode === "text" && frameResult
+                    ? "border-sky-400/60 bg-sky-500/15 text-sky-200"
+                    : "border-white/15 bg-white/5 hover:bg-white/12 text-white/90"
+                }`}
+              >
+                {isScanningFrame && scanMode === "text" ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <ScanText className="w-3.5 h-3.5" />
+                )}
+                <span>Текст (OCR)</span>
+              </button>
+
+              <button
+                type="button"
+                disabled={isScanningFrame}
+                onClick={() => void runFrameScan("faces")}
+                className={`px-2.5 py-1.5 text-[11px] font-medium border flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50 ${
+                  scanMode === "faces" && frameResult
+                    ? "border-emerald-400/60 bg-emerald-500/15 text-emerald-200"
+                    : "border-white/15 bg-white/5 hover:bg-white/12 text-white/90"
+                }`}
+              >
+                {isScanningFrame && scanMode === "faces" ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <ScanFace className="w-3.5 h-3.5" />
+                )}
+                <span>Лица</span>
+              </button>
+            </div>
+          )}
         </div>
 
         {/* Results Body */}
-        <div className="flex-1 overflow-y-auto p-4 flex flex-col gap-4 text-xs">
+        <div className="flex-1 overflow-y-auto p-3 sm:p-4 flex flex-col gap-4 text-xs">
+          {/* Web Search Grounded Result */}
+          {(isSearchingWeb || webResult || webError) && (
+            <div className="border border-sky-500/35 bg-sky-950/20 p-3 flex flex-col gap-2">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[10px] font-mono uppercase tracking-wider text-sky-300 flex items-center gap-1.5">
+                  <Globe className="w-3.5 h-3.5" />
+                  {isSearchingWeb
+                    ? "Поиск информации в сети..."
+                    : `Найдено по запросу: ${webResult?.query ?? query}`}
+                </span>
+                {!isSearchingWeb && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setWebResult(null);
+                      setWebError(null);
+                    }}
+                    className="text-white/45 hover:text-white cursor-pointer"
+                    aria-label="Скрыть результат поиска"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                )}
+              </div>
+
+              {isSearchingWeb && (
+                <div className="flex items-center gap-2 text-sky-200/80 text-[11px] py-1">
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  <span>Подбираю сведения...</span>
+                </div>
+              )}
+
+              {webError && <p className="text-[11px] text-rose-300">{webError}</p>}
+
+              {webResult && !isSearchingWeb && (
+                <>
+                  <p className="text-white/92 leading-relaxed whitespace-pre-line">
+                    {webResult.answer}
+                  </p>
+                  {webResult.sources.length > 0 && (
+                    <div className="flex flex-wrap gap-1.5 pt-1 border-t border-white/10">
+                      {webResult.sources.map((src) => (
+                        <a
+                          key={src.url}
+                          href={src.url}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1 text-[10px] text-sky-300 hover:text-sky-200 bg-sky-950/50 border border-sky-500/30 px-2 py-0.5 max-w-full truncate"
+                        >
+                          <ExternalLink className="w-2.5 h-2.5 shrink-0" />
+                          <span className="truncate">{src.title}</span>
+                        </a>
+                      ))}
+                    </div>
+                  )}
+                </>
+              )}
+            </div>
+          )}
+
+          {/* Frame Scan Results (OCR texts & Faces) */}
+          {(snapshotUrl || isScanningFrame || scanError || frameResult) && (
+            <div className="border border-amber-500/30 bg-white/[0.03] p-3 flex flex-col gap-3">
+              <div className="flex items-start justify-between gap-3">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  {snapshotUrl && (
+                    <img
+                      src={snapshotUrl}
+                      alt="Снимок кадра"
+                      className="w-16 h-12 object-cover border border-white/15 shrink-0"
+                    />
+                  )}
+                  <div className="min-w-0 flex flex-col gap-0.5">
+                    <span className="text-[10px] font-mono uppercase tracking-wider text-amber-300">
+                      {isScanningFrame ? "Анализ кадра..." : "Результат сканирования кадра"}
+                    </span>
+                    {frameResult?.summary && !isScanningFrame && (
+                      <p className="text-[11px] text-white/85 leading-snug">
+                        {frameResult.summary}
+                      </p>
+                    )}
+                    {scanError && (
+                      <p className="text-[11px] text-rose-300">{scanError}</p>
+                    )}
+                  </div>
+                </div>
+                {captureSearchFrame && (
+                  <button
+                    type="button"
+                    disabled={isScanningFrame}
+                    onClick={() => void runFrameScan(scanMode)}
+                    className="p-1.5 border border-white/15 text-white/65 hover:text-white disabled:opacity-40 cursor-pointer shrink-0"
+                    title="Переснять кадр"
+                    aria-label="Переснять кадр"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${isScanningFrame ? "animate-spin" : ""}`} />
+                  </button>
+                )}
+              </div>
+
+              {/* Recognized Texts */}
+              {frameResult && frameResult.texts.length > 0 && (
+                <div className="flex flex-col gap-1.5 pt-2 border-t border-white/10">
+                  <span className="text-[10px] font-mono uppercase tracking-wider text-sky-300 flex items-center gap-1.5">
+                    <ScanText className="w-3.5 h-3.5" /> Распознанные тексты ({frameResult.texts.length})
+                  </span>
+                  <div className="flex flex-col gap-1.5">
+                    {frameResult.texts.map((item, idx) => (
+                      <div
+                        key={`${item.text}-${idx}`}
+                        className="flex items-start justify-between gap-2 border border-white/10 bg-black/40 p-2"
+                      >
+                        <div className="min-w-0 flex-1 flex flex-col gap-0.5">
+                          <div className="flex items-center gap-1.5 flex-wrap">
+                            <span className="text-[9px] font-mono uppercase text-sky-300 bg-sky-950/60 border border-sky-500/30 px-1 py-0.5">
+                              {TEXT_CATEGORY_LABELS[item.category]}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => setQuery(item.text)}
+                              className="text-left font-medium text-white hover:text-sky-200 break-words cursor-pointer"
+                              title="Искать в памяти"
+                            >
+                              {item.text}
+                            </button>
+                          </div>
+                          {item.context && (
+                            <span className="text-[10.5px] text-white/55">
+                              {item.context}
+                            </span>
+                          )}
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void runWebSearch(item.searchQuery || item.text, item.context)
+                          }
+                          className="px-2 py-1 text-[10px] font-mono bg-sky-500/15 hover:bg-sky-500/25 border border-sky-500/35 text-sky-200 shrink-0 flex items-center gap-1 cursor-pointer"
+                          title="Найти информацию в сети"
+                        >
+                          <Globe className="w-3 h-3" />
+                          <span>Инфо</span>
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {/* Recognized Faces / People */}
+              {frameResult && frameResult.faces.length > 0 && (
+                <div className="flex flex-col gap-1.5 pt-2 border-t border-white/10">
+                  <span className="text-[10px] font-mono uppercase tracking-wider text-emerald-300 flex items-center gap-1.5">
+                    <ScanFace className="w-3.5 h-3.5" /> Лица и люди в кадре ({frameResult.faces.length})
+                  </span>
+                  <div className="flex flex-col gap-1.5">
+                    {frameResult.faces.map((face, idx) => (
+                      <div
+                        key={`${face.label}-${idx}`}
+                        className={`flex items-start justify-between gap-2 border p-2 ${
+                          face.matchedName
+                            ? "border-emerald-500/40 bg-emerald-950/20"
+                            : "border-white/10 bg-black/40"
+                        }`}
+                      >
+                        <div className="min-w-0 flex-1 flex flex-col gap-0.5">
+                          <div className="flex items-center gap-1.5 flex-wrap">
+                            <span className="font-semibold text-white">
+                              {face.matchedName || face.label}
+                            </span>
+                            {face.matchedName && (
+                              <span className="text-[9.5px] font-mono text-emerald-300 bg-emerald-950/70 border border-emerald-500/35 px-1.5 py-0.5">
+                                память · {face.matchConfidence}%
+                              </span>
+                            )}
+                            {face.expression && (
+                              <span className="text-[10px] text-white/55">
+                                ({face.expression})
+                              </span>
+                            )}
+                          </div>
+                          {face.appearance && (
+                            <span className="text-[10.5px] text-white/70">
+                              {face.appearance}
+                            </span>
+                          )}
+                          {face.nametagOrHint && (
+                            <span className="text-[10.5px] text-sky-300">
+                              Надпись/бейдж: {face.nametagOrHint}
+                            </span>
+                          )}
+                        </div>
+                        <div className="flex flex-col gap-1 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setQuery(
+                                face.matchedName ||
+                                  face.nametagOrHint ||
+                                  face.appearance.split(",")[0]?.trim() ||
+                                  face.label
+                              )
+                            }
+                            className="px-2 py-1 text-[10px] font-mono bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/35 text-emerald-200 cursor-pointer"
+                          >
+                            В памяти
+                          </button>
+                          {face.nametagOrHint && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                void runWebSearch(face.nametagOrHint, face.appearance)
+                              }
+                              className="px-2 py-1 text-[10px] font-mono bg-sky-500/15 hover:bg-sky-500/25 border border-sky-500/35 text-sky-200 cursor-pointer"
+                            >
+                              В сети
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {/* Quick Suggested Queries */}
+              {frameResult && frameResult.suggestedQueries.length > 0 && (
+                <div className="flex flex-wrap gap-1.5 pt-2 border-t border-white/10">
+                  {frameResult.suggestedQueries.map((sq) => (
+                    <button
+                      key={sq}
+                      type="button"
+                      onClick={() => void runWebSearch(sq)}
+                      className="px-2 py-1 text-[10.5px] border border-white/15 bg-white/5 hover:bg-white/12 text-white/85 cursor-pointer flex items-center gap-1"
+                    >
+                      <Search className="w-2.5 h-2.5 opacity-60" />
+                      <span>{sq}</span>
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+
           {/* Current Local Scene */}
           {sceneDescription && (!lowerQuery || sceneDescription.toLowerCase().includes(lowerQuery)) && (
             <div className="border border-white/10 bg-white/[0.03] p-3 flex flex-col gap-1.5">

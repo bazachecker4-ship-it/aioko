@@ -74,6 +74,8 @@ export const DEFAULT_SETTINGS: AssistantSettings = {
   secondaryDeviceId: "",
   bluetoothAudioInputId: "",
   bluetoothAudioOutputId: "",
+  activeStreamFilters: [],
+  streamFilterSensitivity: 65,
 };
 
 export function loadSettings(): AssistantSettings {
@@ -131,7 +133,7 @@ export function loadSettings(): AssistantSettings {
           : DEFAULT_SETTINGS.lensZoom,
       voiceName:
         parsed.voiceName &&
-        ["Zephyr", "Kore", "Puck", "Charon", "Fenrir"].includes(parsed.voiceName)
+        ["Zephyr", "Kore", "Puck", "Charon", "Fenrir", "Orus"].includes(parsed.voiceName)
           ? parsed.voiceName
           : DEFAULT_SETTINGS.voiceName,
       facingMode: parsed.facingMode === "user" ? "user" : "environment",
@@ -251,6 +253,19 @@ export function loadSettings(): AssistantSettings {
         typeof parsed.bluetoothAudioOutputId === "string"
           ? parsed.bluetoothAudioOutputId.slice(0, 128)
           : "",
+      activeStreamFilters: Array.isArray(parsed.activeStreamFilters)
+        ? parsed.activeStreamFilters.filter(
+            (id): id is AssistantSettings["activeStreamFilters"][number] =>
+              id === "hidden-objects" ||
+              id === "hidden-cameras" ||
+              id === "em-field"
+          )
+        : DEFAULT_SETTINGS.activeStreamFilters,
+      streamFilterSensitivity:
+        typeof parsed.streamFilterSensitivity === "number" &&
+        Number.isFinite(parsed.streamFilterSensitivity)
+          ? Math.max(20, Math.min(100, Math.round(parsed.streamFilterSensitivity)))
+          : DEFAULT_SETTINGS.streamFilterSensitivity,
     };
   } catch {
     return urlRoom

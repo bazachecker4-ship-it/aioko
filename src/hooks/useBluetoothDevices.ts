@@ -5,53 +5,22 @@ import type {
   ConnectedBluetoothDevice,
 } from "../types";
 
-// Minimal typed Web Bluetooth API surface so strict tsc passes cleanly without extra @types deps
-interface BleCharacteristic {
-  uuid: string;
-  properties?: {
-    read?: boolean;
-    write?: boolean;
-    writeWithoutResponse?: boolean;
-    notify?: boolean;
-  };
-  readValue: () => Promise<DataView>;
-  writeValue: (data: BufferSource) => Promise<void>;
-  writeValueWithoutResponse?: (data: BufferSource) => Promise<void>;
-  startNotifications: () => Promise<BleCharacteristic>;
-  addEventListener: (type: "characteristicvaluechanged", listener: (ev: Event) => void) => void;
-  removeEventListener: (type: "characteristicvaluechanged", listener: (ev: Event) => void) => void;
-  value?: DataView;
-}
+// Extended optional methods from newer Web Bluetooth specs not always present in @types/web-bluetooth
+type ExtendedBluetooth = Bluetooth & {
+  getDevices?: () => Promise<BluetoothDevice[]>;
+  getAvailability?: () => Promise<boolean>;
+  addEventListener?: (type: "availabilitychanged", listener: EventListener) => void;
+  removeEventListener?: (type: "availabilitychanged", listener: EventListener) => void;
+};
 
-interface BleService {
-  uuid: string;
-  getCharacteristic: (uuid: string | number) => Promise<BleCharacteristic>;
-  getCharacteristics?: () => Promise<BleCharacteristic[]>;
-}
+type ExtendedBluetoothDevice = BluetoothDevice & {
+  forget?: () => Promise<void>;
+};
 
-interface BleGattServer {
-  connected: boolean;
-  connect: () => Promise<BleGattServer>;
-  disconnect: () => void;
-  getPrimaryServices: () => Promise<BleService[]>;
-  getPrimaryService: (uuid: string | number) => Promise<BleService>;
-}
-
-interface BleDevice {
-  id: string;
-  name?: string;
-  gatt?: BleGattServer;
-  addEventListener: (type: "gattserverdisconnected", listener: () => void) => void;
-  removeEventListener: (type: "gattserverdisconnected", listener: () => void) => void;
-}
-
-interface NavigatorBluetooth {
-  requestDevice: (options: {
-    acceptAllDevices?: boolean;
-    optionalServices?: Array<string | number>;
-  }) => Promise<BleDevice>;
-  getDevices?: () => Promise<BleDevice[]>;
-}
+type ExtendedDocumentPolicy = Document & {
+  permissionsPolicy?: { allowsFeature?: (name: string) => boolean };
+  featurePolicy?: { allowsFeature?: (name: string) => boolean };
+};
 
 const BATTERY_SERVICE = 0x180f;
 const BATTERY_LEVEL_CHAR = 0x2a19;
@@ -70,7 +39,9 @@ const NORDIC_UART_SERVICE = "6e400001-b5a3-f393-e0a9-e50e24dcca9e";
 const NORDIC_UART_RX_CHAR = "6e400002-b5a3-f393-e0a9-e50e24dcca9e";
 const NORDIC_UART_TX_CHAR = "6e400003-b5a3-f393-e0a9-e50e24dcca9e";
 
-const OPTIONAL_SERVICES: Array<string | number> = [
+const OPTIONAL_SERVICES: BluetoothServiceUUID[] = [
+  "generic_access",
+  "generic_attribute",
   BATTERY_SERVICE,
   DEVICE_INFO_SERVICE,
   HEART_RATE_SERVICE,
@@ -91,6 +62,8 @@ const SERVICE_LABELS: Record<string, string> = {
   "00001801-0000-1000-8000-00805f9b34fb": "GATT",
   "6e400001-b5a3-f393-e0a9-e50e24dcca9e": "UART-сенсор",
 };
+
+const MAX_UART_BUFFER_CHARS = 512;
 
 function formatServiceLabel(uuid: string): string {
   const lower = uuid.toLowerCase();
@@ -230,13 +203,79 @@ function parseUartTelemetry(
   return patch;
 }
 
+function getBluetoothApi(): ExtendedBluetooth | null {
+  if (typeof navigator === "undefined") return null;
+  return (navigator.bluetooth as ExtendedBluetooth | undefined) ?? null;
+}
+
+function checkBlePolicyBlocked(): boolean {
+  if (typeof document === "undefined") return false;
+  const doc = document as ExtendedDocumentPolicy;
+  try {
+    if (typeof doc.permissionsPolicy?.allowsFeature === "function") {
+      return !doc.permissionsPolicy.allowsFeature("bluetooth");
+    }
+    if (typeof doc.featurePolicy?.allowsFeature === "function") {
+      return !doc.featurePolicy.allowsFeature("bluetooth");
+    }
+  } catch {
+    // ignore policy API quirks
+  }
+  return false;
+}
+
+function formatBleError(err: unknown): { isAbort: boolean; message: string } {
+  const name = err instanceof Error ? err.name : "";
+  const rawMsg = err instanceof Error ? err.message : String(err || "");
+
+  if (
+    name === "NotFoundError" &&
+    (/cancel/i.test(rawMsg) || /user/i.test(rawMsg) || !rawMsg)
+  ) {
+    return { isAbort: true, message: "" };
+  }
+  if (name === "SecurityError" || /permissions policy|disallowed|secure context/i.test(rawMsg)) {
+    return {
+      isAbort: false,
+      message:
+        "Web Bluetooth заблокирован политикой окна (Permissions Policy). Откройте приложение в отдельной вкладке Chrome, Edge или Android по HTTPS.",
+    };
+  }
+  if (name === "NotSupportedError" || /adapter not available|globally disabled/i.test(rawMsg)) {
+    return {
+      isAbort: false,
+      message:
+        "Bluetooth-адаптер выключен или недоступен. Включите Bluetooth на устройстве и повторите попытку.",
+    };
+  }
+  if (name === "NetworkError" || /gatt server|disconnected|connection failed/i.test(rawMsg)) {
+    return {
+      isAbort: false,
+      message:
+        "Не удалось связаться с BLE-устройством. Убедитесь, что оно включено, рядом и не занято другим приложением.",
+    };
+  }
+  if (name === "NotFoundError") {
+    return {
+      isAbort: false,
+      message:
+        "BLE-устройства не найдены. Переведите сенсор в режим сопряжения и повторите поиск.",
+    };
+  }
+  return {
+    isAbort: false,
+    message: rawMsg || "Ошибка Bluetooth-соединения.",
+  };
+}
+
 interface InternalDeviceEntry {
-  device: BleDevice;
-  uartRx: BleCharacteristic | null;
+  device: ExtendedBluetoothDevice;
+  uartRx: BluetoothRemoteGATTCharacteristic | null;
   uartBuffer: string;
   userDisconnected: boolean;
   reconnectTimer: number | null;
   reconnectAttempts: number;
+  onDisconnected: (() => void) | null;
   cleanups: Array<() => void>;
 }
 
@@ -244,17 +283,32 @@ interface UseBluetoothDevicesOptions {
   onNotice?: (text: string, kind?: "system" | "person" | "error") => void;
 }
 
-function getBluetoothApi(): NavigatorBluetooth | null {
-  if (typeof navigator === "undefined") return null;
-  const nav = navigator as Navigator & { bluetooth?: NavigatorBluetooth };
-  return nav.bluetooth ?? null;
+function runCleanups(entry: InternalDeviceEntry) {
+  for (const fn of entry.cleanups) {
+    try {
+      fn();
+    } catch {
+      // ignore
+    }
+  }
+  entry.cleanups = [];
+  entry.uartRx = null;
 }
 
 export function useBluetoothDevices({ onNotice }: UseBluetoothDevicesOptions = {}) {
   const isBleSupported = useMemo(() => Boolean(getBluetoothApi()), []);
+  const isSecureContextOk = useMemo(
+    () => (typeof window === "undefined" ? true : Boolean(window.isSecureContext)),
+    []
+  );
+  const [isBlePolicyBlocked, setIsBlePolicyBlocked] = useState<boolean>(() =>
+    checkBlePolicyBlocked()
+  );
+  const [isBleAvailable, setIsBleAvailable] = useState<boolean | null>(null);
   const [devices, setDevices] = useState<ConnectedBluetoothDevice[]>([]);
   const [audioInputs, setAudioInputs] = useState<AudioDeviceOption[]>([]);
   const [audioOutputs, setAudioOutputs] = useState<AudioDeviceOption[]>([]);
+  const [audioLabelsHidden, setAudioLabelsHidden] = useState(false);
   const [isScanning, setIsScanning] = useState(false);
   const [lastError, setLastError] = useState<string | null>(null);
 
@@ -298,19 +352,24 @@ export function useBluetoothDevices({ onNotice }: UseBluetoothDevicesOptions = {
       const outputs: AudioDeviceOption[] = [];
       let inIdx = 1;
       let outIdx = 1;
+      let hasHiddenLabel = false;
       for (const dev of list) {
         if (!dev.deviceId) continue;
         if (dev.kind === "audioinput") {
+          const rawLabel = dev.label.trim();
+          if (!rawLabel) hasHiddenLabel = true;
           inputs.push({
             deviceId: dev.deviceId,
-            label: dev.label.trim() || `Микрофон ${inIdx}`,
+            label: rawLabel || `Микрофон ${inIdx}`,
             kind: "audioinput",
           });
           inIdx += 1;
         } else if (dev.kind === "audiooutput") {
+          const rawLabel = dev.label.trim();
+          if (!rawLabel) hasHiddenLabel = true;
           outputs.push({
             deviceId: dev.deviceId,
-            label: dev.label.trim() || `Аудиовыход ${outIdx}`,
+            label: rawLabel || `Аудиовыход ${outIdx}`,
             kind: "audiooutput",
           });
           outIdx += 1;
@@ -318,14 +377,108 @@ export function useBluetoothDevices({ onNotice }: UseBluetoothDevicesOptions = {
       }
       setAudioInputs(inputs);
       setAudioOutputs(outputs);
+      setAudioLabelsHidden(hasHiddenLabel && (inputs.length > 0 || outputs.length > 0));
     } catch {
       // ignore enumeration errors prior to permission
     }
   }, []);
 
+  const requestMicAndRefreshAudio = useCallback(async () => {
+    if (typeof navigator === "undefined" || !navigator.mediaDevices?.getUserMedia) {
+      return;
+    }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      for (const track of stream.getTracks()) track.stop();
+      await refreshAudioDevices();
+      onNoticeRef.current?.("список гарнитур обновлён", "system");
+    } catch {
+      onNoticeRef.current?.("разрешите доступ к микрофону для имён устройств", "error");
+    }
+  }, [refreshAudioDevices]);
+
+  // Monitor Bluetooth adapter availability and policy status
+  useEffect(() => {
+    setIsBlePolicyBlocked(checkBlePolicyBlocked());
+    const bt = getBluetoothApi();
+    if (!bt || checkBlePolicyBlocked()) return;
+
+    let cancelled = false;
+    if (typeof bt.getAvailability === "function") {
+      bt.getAvailability()
+        .then((avail) => {
+          if (!cancelled) setIsBleAvailable(avail);
+        })
+        .catch(() => {
+          if (!cancelled) setIsBleAvailable(null);
+        });
+    }
+
+    const onAvailabilityChanged: EventListener = (ev) => {
+      const value = (ev as Event & { value?: boolean }).value;
+      if (typeof value === "boolean") setIsBleAvailable(value);
+    };
+    bt.addEventListener?.("availabilitychanged", onAvailabilityChanged);
+
+    return () => {
+      cancelled = true;
+      bt.removeEventListener?.("availabilitychanged", onAvailabilityChanged);
+    };
+  }, []);
+
+  // Load previously granted BLE devices (when supported by browser) without opening chooser
+  useEffect(() => {
+    const bt = getBluetoothApi();
+    if (!bt || typeof bt.getDevices !== "function" || checkBlePolicyBlocked()) return;
+
+    let cancelled = false;
+    bt.getDevices()
+      .then((granted) => {
+        if (cancelled || !Array.isArray(granted) || granted.length === 0) return;
+        setDevices((prev) => {
+          const next = [...prev];
+          for (const rawDev of granted) {
+            const dev = rawDev as ExtendedBluetoothDevice;
+            if (!entriesRef.current.has(dev.id)) {
+              entriesRef.current.set(dev.id, {
+                device: dev,
+                uartRx: null,
+                uartBuffer: "",
+                userDisconnected: true,
+                reconnectTimer: null,
+                reconnectAttempts: 0,
+                onDisconnected: null,
+                cleanups: [],
+              });
+            }
+            if (!next.some((d) => d.id === dev.id)) {
+              next.push({
+                id: dev.id,
+                name: dev.name?.trim() || `BLE-${dev.id.slice(0, 6)}`,
+                status: dev.gatt?.connected ? "connected" : "disconnected",
+                services: [],
+                hasUartWrite: false,
+                hasUartNotify: false,
+                telemetry: emptyTelemetry(),
+                error: null,
+              });
+            }
+          }
+          return next;
+        });
+      })
+      .catch(() => {
+        // getDevices() may be blocked by permissions policy or browser flags
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
   useEffect(() => {
     void refreshAudioDevices();
-    const md = navigator.mediaDevices;
+    const md = typeof navigator !== "undefined" ? navigator.mediaDevices : undefined;
     if (!md?.addEventListener) return;
     const onChange = () => void refreshAudioDevices();
     md.addEventListener("devicechange", onChange);
@@ -335,16 +488,8 @@ export function useBluetoothDevices({ onNotice }: UseBluetoothDevicesOptions = {
   const attachGattSession = useCallback(
     async (entry: InternalDeviceEntry) => {
       const { device } = entry;
-      // Clear old characteristic listeners before re-subscribing
-      for (const fn of entry.cleanups) {
-        try {
-          fn();
-        } catch {
-          // ignore
-        }
-      }
-      entry.cleanups = [];
-      entry.uartRx = null;
+      runCleanups(entry);
+      entry.uartBuffer = "";
 
       if (!device.gatt) {
         updateDeviceState(device.id, (prev) => ({
@@ -356,13 +501,33 @@ export function useBluetoothDevices({ onNotice }: UseBluetoothDevicesOptions = {
       }
 
       const server = await device.gatt.connect();
+      if (entry.userDisconnected || !server.connected) return;
+
+      const subscribeChar = async (
+        ch: BluetoothRemoteGATTCharacteristic,
+        handler: (dv: DataView) => void
+      ) => {
+        const onChange = (ev: Event) => {
+          const target = ev.target as BluetoothRemoteGATTCharacteristic | null;
+          if (target?.value) handler(target.value);
+        };
+        await ch.startNotifications();
+        ch.addEventListener("characteristicvaluechanged", onChange);
+        entry.cleanups.push(() => {
+          ch.removeEventListener("characteristicvaluechanged", onChange);
+          void ch.stopNotifications().catch(() => {});
+        });
+      };
+
       let serviceUuids: string[] = [];
       try {
         const services = await server.getPrimaryServices();
         serviceUuids = services.map((s) => formatServiceLabel(s.uuid));
       } catch {
-        // some devices restrict full service enumeration
+        // Some BLE devices restrict full service enumeration
       }
+
+      if (entry.userDisconnected || !server.connected) return;
 
       let hasUartWrite = false;
       let hasUartNotify = false;
@@ -376,36 +541,36 @@ export function useBluetoothDevices({ onNotice }: UseBluetoothDevicesOptions = {
             patchTelemetry(device.id, { batteryPct: dv.getUint8(0) });
           }
         };
-        readVal(await ch.readValue());
-        if (ch.properties?.notify) {
-          const onChange = (ev: Event) => {
-            const target = ev.target as unknown as BleCharacteristic;
-            if (target?.value) readVal(target.value);
-          };
-          await ch.startNotifications();
-          ch.addEventListener("characteristicvaluechanged", onChange);
-          entry.cleanups.push(() =>
-            ch.removeEventListener("characteristicvaluechanged", onChange)
-          );
+        if (ch.properties.read) {
+          readVal(await ch.readValue());
+        }
+        if (ch.properties.notify && !entry.userDisconnected && server.connected) {
+          await subscribeChar(ch, readVal);
         }
       } catch {
-        // battery service optional
+        // optional
       }
+
+      if (entry.userDisconnected || !server.connected) return;
 
       // Device Information
       try {
         const svc = await server.getPrimaryService(DEVICE_INFO_SERVICE);
         try {
           const mfgCh = await svc.getCharacteristic(MANUFACTURER_CHAR);
-          const mfg = decodeText(await mfgCh.readValue());
-          if (mfg) patchTelemetry(device.id, { manufacturer: mfg });
+          if (mfgCh.properties.read) {
+            const mfg = decodeText(await mfgCh.readValue());
+            if (mfg) patchTelemetry(device.id, { manufacturer: mfg });
+          }
         } catch {
           // optional
         }
         try {
           const modelCh = await svc.getCharacteristic(MODEL_CHAR);
-          const model = decodeText(await modelCh.readValue());
-          if (model) patchTelemetry(device.id, { model });
+          if (modelCh.properties.read) {
+            const model = decodeText(await modelCh.readValue());
+            if (model) patchTelemetry(device.id, { model });
+          }
         } catch {
           // optional
         }
@@ -413,26 +578,23 @@ export function useBluetoothDevices({ onNotice }: UseBluetoothDevicesOptions = {
         // optional
       }
 
+      if (entry.userDisconnected || !server.connected) return;
+
       // Heart Rate Monitor
       try {
         const svc = await server.getPrimaryService(HEART_RATE_SERVICE);
         const ch = await svc.getCharacteristic(HEART_RATE_CHAR);
-        const onChange = (ev: Event) => {
-          const target = ev.target as unknown as BleCharacteristic;
-          if (!target?.value) return;
-          const bpm = parseHeartRate(target.value);
+        await subscribeChar(ch, (dv) => {
+          const bpm = parseHeartRate(dv);
           if (bpm !== null && bpm > 0) {
             patchTelemetry(device.id, { heartRateBpm: bpm });
           }
-        };
-        await ch.startNotifications();
-        ch.addEventListener("characteristicvaluechanged", onChange);
-        entry.cleanups.push(() =>
-          ch.removeEventListener("characteristicvaluechanged", onChange)
-        );
+        });
       } catch {
         // optional
       }
+
+      if (entry.userDisconnected || !server.connected) return;
 
       // Environmental Sensing (temperature, humidity, pressure)
       try {
@@ -445,17 +607,11 @@ export function useBluetoothDevices({ onNotice }: UseBluetoothDevicesOptions = {
               patchTelemetry(device.id, { temperatureC: Number(tempC.toFixed(1)) });
             }
           };
-          applyTemp(await tempCh.readValue());
-          if (tempCh.properties?.notify) {
-            const onChange = (ev: Event) => {
-              const target = ev.target as unknown as BleCharacteristic;
-              if (target?.value) applyTemp(target.value);
-            };
-            await tempCh.startNotifications();
-            tempCh.addEventListener("characteristicvaluechanged", onChange);
-            entry.cleanups.push(() =>
-              tempCh.removeEventListener("characteristicvaluechanged", onChange)
-            );
+          if (tempCh.properties.read) {
+            applyTemp(await tempCh.readValue());
+          }
+          if (tempCh.properties.notify && !entry.userDisconnected && server.connected) {
+            await subscribeChar(tempCh, applyTemp);
           }
         } catch {
           // optional
@@ -468,31 +624,24 @@ export function useBluetoothDevices({ onNotice }: UseBluetoothDevicesOptions = {
               patchTelemetry(device.id, { humidityPct: Math.round(hum) });
             }
           };
-          applyHum(await humCh.readValue());
-          if (humCh.properties?.notify) {
-            const onChange = (ev: Event) => {
-              const target = ev.target as unknown as BleCharacteristic;
-              if (target?.value) applyHum(target.value);
-            };
-            await humCh.startNotifications();
-            humCh.addEventListener("characteristicvaluechanged", onChange);
-            entry.cleanups.push(() =>
-              humCh.removeEventListener("characteristicvaluechanged", onChange)
-            );
+          if (humCh.properties.read) {
+            applyHum(await humCh.readValue());
+          }
+          if (humCh.properties.notify && !entry.userDisconnected && server.connected) {
+            await subscribeChar(humCh, applyHum);
           }
         } catch {
           // optional
         }
         try {
           const pressCh = await svc.getCharacteristic(PRESSURE_CHAR);
-          const applyPress = (dv: DataView) => {
+          if (pressCh.properties.read) {
+            const dv = await pressCh.readValue();
             if (dv.byteLength >= 4) {
-              // BLE pressure is uint32 in Pa * 10 -> convert to hPa
               const hpa = dv.getUint32(0, true) / 1000;
               patchTelemetry(device.id, { pressureHpa: Math.round(hpa) });
             }
-          };
-          applyPress(await pressCh.readValue());
+          }
         } catch {
           // optional
         }
@@ -500,34 +649,51 @@ export function useBluetoothDevices({ onNotice }: UseBluetoothDevicesOptions = {
         // optional
       }
 
+      if (entry.userDisconnected || !server.connected) return;
+
       // Nordic UART Service (custom ToF/LiDAR/Ultrasonic/IMU/smart-glasses bridges)
       try {
         const uartSvc = await server.getPrimaryService(NORDIC_UART_SERVICE);
         try {
           const rxCh = await uartSvc.getCharacteristic(NORDIC_UART_RX_CHAR);
           entry.uartRx = rxCh;
-          hasUartWrite = true;
+          hasUartWrite = Boolean(rxCh.properties.write || rxCh.properties.writeWithoutResponse);
         } catch {
           // optional
         }
         try {
           const txCh = await uartSvc.getCharacteristic(NORDIC_UART_TX_CHAR);
           hasUartNotify = true;
-          const onChange = (ev: Event) => {
-            const target = ev.target as unknown as BleCharacteristic;
-            if (!target?.value) return;
-            const chunk = decodeText(target.value);
+          await subscribeChar(txCh, (dv) => {
+            const chunk = decodeText(dv);
             if (!chunk) return;
             entry.uartBuffer += chunk;
-            const lines = entry.uartBuffer.split(/[\r\n]+/);
-            entry.uartBuffer = lines.pop() ?? "";
-            const toProcess = lines.length > 0 ? lines : [chunk];
+            if (entry.uartBuffer.length > MAX_UART_BUFFER_CHARS) {
+              entry.uartBuffer = entry.uartBuffer.slice(-MAX_UART_BUFFER_CHARS);
+            }
+
+            const toProcess: string[] = [];
+            if (/[\r\n]/.test(entry.uartBuffer)) {
+              const parts = entry.uartBuffer.split(/[\r\n]+/);
+              entry.uartBuffer = parts.pop() ?? "";
+              for (const p of parts) {
+                if (p.trim()) toProcess.push(p);
+              }
+            } else {
+              const trimmed = entry.uartBuffer.trim();
+              if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
+                toProcess.push(trimmed);
+                entry.uartBuffer = "";
+              }
+            }
+
+            if (toProcess.length === 0) return;
+
             setDevices((prev) =>
               prev.map((item) => {
                 if (item.id !== device.id) return item;
                 let nextTelemetry = item.telemetry;
                 for (const line of toProcess) {
-                  if (!line.trim()) continue;
                   nextTelemetry = {
                     ...nextTelemetry,
                     ...parseUartTelemetry(line, nextTelemetry),
@@ -536,18 +702,15 @@ export function useBluetoothDevices({ onNotice }: UseBluetoothDevicesOptions = {
                 return { ...item, telemetry: nextTelemetry };
               })
             );
-          };
-          await txCh.startNotifications();
-          txCh.addEventListener("characteristicvaluechanged", onChange);
-          entry.cleanups.push(() =>
-            txCh.removeEventListener("characteristicvaluechanged", onChange)
-          );
+          });
         } catch {
           // optional
         }
       } catch {
         // optional
       }
+
+      if (entry.userDisconnected || !server.connected) return;
 
       entry.reconnectAttempts = 0;
       updateDeviceState(device.id, (prev) => ({
@@ -572,7 +735,7 @@ export function useBluetoothDevices({ onNotice }: UseBluetoothDevicesOptions = {
         updateDeviceState(entry.device.id, (prev) => ({
           ...prev,
           status: "disconnected",
-          error: "Связь потеряна. Нажмите «Повторить».",
+          error: "Связь потеряна. Нажмите «Переподключить».",
         }));
         return;
       }
@@ -594,13 +757,14 @@ export function useBluetoothDevices({ onNotice }: UseBluetoothDevicesOptions = {
   );
 
   const bindAndConnectDevice = useCallback(
-    async (bleDevice: BleDevice) => {
+    async (bleDevice: ExtendedBluetoothDevice) => {
       const id = bleDevice.id;
       const name = bleDevice.name?.trim() || `BLE-${id.slice(0, 6)}`;
 
       const existing = entriesRef.current.get(id);
       if (existing) {
         existing.userDisconnected = false;
+        existing.reconnectAttempts = 0;
         if (existing.reconnectTimer !== null) {
           window.clearTimeout(existing.reconnectTimer);
           existing.reconnectTimer = null;
@@ -614,23 +778,26 @@ export function useBluetoothDevices({ onNotice }: UseBluetoothDevicesOptions = {
         userDisconnected: false,
         reconnectTimer: null,
         reconnectAttempts: 0,
+        onDisconnected: null,
         cleanups: [],
       };
       entriesRef.current.set(id, entry);
 
-      const onDisconnected = () => {
-        if (entry.userDisconnected) {
-          updateDeviceState(id, (prev) => ({
-            ...prev,
-            status: "disconnected",
-            error: null,
-          }));
-          return;
-        }
-        scheduleReconnect(entry);
-      };
-
-      if (!existing) {
+      // Attach exactly one gattserverdisconnected listener per device entry
+      if (!entry.onDisconnected) {
+        const onDisconnected = () => {
+          runCleanups(entry);
+          if (entry.userDisconnected) {
+            updateDeviceState(id, (prev) => ({
+              ...prev,
+              status: "disconnected",
+              error: null,
+            }));
+            return;
+          }
+          scheduleReconnect(entry);
+        };
+        entry.onDisconnected = onDisconnected;
         bleDevice.addEventListener("gattserverdisconnected", onDisconnected);
       }
 
@@ -657,18 +824,16 @@ export function useBluetoothDevices({ onNotice }: UseBluetoothDevicesOptions = {
 
       try {
         await attachGattSession(entry);
+        setLastError(null);
         onNoticeRef.current?.(`bluetooth: ${name}`, "system");
       } catch (err) {
-        const msg =
-          err instanceof Error
-            ? err.message
-            : "Не удалось установить GATT-соединение.";
+        const { message } = formatBleError(err);
         updateDeviceState(id, (prev) => ({
           ...prev,
           status: "disconnected",
-          error: msg,
+          error: message,
         }));
-        setLastError(msg);
+        setLastError(message);
       }
     },
     [attachGattSession, scheduleReconnect, updateDeviceState]
@@ -683,23 +848,37 @@ export function useBluetoothDevices({ onNotice }: UseBluetoothDevicesOptions = {
       onNoticeRef.current?.("bluetooth недоступен в браузере", "error");
       return;
     }
+    if (!window.isSecureContext) {
+      const msg =
+        "Web Bluetooth работает только по защищённому соединению HTTPS (или localhost).";
+      setLastError(msg);
+      onNoticeRef.current?.("нужен HTTPS для bluetooth", "error");
+      return;
+    }
+    if (checkBlePolicyBlocked()) {
+      setIsBlePolicyBlocked(true);
+      const msg =
+        "Web Bluetooth заблокирован политикой встроенного окна. Откройте приложение в отдельной вкладке Chrome/Edge или на Android.";
+      setLastError(msg);
+      onNoticeRef.current?.("откройте в отдельной вкладке для bluetooth", "error");
+      return;
+    }
+
     setIsScanning(true);
     setLastError(null);
     try {
-      const bleDevice = await bt.requestDevice({
+      const bleDevice = (await bt.requestDevice({
         acceptAllDevices: true,
         optionalServices: OPTIONAL_SERVICES,
-      });
+      })) as ExtendedBluetoothDevice;
       await bindAndConnectDevice(bleDevice);
     } catch (err) {
-      // Ignore user cancelling the chooser dialog
-      const isAbort =
-        err instanceof Error &&
-        (err.name === "NotFoundError" || /cancel/i.test(err.message));
+      const { isAbort, message } = formatBleError(err);
       if (!isAbort) {
-        const msg =
-          err instanceof Error ? err.message : "Ошибка поиска Bluetooth-устройства.";
-        setLastError(msg);
+        if (/permissions policy/i.test(message)) {
+          setIsBlePolicyBlocked(true);
+        }
+        setLastError(message);
         onNoticeRef.current?.("ошибка bluetooth", "error");
       }
     } finally {
@@ -711,8 +890,6 @@ export function useBluetoothDevices({ onNotice }: UseBluetoothDevicesOptions = {
     async (deviceId: string) => {
       const entry = entriesRef.current.get(deviceId);
       if (!entry) return;
-      entry.userDisconnected = false;
-      entry.reconnectAttempts = 0;
       await bindAndConnectDevice(entry.device);
     },
     [bindAndConnectDevice]
@@ -726,20 +903,24 @@ export function useBluetoothDevices({ onNotice }: UseBluetoothDevicesOptions = {
         window.clearTimeout(entry.reconnectTimer);
         entry.reconnectTimer = null;
       }
-      for (const fn of entry.cleanups) {
+      runCleanups(entry);
+      if (entry.onDisconnected) {
         try {
-          fn();
+          entry.device.removeEventListener("gattserverdisconnected", entry.onDisconnected);
         } catch {
           // ignore
         }
+        entry.onDisconnected = null;
       }
-      entry.cleanups = [];
       try {
         if (entry.device.gatt?.connected) {
           entry.device.gatt.disconnect();
         }
       } catch {
         // ignore
+      }
+      if (typeof entry.device.forget === "function") {
+        void entry.device.forget().catch(() => {});
       }
       entriesRef.current.delete(deviceId);
     }
@@ -750,11 +931,13 @@ export function useBluetoothDevices({ onNotice }: UseBluetoothDevicesOptions = {
     async (deviceId: string, command: string): Promise<boolean> => {
       const entry = entriesRef.current.get(deviceId);
       const rx = entry?.uartRx;
-      if (!rx || !command.trim()) return false;
+      if (!rx || !command.trim() || !entry?.device.gatt?.connected) return false;
       try {
         const payload = new TextEncoder().encode(`${command.trim()}\n`);
-        if (rx.writeValueWithoutResponse && rx.properties?.writeWithoutResponse) {
+        if (rx.writeValueWithoutResponse && rx.properties.writeWithoutResponse) {
           await rx.writeValueWithoutResponse(payload);
+        } else if (rx.writeValueWithResponse) {
+          await rx.writeValueWithResponse(payload);
         } else {
           await rx.writeValue(payload);
         }
@@ -767,7 +950,7 @@ export function useBluetoothDevices({ onNotice }: UseBluetoothDevicesOptions = {
     []
   );
 
-  // Clean up active BLE connections on unmount
+  // Clean up all active BLE connections and event listeners on unmount
   useEffect(() => {
     const entries = entriesRef.current;
     return () => {
@@ -776,12 +959,17 @@ export function useBluetoothDevices({ onNotice }: UseBluetoothDevicesOptions = {
         if (entry.reconnectTimer !== null) {
           window.clearTimeout(entry.reconnectTimer);
         }
-        for (const fn of entry.cleanups) {
+        runCleanups(entry);
+        if (entry.onDisconnected) {
           try {
-            fn();
+            entry.device.removeEventListener(
+              "gattserverdisconnected",
+              entry.onDisconnected
+            );
           } catch {
             // ignore
           }
+          entry.onDisconnected = null;
         }
         try {
           if (entry.device.gatt?.connected) {
@@ -873,10 +1061,14 @@ export function useBluetoothDevices({ onNotice }: UseBluetoothDevicesOptions = {
 
   return {
     isBleSupported,
+    isSecureContextOk,
+    isBlePolicyBlocked,
+    isBleAvailable,
     devices,
     connectedCount: connectedDevices.length,
     audioInputs,
     audioOutputs,
+    audioLabelsHidden,
     isScanning,
     lastError,
     hudReadingText,
@@ -887,5 +1079,6 @@ export function useBluetoothDevices({ onNotice }: UseBluetoothDevicesOptions = {
     disconnectDevice,
     sendUartCommand,
     refreshAudioDevices,
+    requestMicAndRefreshAudio,
   };
 }

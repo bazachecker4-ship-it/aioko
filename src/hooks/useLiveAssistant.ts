@@ -594,6 +594,30 @@ export function useLiveAssistant({
     [cleanup, saveContextBeforeReset, setLiveState]
   );
 
+  // Immediately apply a new voice mid-session without replaying the greeting
+  const appliedVoiceRef = useRef<VoiceName>(voiceName);
+  useEffect(() => {
+    const prev = appliedVoiceRef.current;
+    appliedVoiceRef.current = voiceName;
+    if (
+      prev !== voiceName &&
+      (stateRef.current === "listening" || stateRef.current === "speaking")
+    ) {
+      saveContextBeforeReset();
+      resumeHandleRef.current = "";
+      isAutoReconnectRef.current = true;
+      cleanup();
+      setLiveState("connecting");
+      if (autoReconnectTimerRef.current !== null) {
+        window.clearTimeout(autoReconnectTimerRef.current);
+      }
+      autoReconnectTimerRef.current = window.setTimeout(() => {
+        autoReconnectTimerRef.current = null;
+        void startFnRef.current?.();
+      }, 220);
+    }
+  }, [voiceName, cleanup, saveContextBeforeReset, setLiveState]);
+
   const start = useCallback(async () => {
     if (wsRef.current) return;
     setLiveState("connecting");
@@ -948,6 +972,35 @@ export function useLiveAssistant({
                 }
               }
             }
+            break;
+          }
+          case "key_swapped_reconnect": {
+            saveContextBeforeReset();
+            resumeHandleRef.current = "";
+            isAutoReconnectRef.current = true;
+            const wsToClose = wsRef.current;
+            wsRef.current = null;
+            if (wsToClose && wsToClose.readyState < WebSocket.CLOSING) {
+              try {
+                wsToClose.close(1000, "key_swapped");
+              } catch {
+                // ignore
+              }
+            }
+            cleanup();
+            setLiveState("connecting");
+            onErrorNoticeRef.current(
+              typeof msg.message === "string" && msg.message.trim()
+                ? msg.message
+                : "Лимит ключа — переключаю на резервный ключ и переподключаю эфир..."
+            );
+            if (autoReconnectTimerRef.current !== null) {
+              window.clearTimeout(autoReconnectTimerRef.current);
+            }
+            autoReconnectTimerRef.current = window.setTimeout(() => {
+              autoReconnectTimerRef.current = null;
+              void startFnRef.current?.();
+            }, 350);
             break;
           }
           case "error": {

@@ -29,7 +29,7 @@ export type LiveConnectionState =
   | "speaking"
   | "error";
 
-export type VoiceName = "Zephyr" | "Kore" | "Puck" | "Charon" | "Fenrir";
+export type VoiceName = "Zephyr" | "Kore" | "Puck" | "Charon" | "Fenrir" | "Orus";
 
 export type VisionResolution = 256 | 320 | 512;
 
@@ -115,6 +115,24 @@ export interface CameraDeviceOption {
   label: string;
 }
 
+export type StreamFilterId = "hidden-objects" | "hidden-cameras" | "em-field";
+
+export interface StreamFilterTelemetry {
+  activeFilters: StreamFilterId[];
+  hiddenObjectsCount: number;
+  hiddenCamerasCount: number;
+  emAnomalyPct: number;
+  emSourcesSummary: string;
+  compassDeg: number | null;
+  compassCardinal: string;
+  magneticUt: number | null;
+  magneticDeltaUt: number | null;
+  hasMagnetometer: boolean;
+  hasCompass: boolean;
+  needsOrientationPermission: boolean;
+  workerComputeMs: Record<StreamFilterId, number>;
+}
+
 export interface AssistantSettings {
   cardboardMode: boolean;
   immersionMode: boolean;
@@ -152,6 +170,8 @@ export interface AssistantSettings {
   secondaryDeviceId: string;
   bluetoothAudioInputId?: string;
   bluetoothAudioOutputId?: string;
+  activeStreamFilters: StreamFilterId[];
+  streamFilterSensitivity: number;
 }
 
 export type RemoteOpticsPatch = Partial<

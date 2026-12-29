@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
   Battery,
@@ -24,11 +24,14 @@ import type {
 interface BluetoothDrawerProps {
   isOpen: boolean;
   isBleSupported: boolean;
+  isBlePolicyBlocked?: boolean;
+  isBleAvailable?: boolean | null;
   devices: ConnectedBluetoothDevice[];
   isScanning: boolean;
   lastError: string | null;
   audioInputs: AudioDeviceOption[];
   audioOutputs: AudioDeviceOption[];
+  audioLabelsHidden?: boolean;
   selectedAudioInputId: string;
   selectedAudioOutputId: string;
   spatialContextSummary: string;
@@ -39,6 +42,7 @@ interface BluetoothDrawerProps {
   onSelectAudioInput: (deviceId: string) => void;
   onSelectAudioOutput: (deviceId: string) => void;
   onRefreshAudio: () => void;
+  onRequestAudioLabels?: () => void;
   onClose: () => void;
 }
 
@@ -52,11 +56,14 @@ const STATUS_LABELS: Record<ConnectedBluetoothDevice["status"], string> = {
 export function BluetoothDrawer({
   isOpen,
   isBleSupported,
+  isBlePolicyBlocked = false,
+  isBleAvailable = null,
   devices,
   isScanning,
   lastError,
   audioInputs,
   audioOutputs,
+  audioLabelsHidden = false,
   selectedAudioInputId,
   selectedAudioOutputId,
   spatialContextSummary,
@@ -67,9 +74,18 @@ export function BluetoothDrawer({
   onSelectAudioInput,
   onSelectAudioOutput,
   onRefreshAudio,
+  onRequestAudioLabels,
   onClose,
 }: BluetoothDrawerProps) {
   const [uartDrafts, setUartDrafts] = useState<Record<string, string>>({});
+  const onRefreshAudioRef = useRef(onRefreshAudio);
+  onRefreshAudioRef.current = onRefreshAudio;
+
+  useEffect(() => {
+    if (isOpen) {
+      onRefreshAudioRef.current();
+    }
+  }, [isOpen]);
 
   if (!isOpen) return null;
 
@@ -131,18 +147,27 @@ export function BluetoothDrawer({
                 Web Bluetooth не поддерживается в этом браузере. Для BLE-сенсоров используйте Chrome, Edge или Android; Bluetooth-гарнитуры и микрофоны можно выбрать ниже.
               </span>
             </div>
+          ) : isBlePolicyBlocked ? (
+            <div className="flex items-start gap-2 border border-amber-500/35 bg-amber-950/30 p-2.5 text-[11px] text-amber-200 leading-snug">
+              <BluetoothOff className="w-4 h-4 shrink-0 mt-0.5 text-amber-300" />
+              <span>
+                В текущем встроенном окне Web Bluetooth заблокирован политикой безопасности (Permissions Policy). Откройте приложение в отдельной вкладке браузера Chrome/Edge или на Android по HTTPS.
+              </span>
+            </div>
           ) : (
             <button
               type="button"
-              disabled={isScanning}
+              disabled={isScanning || isBleAvailable === false}
               onClick={onConnectBle}
               className="w-full py-2.5 px-3 bg-white/10 hover:bg-white/18 disabled:opacity-50 border border-white/25 text-white font-mono text-[11px] font-semibold tracking-wide flex items-center justify-center gap-2 transition-colors cursor-pointer"
             >
               <Bluetooth className={`w-3.5 h-3.5 ${isScanning ? "animate-pulse" : ""}`} />
               <span>
-                {isScanning
-                  ? "Поиск Bluetooth-устройств..."
-                  : "Подключить Bluetooth-устройство (BLE)"}
+                {isBleAvailable === false
+                  ? "Bluetooth-адаптер выключен"
+                  : isScanning
+                    ? "Поиск Bluetooth-устройств..."
+                    : "Подключить Bluetooth-устройство (BLE)"}
               </span>
             </button>
           )}
@@ -328,14 +353,25 @@ export function BluetoothDrawer({
               <Headphones className="w-3.5 h-3.5" />
               Гарнитура, очки и микрофон (аудио)
             </span>
-            <button
-              type="button"
-              onClick={onRefreshAudio}
-              className="text-[10px] font-mono text-white/60 hover:text-white flex items-center gap-1 cursor-pointer"
-            >
-              <RefreshCw className="w-3 h-3" />
-              <span>Обновить</span>
-            </button>
+            <div className="flex items-center gap-2">
+              {audioLabelsHidden && onRequestAudioLabels && (
+                <button
+                  type="button"
+                  onClick={onRequestAudioLabels}
+                  className="text-[10px] font-mono text-sky-300 hover:text-sky-200 underline underline-offset-2 cursor-pointer"
+                >
+                  Показать имена
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={onRefreshAudio}
+                className="text-[10px] font-mono text-white/60 hover:text-white flex items-center gap-1 cursor-pointer"
+              >
+                <RefreshCw className="w-3 h-3" />
+                <span>Обновить</span>
+              </button>
+            </div>
           </div>
 
           <label className="flex flex-col gap-1">

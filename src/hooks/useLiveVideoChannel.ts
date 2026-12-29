@@ -186,7 +186,7 @@ export function useLiveVideoChannel({
       const changed = shouldSendFrameRef.current
         ? shouldSendFrameRef.current()
         : true;
-      const heartbeatDue = now - lastSentAtRef.current >= 12_000;
+      const heartbeatDue = now - lastSentAtRef.current >= 8_000;
       if (!changed && !heartbeatDue) return;
 
       cancelIdle?.();
@@ -200,9 +200,9 @@ export function useLiveVideoChannel({
       });
     };
 
-    const intervalId = window.setInterval(tick, 2400);
+    const intervalId = window.setInterval(tick, 1800);
     // Initial light scene frame shortly after speech connects
-    const initTimer = window.setTimeout(tick, 900);
+    const initTimer = window.setTimeout(tick, 750);
 
     return () => {
       cancelled = true;

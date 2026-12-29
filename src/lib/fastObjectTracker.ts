@@ -1643,11 +1643,44 @@ export class FastObjectTracker {
         typeof det.roll === "number" && Number.isFinite(det.roll)
           ? clamp(det.roll, -35, 35)
           : 0;
-      const label = det.label.trim().slice(0, 32);
-      if (!label) continue;
+      const rawLabel = det.label.trim().slice(0, 32);
+      if (!rawLabel) continue;
+      let label = rawLabel;
       const action = (det.action || "").trim().slice(0, 36);
-      const detail = (det.detail || "").trim().slice(0, 36);
+      let detail = (det.detail || "").trim().slice(0, 36);
       const distance = (det.distance || "").trim().slice(0, 12);
+
+      // Project recognized face matchedName / expression directly onto overlapping person track
+      if (kind === "person") {
+        const genericPerson =
+          /^(человек|мужчина|женщина|парень|девушка|персона|person|люди)$/i.test(
+            rawLabel
+          );
+        let bestFace: InternalFace | null = null;
+        let bestFaceDist = Infinity;
+        for (let fIdx = 0; fIdx < MAX_FACES; fIdx++) {
+          const face = this.facePool[fIdx];
+          if (!face.active) continue;
+          const withinX = Math.abs(face.cx - cx) <= Math.max(bw * 0.55, 16);
+          const withinY = Math.abs(face.cy - cy) <= Math.max(bh * 0.55, 18);
+          if (withinX && withinY) {
+            const fd = Math.hypot(face.cx - cx, face.cy - cy);
+            if (fd < bestFaceDist) {
+              bestFaceDist = fd;
+              bestFace = face;
+            }
+          }
+        }
+        if (bestFace) {
+          if (bestFace.matchedName && (genericPerson || bestFace.matchConfidence >= 0.45)) {
+            label = bestFace.matchedName;
+          }
+          if (!detail && bestFace.expression) {
+            detail = bestFace.expression;
+          }
+        }
+      }
+
       const normLabel = normalizeLabelKey(label);
 
       const incomingPoseGrid: PoseJoint[] =
@@ -1709,6 +1742,15 @@ export class FastObjectTracker {
 
       if (bestIdx >= 0 && hitAlreadyMatched) {
         const tr = this.pool[bestIdx];
+        const prevGeneric = /^(объект|человек|персона|предмет|неизвестно)$/i.test(
+          tr.label.trim()
+        );
+        const nextGeneric = /^(объект|человек|персона|предмет|неизвестно)$/i.test(
+          label.trim()
+        );
+        if ((prevGeneric && !nextGeneric) || (!nextGeneric && label.length >= tr.label.length)) {
+          tr.label = label;
+        }
         if (!tr.action && action) tr.action = action;
         if (!tr.detail && detail) tr.detail = detail;
         if (!tr.distance && distance) tr.distance = distance;
@@ -1934,6 +1976,91 @@ export class FastObjectTracker {
     this.deduplicateActiveTracks(-1);
     this.rebuildOutputPool();
     this.slotListeners.forEach((fn) => fn(-1));
+  }
+
+  /**
+   * Immediately updates a live track label (and optional kind / matching face name)
+   * right after recognition, voice edit, or tap-to-rename without waiting for AI refresh.
+   */
+  public updateTrackLabel(
+    trackId: number,
+    newLabel: string,
+    newKind?: TrackKind
+  ): boolean {
+    const clean = newLabel.trim().slice(0, 32);
+    if (!clean) return false;
+    let updated = false;
+    for (let i = 0; i < MAX_TRACKS; i++) {
+      const tr = this.pool[i];
+      if (!tr.active || tr.id !== trackId) continue;
+      tr.label = clean;
+      if (newKind) tr.kind = newKind;
+      tr.isLocalFallback = false;
+      tr.confidence = Math.max(tr.confidence, 0.96);
+      tr.lastAiUpdateMs = performance.now();
+      updated = true;
+
+      if (tr.kind === "person") {
+        for (let f = 0; f < MAX_FACES; f++) {
+          const face = this.facePool[f];
+          if (!face.active) continue;
+          if (
+            Math.abs(face.cx - tr.cx) <= Math.max(tr.w * 0.6, 18) &&
+            Math.abs(face.cy - tr.cy) <= Math.max(tr.h * 0.6, 20)
+          ) {
+            face.matchedName = clean;
+            face.matchConfidence = 0.98;
+          }
+        }
+        this.rebuildFaceOutputPool();
+      }
+      break;
+    }
+    if (updated) {
+      this.rebuildOutputPool();
+      this.slotListeners.forEach((fn) => fn(-1));
+    }
+    return updated;
+  }
+
+  /**
+   * Applies local user-saved aliases across all currently tracked labels in 0ms.
+   */
+  public applyLabelAliases(
+    aliases: ReadonlyArray<{ rawKey: string; customLabel: string }>
+  ): void {
+    if (aliases.length === 0) return;
+    const map = new Map<string, string>();
+    for (const a of aliases) {
+      if (a.rawKey && a.customLabel) map.set(a.rawKey, a.customLabel);
+    }
+    let changed = false;
+    for (let i = 0; i < MAX_TRACKS; i++) {
+      const tr = this.pool[i];
+      if (!tr.active) continue;
+      const k = normalizeLabelKey(tr.label);
+      const next = map.get(k);
+      if (next && next !== tr.label) {
+        tr.label = next.slice(0, 32);
+        changed = true;
+      }
+    }
+    for (let f = 0; f < MAX_FACES; f++) {
+      const face = this.facePool[f];
+      if (!face.active) continue;
+      const k = normalizeLabelKey(face.matchedName || face.label);
+      const next = map.get(k);
+      if (next && next !== face.matchedName) {
+        face.matchedName = next.slice(0, 32);
+        face.matchConfidence = Math.max(face.matchConfidence, 0.92);
+        changed = true;
+      }
+    }
+    if (changed) {
+      this.rebuildFaceOutputPool();
+      this.rebuildOutputPool();
+      this.slotListeners.forEach((fn) => fn(-1));
+    }
   }
 
   public getOutputPool(): readonly TrackedObjectSnapshot[] {

@@ -21,6 +21,16 @@ import type {
   SpatialPingEvent,
 } from "../types";
 
+export interface DiscoveredMeshRoom {
+  roomId: string;
+  peerCount: number;
+  cameraCount: number;
+  hasVideo: boolean;
+  peersPreview: Array<{ name: string; role: MeshNodeRole; hasVideo: boolean }>;
+  updatedAtMs: number;
+  source?: "network" | "local-tab";
+}
+
 interface UseMultiDeviceMeshOptions {
   enabled: boolean;
   roomCode: string;
@@ -100,6 +110,24 @@ export function useMultiDeviceMesh({
   const [yawOffsetDeg, setYawOffsetDeg] = useState(0);
   const [p2pStats, setP2pStats] = useState<Map<string, P2pPeerStatus>>(() => new Map());
   const [spatialPings, setSpatialPings] = useState<SpatialPingEvent[]>([]);
+  const [discoveredRooms, setDiscoveredRooms] = useState<DiscoveredMeshRoom[]>([]);
+  const [lanAddresses, setLanAddresses] = useState<string[]>([]);
+  const [isDiscoveringStreams, setIsDiscoveringStreams] = useState(false);
+
+  const knownCamIdsRef = useRef<Set<string> | null>(null);
+  const localTabsMapRef = useRef<
+    Map<
+      string,
+      {
+        nodeId: string;
+        roomId: string;
+        deviceName: string;
+        role: MeshNodeRole;
+        hasVideo: boolean;
+        updatedAtMs: number;
+      }
+    >
+  >(new Map());
 
   const batteryRef = useRef<{ pct: number | null; charging: boolean | null }>({
     pct: null,
@@ -186,6 +214,15 @@ export function useMultiDeviceMesh({
           deviceId: d.deviceId,
           label: d.label.trim() || `Камера ${idx + 1}`,
         }));
+      const prevSet = knownCamIdsRef.current;
+      if (prevSet !== null) {
+        for (const cam of vids) {
+          if (!prevSet.has(cam.deviceId)) {
+            onNoticeRef.current?.(`найдена камера: ${cam.label}`, "system");
+          }
+        }
+      }
+      knownCamIdsRef.current = new Set(vids.map((v) => v.deviceId));
       setAvailableCameras(vids);
     } catch {
       // ignore enumeration errors before permission
@@ -200,6 +237,132 @@ export function useMultiDeviceMesh({
     md.addEventListener("devicechange", onChange);
     return () => md.removeEventListener("devicechange", onChange);
   }, [refreshCameras]);
+
+  // Automatic network stream discovery (GET /api/mesh/discover + BroadcastChannel across tabs)
+  const discoverNetworkStreams = useCallback(
+    async (silent = true) => {
+      if (!silent) setIsDiscoveringStreams(true);
+      try {
+        const res = await fetch("/api/mesh/discover", { cache: "no-store" });
+        if (!res.ok) return;
+        const json = (await res.json()) as {
+          rooms?: DiscoveredMeshRoom[];
+          lanAddresses?: string[];
+        };
+        if (Array.isArray(json.lanAddresses)) {
+          setLanAddresses(json.lanAddresses);
+        }
+        const serverRooms: DiscoveredMeshRoom[] = Array.isArray(json.rooms)
+          ? json.rooms.map((r) => ({ ...r, source: "network" }))
+          : [];
+
+        const now = Date.now();
+        const merged = new Map<string, DiscoveredMeshRoom>();
+        for (const room of serverRooms) {
+          merged.set(room.roomId, room);
+        }
+        for (const [id, tab] of localTabsMapRef.current.entries()) {
+          if (now - tab.updatedAtMs > 18_000) {
+            localTabsMapRef.current.delete(id);
+            continue;
+          }
+          const existing = merged.get(tab.roomId);
+          if (!existing) {
+            merged.set(tab.roomId, {
+              roomId: tab.roomId,
+              peerCount: 1,
+              cameraCount: tab.hasVideo ? 1 : 0,
+              hasVideo: tab.hasVideo,
+              peersPreview: [
+                { name: tab.deviceName, role: tab.role, hasVideo: tab.hasVideo },
+              ],
+              updatedAtMs: tab.updatedAtMs,
+              source: "local-tab",
+            });
+          }
+        }
+        setDiscoveredRooms(Array.from(merged.values()));
+      } catch {
+        // ignore transient network errors during background scan
+      } finally {
+        if (!silent) setIsDiscoveringStreams(false);
+      }
+    },
+    []
+  );
+
+  useEffect(() => {
+    void discoverNetworkStreams(true);
+    const onOnline = () => void discoverNetworkStreams(true);
+    window.addEventListener("online", onOnline);
+    const scanMs = enabled && remoteNodesRef.current.length === 0 ? 7500 : 14_000;
+    const timer = window.setInterval(() => {
+      if (!document.hidden) {
+        void discoverNetworkStreams(true);
+      }
+    }, scanMs);
+    return () => {
+      window.removeEventListener("online", onOnline);
+      window.clearInterval(timer);
+    };
+  }, [discoverNetworkStreams, enabled]);
+
+  useEffect(() => {
+    if (typeof BroadcastChannel === "undefined") return;
+    let bc: BroadcastChannel | null = null;
+    try {
+      bc = new BroadcastChannel("oko_mesh_discovery_v1");
+    } catch {
+      return;
+    }
+
+    const announce = () => {
+      try {
+        bc?.postMessage({
+          type: "mesh-presence",
+          nodeId: nodeIdRef.current,
+          roomId: roomCode || "OKO-1",
+          deviceName: deviceNameRef.current,
+          role: roleRef.current,
+          hasVideo: Boolean(primaryStreamRef.current && sharePreviewRef.current),
+          updatedAtMs: Date.now(),
+        });
+      } catch {
+        // ignore
+      }
+    };
+
+    bc.onmessage = (ev: MessageEvent) => {
+      const msg = ev.data as {
+        type?: string;
+        nodeId?: string;
+        roomId?: string;
+        deviceName?: string;
+        role?: MeshNodeRole;
+        hasVideo?: boolean;
+        updatedAtMs?: number;
+      } | null;
+      if (!msg || msg.type !== "mesh-presence" || !msg.nodeId || msg.nodeId === nodeIdRef.current) {
+        return;
+      }
+      localTabsMapRef.current.set(msg.nodeId, {
+        nodeId: msg.nodeId,
+        roomId: (msg.roomId || "OKO-1").toUpperCase(),
+        deviceName: msg.deviceName || "Соседняя вкладка",
+        role: msg.role === "sensor" ? "sensor" : "viewer",
+        hasVideo: Boolean(msg.hasVideo),
+        updatedAtMs: Date.now(),
+      });
+      void discoverNetworkStreams(true);
+    };
+
+    announce();
+    const timer = window.setInterval(announce, 5000);
+    return () => {
+      window.clearInterval(timer);
+      bc?.close();
+    };
+  }, [roomCode, discoverNetworkStreams]);
 
   // Read device battery telemetry when supported (Chromium/Android)
   useEffect(() => {
@@ -1418,8 +1581,8 @@ export function useMultiDeviceMesh({
         if (!force && now - lastPreviewAt < minInterval) {
           return;
         }
-        const frame = capturePrimaryRef.current({ maxDim: 224, quality: 0.36 });
-        if (!frame || frame.data.length > 52_000) return;
+        const frame = capturePrimaryRef.current({ maxDim: 384, quality: 0.58 });
+        if (!frame || frame.data.length > 120_000) return;
         const fSig = `${frame.data.length}:${frame.data.slice(48, 88)}`;
         if (!force && fSig === lastFrameSig && now - lastPreviewAt < 2500) return;
         lastFrameSig = fSig;
@@ -1438,8 +1601,8 @@ export function useMultiDeviceMesh({
         const now = Date.now();
         let previewJpg: string | undefined;
         if (sharePreviewRef.current && (lastPreviewAt === 0 || now - lastPreviewAt >= 3000)) {
-          const frame = capturePrimaryRef.current({ maxDim: 224, quality: 0.36 });
-          if (frame && frame.data.length <= 52_000) {
+          const frame = capturePrimaryRef.current({ maxDim: 384, quality: 0.58 });
+          if (frame && frame.data.length <= 120_000) {
             previewJpg = `data:image/jpeg;base64,${frame.data}`;
             lastPreviewAt = now;
           }
@@ -2369,6 +2532,10 @@ export function useMultiDeviceMesh({
     fusedContextSummary,
     p2pStats,
     spatialPings,
+    discoveredRooms,
+    lanAddresses,
+    isDiscoveringStreams,
+    discoverNetworkStreams,
     refreshCameras,
     recenterCompass,
     sendRemoteOptics,

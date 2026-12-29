@@ -35,6 +35,11 @@ interface SpatialLabelsLayerProps {
   roomPins?: AnchoredRoomPin[];
   onPlayPin?: (pin: AnchoredRoomPin) => void;
   onRemovePin?: (pinId: string) => void;
+  onEditLabel?: (info: {
+    trackId: number;
+    label: string;
+    kind: TrackKind;
+  }) => void;
 }
 
 const MAX_NODES = 15;
@@ -188,6 +193,7 @@ export function SpatialLabelsLayer({
   roomPins = [],
   onPlayPin,
   onRemovePin,
+  onEditLabel,
 }: SpatialLabelsLayerProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const nodesRef = useRef<LabelNodeRefs[]>([]);
@@ -205,6 +211,10 @@ export function SpatialLabelsLayer({
   useEffect(() => {
     onPlayPinRef.current = onPlayPin;
   }, [onPlayPin]);
+  const onEditLabelRef = useRef(onEditLabel);
+  useEffect(() => {
+    onEditLabelRef.current = onEditLabel;
+  }, [onEditLabel]);
 
   const propsRef = useRef({
     enabled,
@@ -475,7 +485,7 @@ export function SpatialLabelsLayer({
       labelRoot.appendChild(contentWrap);
       container.appendChild(labelRoot);
 
-      nodes.push({
+      const nodeRec: LabelNodeRefs = {
         anchorRoot,
         surfaceRing,
         anchorShadow,
@@ -520,7 +530,22 @@ export function SpatialLabelsLayer({
         lastTitle: "",
         lastDist: "",
         lastDetail: "",
-      });
+      };
+
+      if (!compact) {
+        labelRoot.title = "Нажмите, чтобы обновить имя или название объекта";
+        labelRoot.addEventListener("click", (ev) => {
+          if (nodeRec.boundId < 0 || !onEditLabelRef.current) return;
+          ev.stopPropagation();
+          onEditLabelRef.current({
+            trackId: nodeRec.boundId,
+            label: nodeRec.lastTitle,
+            kind: nodeRec.kind,
+          });
+        });
+      }
+
+      nodes.push(nodeRec);
     }
 
     nodesRef.current = nodes;
@@ -611,6 +636,7 @@ export function SpatialLabelsLayer({
         node.lastOpacity = "0";
         node.anchorRoot.style.opacity = "0";
         node.labelRoot.style.opacity = "0";
+        node.labelRoot.style.pointerEvents = "none";
         node.tetherHalo.style.opacity = "0";
         node.tetherLine.style.opacity = "0";
         node.lastTetherState = "0";
@@ -1161,12 +1187,16 @@ export function SpatialLabelsLayer({
           node.labelRoot.style.zIndex = String(16 + Math.round(node.smoothDepth * 28));
         }
 
-        const kindKey = `${node.kind}:${node.occluded ? 1 : 0}`;
+        const canTapLabel = Boolean(!isCompact && onEditLabelRef.current);
+        const kindKey = `${node.kind}:${node.occluded ? 1 : 0}:${canTapLabel ? 1 : 0}`;
         if (kindKey !== node.lastKindStyle) {
           node.lastKindStyle = kindKey;
-          node.labelRoot.className = `pointer-events-none absolute top-0 left-0 will-change-transform origin-left flex items-stretch overflow-hidden ${
+          node.labelRoot.className = `${
+            canTapLabel ? "pointer-events-auto cursor-pointer" : "pointer-events-none"
+          } absolute top-0 left-0 will-change-transform origin-left flex items-stretch overflow-hidden ${
             node.occluded ? "hud-spatial-plate-occ" : "hud-spatial-plate"
           }`;
+          node.labelRoot.style.pointerEvents = canTapLabel ? "auto" : "none";
           if (node.kind === "person") {
             node.accentBar.style.background = "#34d399";
             node.anchorCore.style.background = "#34d399";

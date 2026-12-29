@@ -1,5 +1,12 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { getTabSessionId } from "../lib/sessionIdentity";
+import {
+  buildAliasLookupMap,
+  loadLocalSpatialCache,
+  resolveLabelWithAliases,
+  saveLocalSpatialCache,
+  type LabelAliasEntry,
+} from "../lib/localDataCache";
 import type { CapturedFrame } from "./useCameraStream";
 import {
   FastObjectTracker,
@@ -18,6 +25,7 @@ interface UseSpatialVisionOptions {
   cameraActive: boolean;
   captureFrame: () => CapturedFrame | null;
   peopleRoster?: PeopleRosterHint[];
+  labelAliases?: LabelAliasEntry[];
 }
 
 interface VisionApiResponse {
@@ -27,16 +35,17 @@ interface VisionApiResponse {
   error?: string;
 }
 
-const SCENE_DIFF_THRESHOLD = 0.032;
-const MOVED_RATIO_THRESHOLD = 0.065;
-const HOT_RATIO_THRESHOLD = 0.025;
-const STATIC_HEARTBEAT_MS = 22_000;
+const SCENE_DIFF_THRESHOLD = 0.024;
+const MOVED_RATIO_THRESHOLD = 0.048;
+const HOT_RATIO_THRESHOLD = 0.018;
+const STATIC_HEARTBEAT_MS = 15_000;
 
 export function useSpatialVision({
   enabled,
   cameraActive,
   captureFrame,
   peopleRoster = [],
+  labelAliases = [],
 }: UseSpatialVisionOptions) {
   const [sceneDescription, setSceneDescription] = useState("");
   const [trackedCount, setTrackedCount] = useState(0);
@@ -66,9 +75,33 @@ export function useSpatialVision({
   }, [captureFrame]);
 
   const peopleRosterRef = useRef<PeopleRosterHint[]>(peopleRoster);
+  const prevRosterSignatureRef = useRef("");
+  const forceScanTriggerRef = useRef<(() => void) | null>(null);
+
+  const aliasMapRef = useRef<Map<string, LabelAliasEntry>>(new Map());
+  useEffect(() => {
+    aliasMapRef.current = buildAliasLookupMap(labelAliases);
+    if (labelAliases.length > 0) {
+      trackerRef.current?.applyLabelAliases(labelAliases);
+    }
+  }, [labelAliases]);
+
   useEffect(() => {
     peopleRosterRef.current = peopleRoster;
+    const sig = peopleRoster
+      .slice(0, 15)
+      .map((p) => `${p.name}:${p.appearance ?? ""}`)
+      .join("|");
+    if (prevRosterSignatureRef.current && sig !== prevRosterSignatureRef.current) {
+      // People roster changed (e.g. "remember this person") — refresh labels immediately
+      forceScanTriggerRef.current?.();
+    }
+    prevRosterSignatureRef.current = sig;
   }, [peopleRoster]);
+
+  const forceRescan = useCallback(() => {
+    forceScanTriggerRef.current?.();
+  }, []);
 
   useEffect(() => {
     if (!enabled || !cameraActive) {
@@ -86,6 +119,29 @@ export function useSpatialVision({
     }
     trackerRef.current.setLocalFallbackMode(true);
 
+    // Hydrate from local offline spatial cache immediately before waiting on network
+    const cached = loadLocalSpatialCache();
+    if (cached) {
+      if (cached.sceneDescription) {
+        setSceneDescription(cached.sceneDescription);
+      }
+      if (cached.objects.length > 0 || cached.faces.length > 0) {
+        const aliasMap = aliasMapRef.current;
+        const aliasedObjs = cached.objects.map((o) => ({
+          ...o,
+          label: resolveLabelWithAliases(o.label, aliasMap),
+        }));
+        const aliasedFaces = cached.faces.map((f) => ({
+          ...f,
+          matchedName: f.matchedName
+            ? resolveLabelWithAliases(f.matchedName, aliasMap)
+            : f.matchedName,
+        }));
+        trackerRef.current.applyDetections(aliasedObjs, performance.now(), aliasedFaces);
+        setTrackedCount(trackerRef.current.getTrackCount());
+      }
+    }
+
     let cancelled = false;
     let inFlight = false;
     let timerId: number | null = null;
@@ -94,13 +150,23 @@ export function useSpatialVision({
     let hasScannedOnce = false;
     let staticStreak = 0;
     let rateLimitedUntil = 0;
+    let forceNextScan = false;
+    let lastCacheSaveMs = 0;
 
     const scheduleNext = (delayMs: number) => {
       if (cancelled) return;
       const safeDelay = Math.max(160, Math.min(300_000, delayMs));
+      if (timerId !== null) window.clearTimeout(timerId);
       timerId = window.setTimeout(() => {
         void runDetect();
       }, safeDelay);
+    };
+
+    forceScanTriggerRef.current = () => {
+      forceNextScan = true;
+      if (!inFlight && !cancelled) {
+        scheduleNext(120);
+      }
     };
 
     const runDetect = async () => {
@@ -120,6 +186,22 @@ export function useSpatialVision({
       const tracker = trackerRef.current;
       const now = performance.now();
 
+      // Respect browser Save-Data / slow links automatically to prevent network overload
+      const navConn = (
+        navigator as Navigator & {
+          connection?: { saveData?: boolean; effectiveType?: string; rtt?: number };
+        }
+      ).connection;
+      const constrainedNet = Boolean(
+        navConn?.saveData ||
+          navConn?.effectiveType === "2g" ||
+          navConn?.effectiveType === "slow-2g" ||
+          (typeof navConn?.rtt === "number" && navConn.rtt > 650)
+      );
+      const effectiveHeartbeatMs = constrainedNet
+        ? STATIC_HEARTBEAT_MS * 2
+        : STATIC_HEARTBEAT_MS;
+
       // Always sample fresh cheap fingerprint before deciding to hit AI
       const change = tracker
         ? tracker.getSceneChangeSinceLastScan()
@@ -127,21 +209,24 @@ export function useSpatialVision({
 
       const fastObjectMotion = change.hotRatio >= HOT_RATIO_THRESHOLD;
       const sceneChanged =
+        forceNextScan ||
         !hasScannedOnce ||
         change.diff >= SCENE_DIFF_THRESHOLD ||
         change.movedRatio >= MOVED_RATIO_THRESHOLD ||
         fastObjectMotion;
       const heartbeatDue =
-        hasScannedOnce && now - lastScanTs >= STATIC_HEARTBEAT_MS;
+        hasScannedOnce && now - lastScanTs >= effectiveHeartbeatMs;
 
       // Smart idle gating: NEVER call the model when nothing changed in frame
       if (!sceneChanged && !heartbeatDue) {
         staticStreak += 1;
         setIsStaticPaused(true);
-        const watchMs = Math.min(1600, 500 + staticStreak * 180);
+        const watchMs = Math.min(1800, 520 + staticStreak * 200);
         scheduleNext(watchMs);
         return;
       }
+
+      forceNextScan = false;
 
       // Start tracking cumulative camera shake/pan right when capturing the frame
       tracker?.beginScan();
@@ -157,7 +242,7 @@ export function useSpatialVision({
       inFlight = true;
       const t0 = performance.now();
       const controller = new AbortController();
-      const timeoutId = window.setTimeout(() => controller.abort(), 8000);
+      const timeoutId = window.setTimeout(() => controller.abort(), 10_000);
 
       try {
         const roster = peopleRosterRef.current;
@@ -221,25 +306,52 @@ export function useSpatialVision({
         setVisionError(null);
         tracker?.markFrameScanned();
 
-        if (typeof data.scene === "string" && data.scene.trim().length > 0) {
-          setSceneDescription(data.scene.trim());
+        const nextScene =
+          typeof data.scene === "string" && data.scene.trim().length > 0
+            ? data.scene.trim()
+            : "";
+        if (nextScene) {
+          setSceneDescription(nextScene);
         }
 
-        const objects = Array.isArray(data.objects) ? data.objects : [];
-        const faces = Array.isArray(data.faces) ? data.faces : [];
+        const aliasMap = aliasMapRef.current;
+        const objects = (Array.isArray(data.objects) ? data.objects : []).map(
+          (o) => ({
+            ...o,
+            label: resolveLabelWithAliases(o.label, aliasMap),
+          })
+        );
+        const faces = (Array.isArray(data.faces) ? data.faces : []).map((f) => ({
+          ...f,
+          matchedName: f.matchedName
+            ? resolveLabelWithAliases(f.matchedName, aliasMap)
+            : f.matchedName,
+        }));
+
         if (objects.length > 0 || faces.length > 0) {
           tracker?.setLocalFallbackMode(false);
         }
         tracker?.applyDetections(objects, performance.now(), faces);
         setTrackedCount(tracker?.getTrackCount() ?? objects.length);
 
+        const wallNow = Date.now();
+        if (wallNow - lastCacheSaveMs > 4500 && (objects.length > 0 || nextScene)) {
+          lastCacheSaveMs = wallNow;
+          saveLocalSpatialCache({
+            sceneDescription: nextScene,
+            objects,
+            faces,
+            updatedAtMs: wallNow,
+          });
+        }
+
         // Fast adaptive AI refresh cadence bridged seamlessly by 60 FPS Web Worker tracking
         const shakeLevel = tracker?.getMotionTelemetry().shakeLevel ?? 0;
-        const dynamicScene = fastObjectMotion || shakeLevel > 0.18;
-        const minCooldown = dynamicScene ? 1200 : 2200;
+        const dynamicScene = fastObjectMotion || shakeLevel > 0.16;
+        const minCooldown = constrainedNet ? 2800 : dynamicScene ? 950 : 1800;
         const nextDelay = Math.max(
           minCooldown,
-          Math.min(3800, elapsed * (dynamicScene ? 1.5 : 2.1))
+          Math.min(4800, elapsed * (dynamicScene ? 1.3 : 1.85))
         );
         scheduleNext(nextDelay);
       } catch {
@@ -261,6 +373,7 @@ export function useSpatialVision({
 
     return () => {
       cancelled = true;
+      forceScanTriggerRef.current = null;
       trackerRef.current?.abortScan();
       if (timerId !== null) {
         window.clearTimeout(timerId);
@@ -276,5 +389,6 @@ export function useSpatialVision({
     isStaticPaused,
     isRateLimited,
     visionError,
+    forceRescan,
   };
 }

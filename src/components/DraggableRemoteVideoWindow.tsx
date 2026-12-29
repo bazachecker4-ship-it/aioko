@@ -5,6 +5,7 @@ import {
   type PointerEvent as ReactPointerEvent,
 } from "react";
 import {
+  Layers,
   Maximize2,
   MessageSquare,
   Minimize2,
@@ -14,9 +15,12 @@ import {
   X,
   Zap,
 } from "lucide-react";
-import type { MeshNodeTelemetry, SpatialPingEvent } from "../types";
+import { useCompassAndSensors } from "../hooks/useCompassAndSensors";
+import { useStreamFilterWorkers } from "../hooks/useStreamFilterWorkers";
+import type { MeshNodeTelemetry, SpatialPingEvent, StreamFilterId } from "../types";
 import { RemoteStreamLabelsOverlay } from "./RemoteStreamLabelsOverlay";
 import { RemoteVideoView } from "./RemoteVideoView";
+import { StreamFilterOverlay } from "./StreamFilterOverlay";
 
 interface DraggableRemoteVideoWindowProps {
   node: MeshNodeTelemetry;
@@ -63,6 +67,23 @@ export function DraggableRemoteVideoWindow({
   );
   const [msgOpen, setMsgOpen] = useState(false);
   const [msgText, setMsgText] = useState("");
+  const [filterBarOpen, setFilterBarOpen] = useState(false);
+  const [localFilters, setLocalFilters] = useState<StreamFilterId[]>([]);
+
+  const remoteCompass = useCompassAndSensors(localFilters.includes("em-field"));
+  const remoteWorkerFilters = useStreamFilterWorkers({
+    activeFilters: localFilters,
+    sensitivity: 68,
+    stream,
+    fallbackImgUrl: node.previewJpg,
+    compass: remoteCompass.snapshot,
+  });
+
+  const toggleRemoteFilter = (id: StreamFilterId) => {
+    setLocalFilters((prev) =>
+      prev.includes(id) ? prev.filter((f) => f !== id) : [...prev, id]
+    );
+  };
 
   const dragModeRef = useRef<
     | {
@@ -262,6 +283,21 @@ export function DraggableRemoteVideoWindow({
               <RefreshCw className="w-3 h-3" />
             </button>
           )}
+          <button
+            type="button"
+            onClick={() => setFilterBarOpen((v) => !v)}
+            className={`p-1 cursor-pointer ${
+              localFilters.length > 0
+                ? "text-cyan-300"
+                : filterBarOpen
+                  ? "text-white"
+                  : "text-white/60 hover:text-white"
+            }`}
+            title="Фильтры видеопотока (скрытые объекты, камеры, ЭМ)"
+            aria-label="Фильтры видеопотока"
+          >
+            <Layers className="w-3 h-3" />
+          </button>
           {!isLocalSecondary && onSendMessage && (
             <button
               type="button"
@@ -300,7 +336,36 @@ export function DraggableRemoteVideoWindow({
         </div>
       </div>
 
-      {/* Live Video Stream + Real-Time AR Labels + Spatial Ping tap */}
+      {/* Optional compact per-stream filter selector bar */}
+      {filterBarOpen && (
+        <div className="flex items-center gap-1 px-1.5 py-1 bg-neutral-900 border-b border-white/10 text-[9.5px] font-mono shrink-0">
+          {(
+            [
+              ["hidden-objects", "Объекты"],
+              ["hidden-cameras", "Камеры/ИК"],
+              ["em-field", "ЭМ"],
+            ] as const
+          ).map(([fid, label]) => {
+            const on = localFilters.includes(fid);
+            return (
+              <button
+                key={fid}
+                type="button"
+                onClick={() => toggleRemoteFilter(fid)}
+                className={`px-1.5 py-0.5 border cursor-pointer ${
+                  on
+                    ? "border-cyan-400/70 bg-cyan-500/20 text-cyan-200"
+                    : "border-white/15 text-white/65 hover:text-white"
+                }`}
+              >
+                {label}
+              </button>
+            );
+          })}
+        </div>
+      )}
+
+      {/* Live Video Stream + Real-Time AR Labels + Independent Worker Filter Overlay + Spatial Ping tap */}
       <div
         className="relative flex-1 min-h-0 bg-black overflow-hidden cursor-crosshair group"
         onClick={handleVideoClick}
@@ -313,6 +378,17 @@ export function DraggableRemoteVideoWindow({
           className="w-full h-full object-cover block"
           fallbackDetect={showLabels && node.entities.length === 0}
           onFallbackEntities={setFallbackEntities}
+        />
+        <StreamFilterOverlay
+          activeFilters={localFilters}
+          renderState={remoteWorkerFilters.renderState}
+          layerCanvasesRef={remoteWorkerFilters.layerCanvasesRef}
+          subscribeLayerDraw={remoteWorkerFilters.subscribeLayerDraw}
+          compass={remoteCompass.snapshot}
+          compact={size.w < 260}
+          onRequestOrientationPermission={() =>
+            void remoteCompass.requestOrientationPermission()
+          }
         />
         <RemoteStreamLabelsOverlay
           entities={displayedEntities}

@@ -1,5 +1,6 @@
 import "dotenv/config";
 import http from "http";
+import os from "os";
 import path from "path";
 import express from "express";
 import { WebSocketServer, WebSocket } from "ws";
@@ -32,7 +33,7 @@ function getConfiguredApiKeys(): string[] {
     ...(process.env.GEMINI_API_KEYS || "").split(/[\s,;]+/),
     process.env.GEMINI_API_KEY || "",
   ]
-    .map((k) => k.trim())
+    .map((k) => k.trim().replace(/^["']|["']$/g, ""))
     .filter((k) => k.length >= 10 && k !== "MY_GEMINI_API_KEY");
   return Array.from(new Set(rawList));
 }
@@ -75,12 +76,42 @@ interface IsolatedVisionCacheEntry {
 const sessionContexts = new Map<string, SessionApiContext>();
 const activeLiveSessions = new Map<string, ActiveLiveSessionEntry>();
 const isolatedVisionCache = new Map<string, IsolatedVisionCacheEntry>();
+const globalKeyCooldownUntil = new Map<string, number>();
 let nextKeyCursor = 0;
 
 function sanitizeSessionId(raw: unknown, fallback: string): string {
   if (typeof raw !== "string") return fallback;
   const cleaned = raw.trim().replace(/[^a-zA-Z0-9_.:-]/g, "");
   return cleaned.length >= 4 ? cleaned.slice(0, 72) : fallback;
+}
+
+function pickHealthyKeyIndex(keys: string[], preferredStartIdx: number, excludeKey?: string): number {
+  const now = Date.now();
+  const len = keys.length;
+  for (let offset = 0; offset < len; offset++) {
+    const idx = (preferredStartIdx + offset) % len;
+    const candidate = keys[idx];
+    if (excludeKey && candidate === excludeKey && len > 1) continue;
+    const cooldownUntil = globalKeyCooldownUntil.get(candidate) ?? 0;
+    if (cooldownUntil <= now) return idx;
+  }
+  // All keys are cooled down — pick the one whose cooldown expires soonest (excluding current if possible)
+  let bestIdx = (preferredStartIdx + 1) % len;
+  let bestUntil = Infinity;
+  for (let i = 0; i < len; i++) {
+    if (excludeKey && keys[i] === excludeKey && len > 1) continue;
+    const until = globalKeyCooldownUntil.get(keys[i]) ?? 0;
+    if (until < bestUntil) {
+      bestUntil = until;
+      bestIdx = i;
+    }
+  }
+  return bestIdx;
+}
+
+function getHealthyKeyCount(keys: string[]): number {
+  const now = Date.now();
+  return keys.filter((k) => (globalKeyCooldownUntil.get(k) ?? 0) <= now).length;
 }
 
 function getOrCreateSessionContext(sessionId: string): SessionApiContext | null {
@@ -90,11 +121,18 @@ function getOrCreateSessionContext(sessionId: string): SessionApiContext | null 
   const existing = sessionContexts.get(sessionId);
   if (existing && keys.includes(existing.apiKey)) {
     existing.lastAccessMs = Date.now();
+    // Auto-swap away from a globally cooled key if another healthy key is ready
+    if (
+      keys.length > 1 &&
+      (globalKeyCooldownUntil.get(existing.apiKey) ?? 0) > Date.now()
+    ) {
+      rotateSessionApiKey(existing, 0);
+    }
     return existing;
   }
 
-  const keyIndex = nextKeyCursor % keys.length;
-  nextKeyCursor = (nextKeyCursor + 1) % keys.length;
+  const keyIndex = pickHealthyKeyIndex(keys, nextKeyCursor % keys.length);
+  nextKeyCursor = (keyIndex + 1) % keys.length;
   const apiKey = keys[keyIndex];
   const { ai, liveAi } = createGeminiClients(apiKey);
   const ctx: SessionApiContext = {
@@ -110,11 +148,15 @@ function getOrCreateSessionContext(sessionId: string): SessionApiContext | null 
   return ctx;
 }
 
-function rotateSessionApiKey(ctx: SessionApiContext): boolean {
+function rotateSessionApiKey(ctx: SessionApiContext, cooldownMs = 65_000): boolean {
   const keys = getConfiguredApiKeys();
   if (keys.length <= 1) return false;
-  const nextIndex = (ctx.keyIndex + 1) % keys.length;
+  if (cooldownMs > 0) {
+    globalKeyCooldownUntil.set(ctx.apiKey, Date.now() + Math.max(15_000, cooldownMs));
+  }
+  const nextIndex = pickHealthyKeyIndex(keys, (ctx.keyIndex + 1) % keys.length, ctx.apiKey);
   if (nextIndex === ctx.keyIndex) return false;
+  const prevSlot = ctx.keyIndex + 1;
   const nextKey = keys[nextIndex];
   const { ai, liveAi } = createGeminiClients(nextKey);
   ctx.keyIndex = nextIndex;
@@ -122,6 +164,9 @@ function rotateSessionApiKey(ctx: SessionApiContext): boolean {
   ctx.ai = ai;
   ctx.liveAi = liveAi;
   ctx.visionCooldownUntil.clear();
+  console.warn(
+    `[KeySwap] Session ${ctx.sessionId}: key #${prevSlot} -> #${nextIndex + 1}/${keys.length}`
+  );
   return true;
 }
 
@@ -129,6 +174,9 @@ function rotateSessionApiKey(ctx: SessionApiContext): boolean {
 setInterval(() => {
   const now = Date.now();
   const cutoff = now - 10 * 60_000;
+  for (const [k, until] of globalKeyCooldownUntil.entries()) {
+    if (until <= now) globalKeyCooldownUntil.delete(k);
+  }
   for (const [id, ctx] of sessionContexts.entries()) {
     for (const [model, until] of ctx.visionCooldownUntil.entries()) {
       if (until <= now) {
@@ -364,6 +412,112 @@ const sendDeviceMessageTool: FunctionDeclaration = {
   },
 };
 
+const controlAppSettingsTool: FunctionDeclaration = {
+  name: "control_app_settings",
+  description:
+    "Управляет любыми настройками и панелями приложения Око голосом: смена голоса (мужской/женский или конкретное имя), переключение камеры, разрешение видеораспознания (256/320/512), включение/выключение субтитров, FPS/пинга, прицела, меток объектов, радара камер, голосовых точек, управления взглядом, приветствия, режима Cardboard, полного погружения, сети девайсов, полного экрана, а также открытие/закрытие меню (настройки, память, поиск, сеть, Bluetooth).",
+  parameters: {
+    type: Type.OBJECT,
+    properties: {
+      voiceGender: {
+        type: Type.STRING,
+        enum: ["male", "female"],
+        description: "Быстрое переключение голоса: 'male' (мужской) или 'female' (женский).",
+      },
+      voiceName: {
+        type: Type.STRING,
+        enum: ["Zephyr", "Kore", "Puck", "Charon", "Fenrir", "Orus"],
+        description:
+          "Конкретный голос: мужские Charon (спокойный), Fenrir (глубокий), Orus (деловой), Puck (живой); женские Zephyr (мягкий), Kore (чёткий).",
+      },
+      facingMode: {
+        type: Type.STRING,
+        enum: ["environment", "user", "toggle"],
+        description:
+          "Камера: 'environment' (задняя/основная), 'user' (фронтальная), 'toggle' (переключить на другую).",
+      },
+      visionResolution: {
+        type: Type.NUMBER,
+        description: "Разрешение видеораспознания: 256 (турбо), 320 (быстро) или 512 (чётко).",
+      },
+      showSubtitles: {
+        type: Type.BOOLEAN,
+        description: "Показывать транскрипцию речи (субтитры).",
+      },
+      showMetrics: {
+        type: Type.BOOLEAN,
+        description: "Показывать FPS и пинг/отклик.",
+      },
+      showReticle: {
+        type: Type.BOOLEAN,
+        description: "Показывать прицел по центру.",
+      },
+      showSpatialLabels: {
+        type: Type.BOOLEAN,
+        description: "Показывать метки объектов и описание кадра.",
+      },
+      showRoomPins: {
+        type: Type.BOOLEAN,
+        description: "Показывать голосовые заметки в комнате.",
+      },
+      showEdgeRadar: {
+        type: Type.BOOLEAN,
+        description: "Показывать радар камер за пределами кадра.",
+      },
+      gazeInteract: {
+        type: Type.BOOLEAN,
+        description: "Управление взглядом через прицел.",
+      },
+      autoGreeting: {
+        type: Type.BOOLEAN,
+        description: "Автоматическое голосовое приветствие при запуске.",
+      },
+      cardboardMode: {
+        type: Type.BOOLEAN,
+        description: "Включить или выключить стерео-режим Cardboard.",
+      },
+      immersionMode: {
+        type: Type.BOOLEAN,
+        description: "Включить или выключить полное погружение (скрытие интерфейса).",
+      },
+      meshEnabled: {
+        type: Type.BOOLEAN,
+        description: "Включить или выключить сеть устройств и внешних камер.",
+      },
+      fullscreen: {
+        type: Type.BOOLEAN,
+        description: "Включить или выключить полноэкранный режим.",
+      },
+      filterHiddenObjects: {
+        type: Type.BOOLEAN,
+        description: "Включить или выключить воркер-фильтр поиска скрытых объектов и контуров в тенях.",
+      },
+      filterHiddenCameras: {
+        type: Type.BOOLEAN,
+        description: "Включить или выключить воркер-фильтр поиска скрытых камер, оптики и ИК-диодов.",
+      },
+      filterEmField: {
+        type: Type.BOOLEAN,
+        description: "Включить или выключить воркер-фильтр электромагнитных излучений с компасом и магнитометром.",
+      },
+      clearFilters: {
+        type: Type.BOOLEAN,
+        description: "Если true — выключить все видеофильтры сразу.",
+      },
+      filterSensitivity: {
+        type: Type.NUMBER,
+        description: "Чувствительность видеофильтров от 20 до 100.",
+      },
+      openPanel: {
+        type: Type.STRING,
+        enum: ["none", "optics", "memory", "search", "mesh", "bluetooth"],
+        description:
+          "Открыть панель ('optics' — настройки, 'memory' — память, 'search' — поиск, 'mesh' — сеть устройств, 'bluetooth' — Bluetooth) или 'none' чтобы закрыть все окна.",
+      },
+    },
+  },
+};
+
 function buildSystemInstruction(memorySnapshot: string): string {
   const safeSnapshot =
     typeof memorySnapshot === "string" && memorySnapshot.trim().length > 0
@@ -376,7 +530,8 @@ function buildSystemInstruction(memorySnapshot: string): string {
     "Ты видишь живой видеопоток с основной камеры пользователя (верхняя часть кадра), а если снизу кадра есть тёмная полоса с подписями «ВНЕШ: ...» — это живые видеопотоки в реальном времени с других подключённых устройств и камер (позади, сбоку, в соседних комнатах)!",
     "Также в текстовом контексте ниже поступает телеметрия внешних камер. Используй и живые кадры «ВНЕШ: ...», и телеметрию, чтобы предупреждать о событиях даже за пределами видимости; при детальном вопросе про другую камеру можешь вызвать inspect_external_cameras.",
     "Если в кадре или на внешней камере есть человек, объект, текст, ценник, схема или важная деталь — точно описывай и подсказывай направление (спереди, справа, слева, сзади) без задержек.",
-    "У тебя есть инструменты долговременной памяти (remember_person, remember_fact, recall_memories, forget_memory), просмотра внешних камер (inspect_external_cameras), голосовой/удалённой настройки оптики Cardboard (adjust_cardboard_optics) и отправки голосовых сообщений на другие устройства (send_device_message).",
+    "У тебя есть инструменты долговременной памяти (remember_person, remember_fact, recall_memories, forget_memory), просмотра внешних камер (inspect_external_cameras), голосовой/удалённой настройки оптики Cardboard (adjust_cardboard_optics), управления любыми настройками и панелями приложения (control_app_settings) и отправки голосовых сообщений на другие устройства (send_device_message).",
+    "Когда пользователь просит изменить любую настройку приложения («включи мужской голос», «переключи на женский», «поставь голос Fenrir», «включи/выключи субтитры», «скрой пинг/FPS», «переключи камеру», «убери метки», «поставь разрешение 512», «включи полный экран», «включи фильтр скрытых камер / скрытых объектов / ЭМ излучений», «выключи фильтры», «открой настройки / память / поиск / блютуз», «закрой окно») — сразу вызывай control_app_settings и кратко подтверждай вслух.",
     "Когда пользователь просит передать сообщение или сказать что-нибудь на другом устройстве («передай айфону...», «скажи на втором телефоне...», «передай всем...») — сразу вызывай send_device_message с коротким понятным текстом для того устройства и кратко подтверждай отправку.",
     "Когда пользователь просит раздвинуть или сблизить глаза, настроить расстояние между глазами/линзами, усилить или ослабить эффект погружения, включить или выключить Cardboard (на этом телефоне или удалённо на другом девайсе) — сразу вызывай adjust_cardboard_optics и кратко подтверждай вслух.",
     "Когда пользователь просит запомнить человека, представляется, называет имя собеседника или сообщает важную деталь/где лежат вещи — сразу вызывай remember_person или remember_fact, кратко подтверждая вслух. Когда видишь человека и он похож на кого-то по приметам из памяти — сразу назови его имя и короткую деталь.",
@@ -394,7 +549,7 @@ function sendJson(ws: WebSocket, payload: Record<string, unknown>) {
   }
 }
 
-const ALLOWED_VOICES = new Set(["Zephyr", "Puck", "Charon", "Kore", "Fenrir"]);
+const ALLOWED_VOICES = new Set(["Zephyr", "Puck", "Charon", "Kore", "Fenrir", "Orus"]);
 
 async function startServer() {
   const app = express();
@@ -402,7 +557,12 @@ async function startServer() {
 
   app.get("/api/health", (_req, res) => {
     const keys = getConfiguredApiKeys();
-    res.json({ ok: true, hasKey: keys.length > 0, keyPoolSize: keys.length });
+    res.json({
+      ok: true,
+      hasKey: keys.length > 0,
+      keyPoolSize: keys.length,
+      healthyKeyCount: getHealthyKeyCount(keys),
+    });
   });
 
   app.get("/api/ping", (_req, res) => {
@@ -419,7 +579,7 @@ async function startServer() {
       return;
     }
     const data = typeof req.body?.data === "string" ? req.body.data.trim() : "";
-    if (!data || data.length > 150_000) {
+    if (!data || data.length > 260_000) {
       res.status(400).json({ ok: false, forwarded: false });
       return;
     }
@@ -437,6 +597,7 @@ async function startServer() {
   });
 
   const VISION_MODELS = [
+    "gemini-helium",
     "gemini-3.5-flash-lite",
   ] as const;
 
@@ -731,54 +892,62 @@ async function startServer() {
       > | null = null;
       let lastErr: unknown = null;
 
+      const keyCount = Math.max(1, getConfiguredApiKeys().length);
       for (const model of modelsToTry) {
         if (clientAborted) return;
-        try {
-          interaction = await sessionCtx.ai.interactions.create({
-            model,
-            store: false,
-            system_instruction:
-              "Ты быстрый пространственный детектор, 3D-детектор лиц, поз скелета и плоскостей для AR-очков. Кратко опиши сцену на русском (до 10 слов). Выдели до 15 УНИКАЛЬНЫХ неперекрывающихся зон в objects (СТРОГО одна метка на один физический объект, без дубликатов! Приоритет: люди kind='person', активные действия kind='action', ключевые объекты kind='object') с рамкой 0..1000, глубиной depth (0=далеко, 100=вплотную), дистанцией distance, действием action, а также плоскостью поверхности: plane ('wall'|'floor'|'table'|'ceiling'|'front'|'angled'), tiltX (-60..60°, пол/стол +45..+58, потолок -45..-58, стена 0), tiltY (-60..60°), roll (-35..35°). Для каждого человека (kind='person') верни видимые суставы скелета pose ({p, x, y} в 0..1000; p: nose, le, re, ls, rs, lel, rel, lw, rw, lh, rh, lk, rk, la, ra). Отдельно в faces верни до 4 видимых лиц с ТОЧНОЙ рамкой овала лица (без макушки волос и шеи!), выражением expression, глубиной depth (0..100), углами поворота головы yaw (-60..60°, влево/вправо), pitch (-45..45°, вверх/вниз), roll (-45..45°), и МАКСИМАЛЬНО ТОЧНЫМИ точками лица lm ({p, x, y} в 0..1000; le=левый зрачок на кадре, re=правый зрачок на кадре, nose=кончик носа, ml=левый угол рта, mr=правый угол рта, chin=центр подбородка)." +
-              peopleHint,
-            input: [
-              {
-                type: "image",
-                mime_type: "image/jpeg",
-                data: image,
-              },
-              {
+        for (let keyAttempt = 0; keyAttempt < keyCount; keyAttempt++) {
+          if (clientAborted) return;
+          try {
+            interaction = await sessionCtx.ai.interactions.create({
+              model,
+              store: false,
+              system_instruction:
+                "Ты быстрый пространственный детектор, 3D-детектор лиц, поз скелета и плоскостей для AR-очков. Кратко опиши сцену на русском (до 10 слов). Выдели до 15 УНИКАЛЬНЫХ неперекрывающихся зон в objects (СТРОГО одна метка на один физический объект, без дубликатов! Приоритет: люди kind='person', активные действия kind='action', ключевые объекты kind='object') с рамкой 0..1000, глубиной depth (0=далеко, 100=вплотную), дистанцией distance, действием action, а также плоскостью поверхности: plane ('wall'|'floor'|'table'|'ceiling'|'front'|'angled'), tiltX (-60..60°, пол/стол +45..+58, потолок -45..-58, стена 0), tiltY (-60..60°), roll (-35..35°). Для каждого человека (kind='person') верни видимые суставы скелета pose ({p, x, y} в 0..1000; p: nose, le, re, ls, rs, lel, rel, lw, rw, lh, rh, lk, rk, la, ra). Отдельно в faces верни до 4 видимых лиц с ТОЧНОЙ рамкой овала лица (без макушки волос и шеи!), выражением expression, глубиной depth (0..100), углами поворота головы yaw (-60..60°, влево/вправо), pitch (-45..45°, вверх/вниз), roll (-45..45°), и МАКСИМАЛЬНО ТОЧНЫМИ точками лица lm ({p, x, y} в 0..1000; le=левый зрачок на кадре, re=правый зрачок на кадре, nose=кончик носа, ml=левый угол рта, mr=правый угол рта, chin=центр подбородка)." +
+                peopleHint,
+              input: [
+                {
+                  type: "image",
+                  mime_type: "image/jpeg",
+                  data: image,
+                },
+                {
+                  type: "text",
+                  text: "Верни scene, objects (с plane, tiltX, tiltY, roll и pose для людей) и faces (точная рамка лица, expression, depth, yaw, pitch, roll, точные lm: le/re/nose/ml/mr/chin, и matchedName если совпал с известным человеком). Координаты 0..1000.",
+                },
+              ],
+              response_format: {
                 type: "text",
-                text: "Верни scene, objects (с plane, tiltX, tiltY, roll и pose для людей) и faces (точная рамка лица, expression, depth, yaw, pitch, roll, точные lm: le/re/nose/ml/mr/chin, и matchedName если совпал с известным человеком). Координаты 0..1000.",
+                mime_type: "application/json",
+                schema: visionSchema,
               },
-            ],
-            response_format: {
-              type: "text",
-              mime_type: "application/json",
-              schema: visionSchema,
-            },
-          });
-          sessionCtx.visionCooldownUntil.delete(model);
-          break;
-        } catch (err) {
-          lastErr = err;
-          if (isRateLimitError(err)) {
-            const retryAfterMs = parseRetryAfterMs(err);
-            sessionCtx.visionCooldownUntil.set(model, Date.now() + retryAfterMs);
-            console.warn(
-              `Session ${sessionCtx.sessionId} model ${model} rate-limited; cooldown ${Math.round(retryAfterMs / 1000)}s`
-            );
-            continue;
+            });
+            sessionCtx.visionCooldownUntil.delete(model);
+            break;
+          } catch (err) {
+            lastErr = err;
+            if (isRateLimitError(err)) {
+              const retryAfterMs = parseRetryAfterMs(err);
+              if (rotateSessionApiKey(sessionCtx, retryAfterMs)) {
+                continue;
+              }
+              sessionCtx.visionCooldownUntil.set(model, Date.now() + retryAfterMs);
+              console.warn(
+                `Session ${sessionCtx.sessionId} model ${model} rate-limited; cooldown ${Math.round(retryAfterMs / 1000)}s`
+              );
+              break;
+            }
+            const errStatus =
+              typeof err === "object" && err !== null && "status" in err
+                ? (err as { status?: number }).status
+                : undefined;
+            if (errStatus !== 400 && errStatus !== 401 && errStatus !== 403) {
+              sessionCtx.visionCooldownUntil.set(model, Date.now() + 20_000);
+              break;
+            }
+            throw err;
           }
-          const errStatus =
-            typeof err === "object" && err !== null && "status" in err
-              ? (err as { status?: number }).status
-              : undefined;
-          if (errStatus !== 400 && errStatus !== 401 && errStatus !== 403) {
-            sessionCtx.visionCooldownUntil.set(model, Date.now() + 20_000);
-            continue;
-          }
-          throw err;
         }
+        if (interaction) break;
       }
 
       if (clientAborted) return;
@@ -1115,7 +1284,7 @@ async function startServer() {
       if (scene) {
         const prevVision = isolatedVisionCache.get(sessionId);
         isolatedVisionCache.set(sessionId, {
-          data: prevVision?.data ?? "",
+          data: prevVision?.data || image,
           updatedAtMs: Date.now(),
           sceneSummary: scene,
         });
@@ -1146,6 +1315,485 @@ async function startServer() {
       console.error("Vision detect error:", msg);
       res.status(502).json({ error: msg });
     }
+  });
+
+  // On-demand visual search over a crisp frame snapshot: OCR text extraction + saved-memory face matching.
+  // Completely isolated from the Live audio WebSocket cache.
+  app.post("/api/search/frame", async (req, res) => {
+    const image =
+      typeof req.body?.image === "string" ? req.body.image.trim() : "";
+    if (!image || image.length > 1_200_000) {
+      res.status(400).json({ error: "Некорректный кадр для поиска." });
+      return;
+    }
+
+    const modeRaw = typeof req.body?.mode === "string" ? req.body.mode : "all";
+    const mode: "all" | "text" | "faces" =
+      modeRaw === "text" || modeRaw === "faces" ? modeRaw : "all";
+    const userQuery =
+      typeof req.body?.query === "string"
+        ? req.body.query.trim().slice(0, 160)
+        : "";
+
+    const sessionId = sanitizeSessionId(
+      req.header("x-oko-session") ?? req.body?.sessionId,
+      `http_${req.ip || "anon"}`
+    );
+    const sessionCtx = getOrCreateSessionContext(sessionId);
+    if (!sessionCtx) {
+      res.status(503).json({ error: "GEMINI_API_KEY не настроен на сервере." });
+      return;
+    }
+
+    const rawPeople = Array.isArray(req.body?.people) ? req.body.people : [];
+    const rosterLines = rawPeople
+      .slice(0, 25)
+      .map((item: unknown) => {
+        if (!item || typeof item !== "object") return "";
+        const rec = item as Record<string, unknown>;
+        const name =
+          typeof rec.name === "string" ? rec.name.trim().slice(0, 48) : "";
+        if (!name) return "";
+        const role =
+          typeof rec.role === "string" ? rec.role.trim().slice(0, 40) : "";
+        const appearance =
+          typeof rec.appearance === "string"
+            ? rec.appearance.trim().slice(0, 120)
+            : "";
+        const notes =
+          typeof rec.notes === "string" ? rec.notes.trim().slice(0, 100) : "";
+        return [
+          name,
+          role && `(${role})`,
+          appearance && `приметы: ${appearance}`,
+          notes && `заметки: ${notes}`,
+        ]
+          .filter(Boolean)
+          .join(" — ");
+      })
+      .filter((s: string) => s.length > 0);
+
+    const peopleHint =
+      rosterLines.length > 0
+        ? `\nСохранённые люди в памяти пользователя (сопоставляй лица/внешность ТОЛЬКО с этим списком; если уверен — заполни matchedName и matchConfidence 0..100):\n${rosterLines.join("\n")}`
+        : "\nСписок сохранённых людей пуст.";
+
+    const searchSchema = {
+      type: "object",
+      properties: {
+        summary: {
+          type: "string",
+          description:
+            "Короткий полезный итог сканирования на русском (1–2 предложения).",
+        },
+        texts: {
+          type: "array",
+          description: "Все чётко различимые тексты/надписи в кадре (до 15).",
+          items: {
+            type: "object",
+            properties: {
+              text: { type: "string" },
+              category: {
+                type: "string",
+                enum: ["sign", "label", "document", "product", "name", "other"],
+              },
+              context: {
+                type: "string",
+                description: "Короткое пояснение: что это за надпись (до 8 слов).",
+              },
+              searchQuery: {
+                type: "string",
+                description: "Готовый запрос для поиска информации об этом тексте.",
+              },
+            },
+            required: ["text", "category"],
+          },
+        },
+        faces: {
+          type: "array",
+          description: "Видимые лица/люди в кадре (до 6).",
+          items: {
+            type: "object",
+            properties: {
+              label: {
+                type: "string",
+                description: "Краткое обозначение (например: «Мужчина в очках»).",
+              },
+              appearance: {
+                type: "string",
+                description:
+                  "Нейтральное описание видимых примет: очки, борода, причёска, одежда.",
+              },
+              expression: {
+                type: "string",
+                description: "Выражение лица (1–2 слова) или пусто.",
+              },
+              matchedName: {
+                type: "string",
+                description:
+                  "Точное имя из памяти пользователя, если есть совпадение, иначе пусто.",
+              },
+              matchConfidence: {
+                type: "number",
+                description: "Уверенность совпадения 0..100.",
+              },
+              nametagOrHint: {
+                type: "string",
+                description:
+                  "Если на бейдже/экране рядом есть видимое имя или текст — укажи его, иначе пусто.",
+              },
+            },
+            required: ["label", "appearance"],
+          },
+        },
+        suggestedQueries: {
+          type: "array",
+          description: "До 4 коротких запросов для поиска информации по этому кадру.",
+          items: { type: "string" },
+        },
+      },
+      required: ["summary", "texts", "faces", "suggestedQueries"],
+    };
+
+    const modeInstruction =
+      mode === "text"
+        ? "Режим OCR: максимально точно извлеки все видимые тексты, вывески, этикетки, названия книг/товаров, бейджи, URL, номера и надписи с экрана. Массив faces оставь пустым."
+        : mode === "faces"
+          ? "Режим поиска по лицам: опиши всех видимых людей/лица (причёска, очки, борода, одежда, выражение, бейджи) и сопоставь их ТОЛЬКО со списком сохранённых людей в памяти. НЕ угадывай реальные имена незнакомых частных лиц из интернета. Массив texts оставь пустым, кроме бейджей/имён."
+          : "Просканируй кадр на распознаваемый текст (вывески, этикетки, документы, экраны, товары, бейджи) И на видимые лица/людей (опиши приметы и сопоставь ТОЛЬКО с сохранённой памятью пользователя, не выдумывай личности незнакомцев).";
+
+    const modelsToTry = ["gemini-helium", "gemini-3.5-flash-lite"];
+    const keyCount = Math.max(1, getConfiguredApiKeys().length);
+    let lastErr: unknown = null;
+
+    for (const model of modelsToTry) {
+      for (let keyAttempt = 0; keyAttempt < keyCount; keyAttempt++) {
+        try {
+          const interaction = await sessionCtx.ai.interactions.create({
+            model,
+            store: false,
+            system_instruction:
+              "Ты точный модуль визуального поиска и OCR для AR-помощника. Отвечай строго на русском (оригинальный текст надписей сохраняй как на кадре). " +
+              modeInstruction +
+              peopleHint,
+            input: [
+              {
+                type: "image",
+                mime_type: "image/jpeg",
+                data: image,
+              },
+              {
+                type: "text",
+                text: userQuery
+                  ? `Уточнение пользователя: «${userQuery}». Проанализируй кадр и верни summary, texts, faces и suggestedQueries.`
+                  : "Проанализируй кадр и верни summary, texts, faces и suggestedQueries.",
+              },
+            ],
+            response_format: {
+              type: "text",
+              mime_type: "application/json",
+              schema: searchSchema,
+            },
+          });
+
+          const rawText = interaction.output_text?.trim() || "";
+          if (!rawText) {
+            res.json({ summary: "В кадре не найдено данных для поиска.", texts: [], faces: [], suggestedQueries: [] });
+            return;
+          }
+          const parsed = JSON.parse(rawText) as {
+            summary?: unknown;
+            texts?: unknown;
+            faces?: unknown;
+            suggestedQueries?: unknown;
+          };
+
+          const VALID_CATS = new Set(["sign", "label", "document", "product", "name", "other"]);
+          const texts = Array.isArray(parsed.texts)
+            ? parsed.texts
+                .slice(0, 15)
+                .map((item) => {
+                  if (!item || typeof item !== "object") return null;
+                  const r = item as Record<string, unknown>;
+                  const text = typeof r.text === "string" ? r.text.trim().slice(0, 220) : "";
+                  if (!text) return null;
+                  const cat = typeof r.category === "string" && VALID_CATS.has(r.category) ? r.category : "other";
+                  return {
+                    text,
+                    category: cat,
+                    context: typeof r.context === "string" ? r.context.trim().slice(0, 90) : "",
+                    searchQuery:
+                      typeof r.searchQuery === "string" && r.searchQuery.trim()
+                        ? r.searchQuery.trim().slice(0, 120)
+                        : text.slice(0, 120),
+                  };
+                })
+                .filter(Boolean)
+            : [];
+
+          const faces = Array.isArray(parsed.faces)
+            ? parsed.faces
+                .slice(0, 6)
+                .map((item) => {
+                  if (!item || typeof item !== "object") return null;
+                  const r = item as Record<string, unknown>;
+                  const label = typeof r.label === "string" ? r.label.trim().slice(0, 60) : "";
+                  if (!label) return null;
+                  const conf =
+                    typeof r.matchConfidence === "number" && Number.isFinite(r.matchConfidence)
+                      ? Math.max(0, Math.min(100, Math.round(r.matchConfidence)))
+                      : 0;
+                  return {
+                    label,
+                    appearance: typeof r.appearance === "string" ? r.appearance.trim().slice(0, 180) : "",
+                    expression: typeof r.expression === "string" ? r.expression.trim().slice(0, 40) : "",
+                    matchedName: typeof r.matchedName === "string" ? r.matchedName.trim().slice(0, 60) : "",
+                    matchConfidence: conf,
+                    nametagOrHint: typeof r.nametagOrHint === "string" ? r.nametagOrHint.trim().slice(0, 80) : "",
+                  };
+                })
+                .filter(Boolean)
+            : [];
+
+          const suggestedQueries = Array.isArray(parsed.suggestedQueries)
+            ? parsed.suggestedQueries
+                .filter((q): q is string => typeof q === "string" && q.trim().length > 0)
+                .map((q) => q.trim().slice(0, 100))
+                .slice(0, 4)
+            : [];
+
+          res.json({
+            summary: typeof parsed.summary === "string" ? parsed.summary.trim().slice(0, 320) : "",
+            texts,
+            faces,
+            suggestedQueries,
+          });
+          return;
+        } catch (err) {
+          lastErr = err;
+          if (isRateLimitError(err)) {
+            if (rotateSessionApiKey(sessionCtx, parseRetryAfterMs(err))) {
+              continue;
+            }
+            break;
+          }
+          const status =
+            typeof err === "object" && err !== null && "status" in err
+              ? (err as { status?: number }).status
+              : undefined;
+          if (status === 400 || status === 401 || status === 403) break;
+          break;
+        }
+      }
+    }
+
+    const msg =
+      lastErr instanceof Error ? lastErr.message : "Не удалось выполнить поиск по кадру.";
+    if (isRateLimitError(lastErr)) {
+      res.status(429).json({ error: "Превышен лимит запросов. Повторите чуть позже." });
+      return;
+    }
+    console.error("Frame search error:", msg);
+    res.status(502).json({ error: msg });
+  });
+
+  // Grounded Google Search endpoint for recognized texts, products, signs, or public references.
+  app.post("/api/search/web", async (req, res) => {
+    const query =
+      typeof req.body?.query === "string" ? req.body.query.trim().slice(0, 220) : "";
+    const context =
+      typeof req.body?.context === "string" ? req.body.context.trim().slice(0, 240) : "";
+    if (!query) {
+      res.status(400).json({ error: "Укажите запрос для поиска." });
+      return;
+    }
+
+    const sessionId = sanitizeSessionId(
+      req.header("x-oko-session") ?? req.body?.sessionId,
+      `http_${req.ip || "anon"}`
+    );
+    const sessionCtx = getOrCreateSessionContext(sessionId);
+    if (!sessionCtx) {
+      res.status(503).json({ error: "GEMINI_API_KEY не настроен на сервере." });
+      return;
+    }
+
+    const extractSources = (interaction: unknown): Array<{ title: string; url: string }> => {
+      const seen = new Set<string>();
+      const out: Array<{ title: string; url: string }> = [];
+      const add = (url: unknown, title?: unknown) => {
+        if (typeof url !== "string" || !/^https?:\/\//i.test(url)) return;
+        if (seen.has(url)) return;
+        seen.add(url);
+        out.push({
+          url,
+          title: typeof title === "string" && title.trim() ? title.trim().slice(0, 90) : url.replace(/^https?:\/\//i, "").slice(0, 60),
+        });
+      };
+
+      const visit = (node: unknown) => {
+        if (!node || typeof node !== "object" || out.length >= 6) return;
+        if (Array.isArray(node)) {
+          for (const item of node) visit(item);
+          return;
+        }
+        const rec = node as Record<string, unknown>;
+        if (rec.url) add(rec.url, rec.title);
+        if (rec.uri) add(rec.uri, rec.title);
+        if (rec.web && typeof rec.web === "object") {
+          const web = rec.web as Record<string, unknown>;
+          add(web.uri ?? web.url, web.title);
+        }
+        for (const val of Object.values(rec)) {
+          if (val && typeof val === "object") visit(val);
+        }
+      };
+
+      visit((interaction as Record<string, unknown>)?.steps);
+      visit((interaction as Record<string, unknown>)?.grounding_metadata);
+      return out;
+    };
+
+    const maxAttempts = Math.max(1, getConfiguredApiKeys().length);
+    let lastWebErr: unknown = null;
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      try {
+        const interaction = await sessionCtx.ai.interactions.create({
+          model: "gemini-helium",
+          store: false,
+          system_instruction:
+            "Ты справочный поиск для AR-помощника. Кратко и по делу ответь на русском (3–5 предложений, без лишней воды), опираясь на актуальные факты из поиска.",
+          input: context
+            ? `Найди информацию по запросу: «${query}».\nКонтекст из кадра: ${context}`
+            : `Найди информацию по запросу: «${query}».`,
+          tools: [{ type: "google_search" }],
+        });
+
+        const answer = interaction.output_text?.trim() || "По этому запросу ничего не найдено.";
+        const sources = extractSources(interaction);
+        res.json({ query, answer, sources });
+        return;
+      } catch (err) {
+        lastWebErr = err;
+        if (isRateLimitError(err) && rotateSessionApiKey(sessionCtx, parseRetryAfterMs(err))) {
+          continue;
+        }
+        break;
+      }
+    }
+
+    const msg =
+      lastWebErr instanceof Error ? lastWebErr.message : "Не удалось выполнить поиск в сети.";
+    if (isRateLimitError(lastWebErr)) {
+      res.status(429).json({ error: "Превышен лимит запросов на всех доступных ключах. Повторите чуть позже." });
+      return;
+    }
+    console.error("Web search error:", msg);
+    res.status(502).json({ error: msg });
+  });
+
+  // Server-authoritative multi-device & multi-camera mesh relay
+  interface ServerMeshEntity {
+    label: string;
+    kind: "person" | "action" | "object";
+    distance?: string;
+    action?: string;
+    matchedName?: string;
+    cx?: number;
+    cy?: number;
+    w?: number;
+    h?: number;
+  }
+
+  interface ServerMeshPeer {
+    ws: WebSocket;
+    nodeId: string;
+    roomId: string;
+    name: string;
+    role: "viewer" | "sensor";
+    bearingDeg: number;
+    scene: string;
+    entities: ServerMeshEntity[];
+    facesCount: number;
+    batteryPct: number | null;
+    charging: boolean | null;
+    hasSecondaryCam: boolean;
+    previewJpg?: string;
+    updatedAtMs: number;
+  }
+
+  const meshRooms = new Map<string, Map<string, ServerMeshPeer>>();
+  const MAX_PEERS_PER_ROOM = 32;
+
+  // Automatic discovery endpoint for active network streams, mesh rooms, and local LAN interfaces
+  app.get("/api/mesh/discover", (_req, res) => {
+    const now = Date.now();
+    const rooms: Array<{
+      roomId: string;
+      peerCount: number;
+      cameraCount: number;
+      hasVideo: boolean;
+      peersPreview: Array<{ name: string; role: string; scene: string; hasSecondaryCam: boolean }>;
+      updatedAtMs: number;
+    }> = [];
+
+    for (const [roomId, room] of meshRooms.entries()) {
+      if (room.size === 0) continue;
+      let latest = 0;
+      let hasVideo = false;
+      let cameraCount = 0;
+      const peersPreview: Array<{
+        name: string;
+        role: string;
+        scene: string;
+        hasSecondaryCam: boolean;
+      }> = [];
+      for (const peer of room.values()) {
+        if (peer.updatedAtMs > latest) latest = peer.updatedAtMs;
+        if (peer.previewJpg) hasVideo = true;
+        cameraCount += peer.hasSecondaryCam ? 2 : 1;
+        if (peersPreview.length < 4) {
+          peersPreview.push({
+            name: peer.name,
+            role: peer.role,
+            scene: peer.scene.slice(0, 80),
+            hasSecondaryCam: peer.hasSecondaryCam,
+          });
+        }
+      }
+      rooms.push({
+        roomId,
+        peerCount: room.size,
+        cameraCount,
+        hasVideo,
+        peersPreview,
+        updatedAtMs: latest || now,
+      });
+    }
+
+    rooms.sort((a, b) => b.updatedAtMs - a.updatedAtMs);
+
+    const lanAddresses: string[] = [];
+    try {
+      const ifaces = os.networkInterfaces();
+      for (const list of Object.values(ifaces)) {
+        if (!list) continue;
+        for (const info of list) {
+          if (info.family === "IPv4" && !info.internal && info.address) {
+            lanAddresses.push(info.address);
+          }
+        }
+      }
+    } catch {
+      // ignore network interface read errors in restricted containers
+    }
+
+    res.setHeader("Cache-Control", "no-store");
+    res.json({
+      rooms: rooms.slice(0, 20),
+      lanAddresses: Array.from(new Set(lanAddresses)).slice(0, 6),
+      serverTimeMs: now,
+    });
   });
 
   if (!isProduction) {
@@ -1186,38 +1834,7 @@ async function startServer() {
     }
   });
 
-  // Server-authoritative multi-device & multi-camera mesh relay
-  interface ServerMeshEntity {
-    label: string;
-    kind: "person" | "action" | "object";
-    distance?: string;
-    action?: string;
-    matchedName?: string;
-    cx?: number;
-    cy?: number;
-    w?: number;
-    h?: number;
-  }
 
-  interface ServerMeshPeer {
-    ws: WebSocket;
-    nodeId: string;
-    roomId: string;
-    name: string;
-    role: "viewer" | "sensor";
-    bearingDeg: number;
-    scene: string;
-    entities: ServerMeshEntity[];
-    facesCount: number;
-    batteryPct: number | null;
-    charging: boolean | null;
-    hasSecondaryCam: boolean;
-    previewJpg?: string;
-    updatedAtMs: number;
-  }
-
-  const meshRooms = new Map<string, Map<string, ServerMeshPeer>>();
-  const MAX_PEERS_PER_ROOM = 32;
 
   const sanitizeMeshId = (val: unknown, fallback: string, upper = false): string => {
     if (typeof val !== "string") return fallback;
@@ -1814,8 +2431,8 @@ async function startServer() {
         ? `${baseInstruction}\n\nКонтекст разговора до переподключения (продолжай без повторного приветствия):\n${resumeContext}`
         : baseInstruction;
 
-      try {
-        const session = await sessionCtx.liveAi.live.connect({
+      const connectWithCurrentKey = () =>
+        sessionCtx.liveAi.live.connect({
           model: "gemini-4-live",
           config: {
             responseModalities: [Modality.AUDIO],
@@ -1852,6 +2469,7 @@ async function startServer() {
                   inspectMainCameraTool,
                   inspectExternalCamerasTool,
                   adjustCardboardOpticsTool,
+                  controlAppSettingsTool,
                   sendDeviceMessageTool,
                 ],
               },
@@ -1948,33 +2566,46 @@ async function startServer() {
                       name?: string;
                       response: Record<string, unknown>;
                     }> = [];
+                    const maxCameraKeys = Math.max(1, getConfiguredApiKeys().length);
                     for (const call of cameraCalls) {
                       const question =
                         typeof call.args?.question === "string" && call.args.question.trim()
                           ? call.args.question.trim()
                           : "Кратко опиши, что сейчас видно на камере (1–2 коротких предложения на русском).";
                       if (cached?.data && Date.now() - cached.updatedAtMs < 30_000) {
-                        try {
-                          const inter = await sessionCtx.ai.interactions.create({
-                            model: "gemini-3.5-flash-lite",
-                            store: false,
-                            input: [
-                              { type: "image", mime_type: "image/jpeg", data: cached.data },
-                              { type: "text", text: question },
-                            ],
-                          });
-                          const desc =
-                            inter.output_text?.trim() ||
-                            cached.sceneSummary ||
-                            "Кадр получен, но явных деталей не разобрать.";
+                        let described = "";
+                        for (let attempt = 0; attempt < maxCameraKeys; attempt++) {
+                          try {
+                            const inter = await sessionCtx.ai.interactions.create({
+                              model: "gemini-3.5-flash-lite",
+                              store: false,
+                              input: [
+                                { type: "image", mime_type: "image/jpeg", data: cached.data },
+                                { type: "text", text: question },
+                              ],
+                            });
+                            described =
+                              inter.output_text?.trim() ||
+                              cached.sceneSummary ||
+                              "Кадр получен, но явных деталей не разобрать.";
+                            break;
+                          } catch (camErr) {
+                            if (
+                              isRateLimitError(camErr) &&
+                              rotateSessionApiKey(sessionCtx, parseRetryAfterMs(camErr))
+                            ) {
+                              continue;
+                            }
+                            break;
+                          }
+                        }
+                        if (described) {
                           responses.push({
                             id: call.id,
                             name: call.name,
-                            response: { ok: true, description: desc },
+                            response: { ok: true, description: described },
                           });
                           continue;
-                        } catch {
-                          // fall back to cached sceneSummary below
                         }
                       }
                       responses.push({
@@ -2013,6 +2644,18 @@ async function startServer() {
             onerror: (err: unknown) => {
               const msg =
                 err instanceof Error ? err.message : "Ошибка соединения с Gemini Live.";
+              if (
+                isRateLimitError(err) &&
+                rotateSessionApiKey(sessionCtx, parseRetryAfterMs(err))
+              ) {
+                sendJson(clientWs, {
+                  type: "key_swapped_reconnect",
+                  keySlot: sessionCtx.keyIndex + 1,
+                  totalKeys: getConfiguredApiKeys().length,
+                });
+                closeSession();
+                return;
+              }
               sendJson(clientWs, { type: "error", message: msg });
             },
             onclose: (event: unknown) => {
@@ -2024,11 +2667,46 @@ async function startServer() {
                 typeof (event as { reason?: unknown }).reason === "string"
                   ? (event as { reason: string }).reason
                   : "";
+              if (
+                /429|quota|limit|resource_exhausted|capacity|billing/i.test(reason) &&
+                rotateSessionApiKey(sessionCtx, 65_000)
+              ) {
+                sendJson(clientWs, {
+                  type: "key_swapped_reconnect",
+                  keySlot: sessionCtx.keyIndex + 1,
+                  totalKeys: getConfiguredApiKeys().length,
+                });
+                closeSession();
+                return;
+              }
               sendJson(clientWs, { type: "closed", reason });
               closeSession();
             },
           },
         });
+
+      try {
+        const keyTotal = Math.max(1, getConfiguredApiKeys().length);
+        let session: Awaited<LiveConnectReturn> | null = null;
+        let lastConnectErr: unknown = null;
+        for (let attempt = 0; attempt < keyTotal; attempt++) {
+          try {
+            session = await connectWithCurrentKey();
+            break;
+          } catch (connErr) {
+            lastConnectErr = connErr;
+            if (
+              isRateLimitError(connErr) &&
+              rotateSessionApiKey(sessionCtx, parseRetryAfterMs(connErr))
+            ) {
+              continue;
+            }
+            throw connErr;
+          }
+        }
+        if (!session) {
+          throw lastConnectErr ?? new Error("Не удалось подключиться к лайв-модели Gemini.");
+        }
 
         if (isClosing) {
           session.close();

@@ -15,7 +15,11 @@ import {
   X,
   Zap,
 } from "lucide-react";
-import { describeRelativeDirection } from "../hooks/useMultiDeviceMesh";
+import {
+  describeRelativeDirection,
+  type DiscoveredMeshRoom,
+} from "../hooks/useMultiDeviceMesh";
+import type { EnvironmentSnapshot } from "../hooks/useEnvironmentDiscovery";
 import type {
   AssistantSettings,
   CameraDeviceOption,
@@ -39,6 +43,12 @@ interface MeshHubDrawerProps {
   effectiveViewerBearingDeg: number;
   fusedContextSummary: string;
   pipNodeId: string | null;
+  discoveredRooms?: DiscoveredMeshRoom[];
+  lanAddresses?: string[];
+  isDiscoveringStreams?: boolean;
+  environmentSnapshot?: EnvironmentSnapshot;
+  onDiscoverStreams?: () => void;
+  onRequestGeolocation?: () => void;
   onSelectPipNode: (nodeId: string | null) => void;
   onChange: (patch: Partial<AssistantSettings>) => void;
   onSendRemoteOptics: (targetNodeId: string | "all", patch: RemoteOpticsPatch) => void;
@@ -80,6 +90,12 @@ export function MeshHubDrawer({
   effectiveViewerBearingDeg,
   fusedContextSummary,
   pipNodeId,
+  discoveredRooms = [],
+  lanAddresses = [],
+  isDiscoveringStreams = false,
+  environmentSnapshot,
+  onDiscoverStreams,
+  onRequestGeolocation,
   onSelectPipNode,
   onChange,
   onSendRemoteOptics,
@@ -375,6 +391,144 @@ export function MeshHubDrawer({
         {meshError && (
           <p className="text-[11px] text-rose-300 leading-snug">{meshError}</p>
         )}
+
+        {/* Automatic network stream & environment discovery */}
+        <div className="flex flex-col gap-2.5 pt-2.5 border-t border-white/10 text-xs">
+          <div className="flex items-center justify-between text-[11px] text-white/75">
+            <span className="font-medium">Автопоиск потоков сети и окружения</span>
+            {onDiscoverStreams && (
+              <button
+                type="button"
+                onClick={onDiscoverStreams}
+                disabled={isDiscoveringStreams}
+                className="inline-flex items-center gap-1 text-[10px] font-mono text-white/75 hover:text-white border border-white/15 px-2 py-0.5 cursor-pointer disabled:opacity-50"
+              >
+                <RefreshCw
+                  className={`w-3 h-3 ${isDiscoveringStreams ? "animate-spin" : ""}`}
+                />
+                <span>Автопоиск</span>
+              </button>
+            )}
+          </div>
+
+          {discoveredRooms.length === 0 ? (
+            <p className="text-[11px] text-white/50">
+              Активных комнат в локальной сети пока не найдено.
+            </p>
+          ) : (
+            <div className="flex flex-col gap-1.5">
+              {discoveredRooms.map((room) => {
+                const isCurrent =
+                  settings.meshEnabled && room.roomId === roomCode;
+                return (
+                  <div
+                    key={room.roomId}
+                    className="border border-white/12 bg-white/[0.03] px-2.5 py-2 flex items-center justify-between gap-2"
+                  >
+                    <div className="min-w-0 flex flex-col gap-0.5">
+                      <div className="flex items-center gap-1.5 text-[11px] font-mono">
+                        <span className="text-white font-semibold">
+                          {room.roomId}
+                        </span>
+                        <span className="text-white/55">
+                          · камер: {room.cameraCount}/{room.peerCount}
+                        </span>
+                        {room.hasVideo && (
+                          <span className="text-emerald-400">· видео</span>
+                        )}
+                      </div>
+                      {room.peersPreview.length > 0 && (
+                        <p className="text-[10px] text-white/60 truncate">
+                          {room.peersPreview.map((p) => p.name).join(", ")}
+                        </p>
+                      )}
+                    </div>
+                    <button
+                      type="button"
+                      disabled={isCurrent}
+                      onClick={() =>
+                        onChange({ meshRoomCode: room.roomId, meshEnabled: true })
+                      }
+                      className={`px-2 py-1 text-[10px] font-mono border shrink-0 cursor-pointer ${
+                        isCurrent
+                          ? "border-emerald-400/50 text-emerald-300 bg-emerald-950/40"
+                          : "border-white/20 text-white/85 hover:border-white/50"
+                      }`}
+                    >
+                      {isCurrent ? "Активна" : "Войти"}
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
+          {lanAddresses.length > 0 && (
+            <p className="text-[10px] font-mono text-white/50 truncate">
+              LAN IP: {lanAddresses.join(" · ")}
+            </p>
+          )}
+
+          {environmentSnapshot && (
+            <div className="border border-white/10 bg-white/[0.02] p-2.5 flex flex-col gap-1 text-[10.5px] font-mono text-white/75">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span>
+                  Сеть:{" "}
+                  {environmentSnapshot.online
+                    ? environmentSnapshot.networkType
+                    : "офлайн"}
+                  {environmentSnapshot.rttMs !== null
+                    ? ` · ${environmentSnapshot.rttMs}мс`
+                    : ""}
+                  {environmentSnapshot.downlinkMbps !== null
+                    ? ` · ${environmentSnapshot.downlinkMbps}Мбит/с`
+                    : ""}
+                </span>
+                <span>
+                  Свет: {environmentSnapshot.lightingLevel}
+                  {environmentSnapshot.lux !== null
+                    ? ` (${environmentSnapshot.lux} лк)`
+                    : environmentSnapshot.lumaPct !== null
+                      ? ` (${environmentSnapshot.lumaPct}%)`
+                      : ""}
+                </span>
+              </div>
+              <div className="flex flex-wrap items-center justify-between gap-2 text-white/65">
+                <span>
+                  Движение: {environmentSnapshot.motionState}
+                  {environmentSnapshot.batteryPct !== null
+                    ? ` · Заряд ${environmentSnapshot.batteryPct}%${
+                        environmentSnapshot.charging ? "⚡" : ""
+                      }`
+                    : ""}
+                </span>
+                {environmentSnapshot.coords ? (
+                  <span className="text-emerald-300/90 tabular-nums">
+                    {environmentSnapshot.coords.lat}, {environmentSnapshot.coords.lon}
+                  </span>
+                ) : environmentSnapshot.geoStatus === "prompt" &&
+                  onRequestGeolocation ? (
+                  <button
+                    type="button"
+                    onClick={onRequestGeolocation}
+                    className="text-white/85 hover:text-white underline cursor-pointer"
+                  >
+                    Вкл. гео
+                  </button>
+                ) : (
+                  <span className="text-white/45">
+                    гео:{" "}
+                    {environmentSnapshot.geoStatus === "denied"
+                      ? "запрещено"
+                      : environmentSnapshot.geoStatus === "unsupported"
+                        ? "нет"
+                        : "поиск"}
+                  </span>
+                )}
+              </div>
+            </div>
+          )}
+        </div>
 
         {/* Active external nodes / cameras list */}
         <div className="flex flex-col gap-2 pt-2.5 border-t border-white/10 text-xs">

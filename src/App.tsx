@@ -7,7 +7,9 @@ import {
 } from "firebase/auth";
 import {
   Bluetooth,
+  Compass,
   Glasses,
+  Layers,
   MapPin,
   Maximize,
   Minimize,
@@ -47,11 +49,25 @@ import {
   subscribeMemories,
   subscribePeople,
 } from "./lib/memoryStore";
+import {
+  clearVolatileLocalCaches,
+  estimateLocalCacheSizeKb,
+  loadLocalLabelAliases,
+  loadLocalMeshRoomsCache,
+  loadLocalSpatialCache,
+  removeLocalLabelAlias,
+  saveLocalLabelAlias,
+  saveLocalMeshRoomsCache,
+  type LabelAliasEntry,
+} from "./lib/localDataCache";
 import { loadSettings, saveSettings } from "./lib/settingsStore";
 import { useCameraStream } from "./hooks/useCameraStream";
+import { useCompassAndSensors } from "./hooks/useCompassAndSensors";
+import { useEnvironmentDiscovery } from "./hooks/useEnvironmentDiscovery";
 import { useLiveAssistant, type LiveToolCall } from "./hooks/useLiveAssistant";
 import { useLiveVideoChannel } from "./hooks/useLiveVideoChannel";
 import { useSpatialVision } from "./hooks/useSpatialVision";
+import { useStreamFilterWorkers } from "./hooks/useStreamFilterWorkers";
 import {
   describeRelativeDirection,
   useMultiDeviceMesh,
@@ -59,6 +75,7 @@ import {
 import { useBluetoothDevices } from "./hooks/useBluetoothDevices";
 import { HudOverlay } from "./components/HudOverlay";
 import { EdgeRadarOverlay } from "./components/EdgeRadarOverlay";
+import { StreamFilterOverlay } from "./components/StreamFilterOverlay";
 import { VideoPane } from "./components/VideoPane";
 import {
   SpatialLabelsLayer,
@@ -84,6 +101,7 @@ import type {
   RemoteOpticsPatch,
   RemoteTrackedEntity,
   SpatialPin,
+  StreamFilterId,
 } from "./types";
 
 const ROOM_PINS_KEY = "oko_room_pins_v1";
@@ -214,6 +232,17 @@ export default function App() {
   const [meshHubOpen, setMeshHubOpen] = useState(false);
   const [bluetoothOpen, setBluetoothOpen] = useState(false);
   const [voiceSearchOpen, setVoiceSearchOpen] = useState(false);
+  const [filtersMenuOpen, setFiltersMenuOpen] = useState(false);
+  const [labelAliases, setLabelAliases] = useState<LabelAliasEntry[]>(() =>
+    loadLocalLabelAliases()
+  );
+  const [editingLabel, setEditingLabel] = useState<{
+    trackId: number;
+    rawLabel: string;
+    draft: string;
+    kind: "person" | "object" | "action";
+    saveToMemory: boolean;
+  } | null>(null);
   const [pipNodeId, setPipNodeId] = useState<string | null>(null);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [isLandscape, setIsLandscape] = useState<boolean>(() => {
@@ -561,18 +590,34 @@ export default function App() {
 
   const fusedContextRef = useRef("");
   const bluetoothContextRef = useRef("");
+  const environmentContextRef = useRef("");
+  const filterContextRef = useRef("");
 
   const bluetooth = useBluetoothDevices({ onNotice: pushNotice });
+  const environment = useEnvironmentDiscovery({
+    sampleCameraFrame: useCallback(
+      () => captureFrame({ maxDim: 96, quality: 0.35 }),
+      [captureFrame]
+    ),
+    cameraActive: Boolean(cameraStream),
+    onNotice: pushNotice,
+  });
 
   useEffect(() => {
     bluetoothContextRef.current = bluetooth.spatialContextSummary;
   }, [bluetooth.spatialContextSummary]);
+
+  useEffect(() => {
+    environmentContextRef.current = environment.contextSummary;
+  }, [environment.contextSummary]);
 
   const getMemorySnapshot = useCallback(() => {
     const base = buildMemorySnapshot(peopleRef.current, memoriesRef.current);
     const parts = [base];
     if (fusedContextRef.current) parts.push(fusedContextRef.current);
     if (bluetoothContextRef.current) parts.push(bluetoothContextRef.current);
+    if (environmentContextRef.current) parts.push(environmentContextRef.current);
+    if (filterContextRef.current) parts.push(filterContextRef.current);
     return parts.join("\n\n");
   }, []);
 
@@ -1111,6 +1156,197 @@ export default function App() {
             break;
           }
 
+          case "control_app_settings": {
+            const cur = settingsRef.current;
+            const patch: Partial<AssistantSettings> = {};
+            const appliedLabels: string[] = [];
+            let nextVoice: AssistantSettings["voiceName"] | null = null;
+
+            const validVoices = new Set<AssistantSettings["voiceName"]>([
+              "Zephyr",
+              "Kore",
+              "Puck",
+              "Charon",
+              "Fenrir",
+              "Orus",
+            ]);
+
+            if (
+              typeof args.voiceName === "string" &&
+              validVoices.has(args.voiceName as AssistantSettings["voiceName"])
+            ) {
+              nextVoice = args.voiceName as AssistantSettings["voiceName"];
+              appliedLabels.push(`голос ${nextVoice}`);
+            } else if (args.voiceGender === "male") {
+              nextVoice = "Charon";
+              appliedLabels.push("мужской голос (Charon)");
+            } else if (args.voiceGender === "female") {
+              nextVoice = "Zephyr";
+              appliedLabels.push("женский голос (Zephyr)");
+            }
+
+            if (args.facingMode === "toggle") {
+              const nextFacing =
+                cur.facingMode === "environment" ? "user" : "environment";
+              patch.facingMode = nextFacing;
+              appliedLabels.push(
+                nextFacing === "user" ? "фронтальная камера" : "основная камера"
+              );
+            } else if (args.facingMode === "user" || args.facingMode === "environment") {
+              patch.facingMode = args.facingMode;
+              appliedLabels.push(
+                args.facingMode === "user" ? "фронтальная камера" : "основная камера"
+              );
+            }
+
+            if (
+              args.visionResolution === 256 ||
+              args.visionResolution === 320 ||
+              args.visionResolution === 512
+            ) {
+              patch.visionResolution = args.visionResolution;
+              appliedLabels.push(`видео ${args.visionResolution}px`);
+            }
+
+            const boolMap: Array<[string, keyof AssistantSettings, string]> = [
+              ["showSubtitles", "showSubtitles", "субтитры"],
+              ["showMetrics", "showMetrics", "FPS и пинг"],
+              ["showReticle", "showReticle", "прицел"],
+              ["showSpatialLabels", "showSpatialLabels", "метки объектов"],
+              ["showRoomPins", "showRoomPins", "заметки в комнате"],
+              ["showEdgeRadar", "showEdgeRadar", "радар камер"],
+              ["gazeInteract", "gazeInteract", "управление взглядом"],
+              ["autoGreeting", "autoGreeting", "приветствие"],
+              ["cardboardMode", "cardboardMode", "Cardboard"],
+              ["immersionMode", "immersionMode", "полное погружение"],
+              ["meshEnabled", "meshEnabled", "сеть устройств"],
+            ];
+
+            for (const [argKey, settingKey, label] of boolMap) {
+              const val = args[argKey];
+              if (typeof val === "boolean") {
+                (patch as Record<string, unknown>)[settingKey] = val;
+                appliedLabels.push(`${label}: ${val ? "вкл" : "выкл"}`);
+              }
+            }
+
+            if (typeof args.fullscreen === "boolean") {
+              if (args.fullscreen) {
+                if (!document.fullscreenElement) {
+                  void document.documentElement.requestFullscreen?.().catch(() => {});
+                }
+                appliedLabels.push("полный экран: вкл");
+              } else {
+                if (document.fullscreenElement) {
+                  void document.exitFullscreen?.().catch(() => {});
+                }
+                appliedLabels.push("полный экран: выкл");
+              }
+            }
+
+            if (
+              typeof args.filterSensitivity === "number" &&
+              Number.isFinite(args.filterSensitivity)
+            ) {
+              patch.streamFilterSensitivity = Math.max(
+                20,
+                Math.min(100, Math.round(args.filterSensitivity))
+              );
+              appliedLabels.push(
+                `чувствительность ${patch.streamFilterSensitivity}%`
+              );
+            }
+
+            if (args.clearFilters === true) {
+              patch.activeStreamFilters = [];
+              appliedLabels.push("фильтры выкл");
+            } else {
+              const filterFlags: Array<[string, StreamFilterId, string]> = [
+                ["filterHiddenObjects", "hidden-objects", "фильтр скрытых объектов"],
+                ["filterHiddenCameras", "hidden-cameras", "фильтр скрытых камер"],
+                ["filterEmField", "em-field", "ЭМ-фильтр с компасом"],
+              ];
+              let nextFilters = [...cur.activeStreamFilters];
+              let filtersTouched = false;
+              for (const [argKey, fid, label] of filterFlags) {
+                const v = args[argKey];
+                if (typeof v === "boolean") {
+                  filtersTouched = true;
+                  if (v && !nextFilters.includes(fid)) {
+                    nextFilters.push(fid);
+                  } else if (!v) {
+                    nextFilters = nextFilters.filter((f) => f !== fid);
+                  }
+                  appliedLabels.push(`${label}: ${v ? "вкл" : "выкл"}`);
+                }
+              }
+              if (filtersTouched) {
+                patch.activeStreamFilters = nextFilters;
+              }
+            }
+
+            if (typeof args.openPanel === "string") {
+              const p = args.openPanel;
+              if (
+                p === "none" ||
+                p === "optics" ||
+                p === "memory" ||
+                p === "search" ||
+                p === "mesh" ||
+                p === "bluetooth"
+              ) {
+                setOpticsOpen(p === "optics");
+                setMemoryOpen(p === "memory");
+                setVoiceSearchOpen(p === "search");
+                setMeshHubOpen(p === "mesh");
+                setBluetoothOpen(p === "bluetooth");
+                const panelTitles: Record<string, string> = {
+                  none: "окна закрыты",
+                  optics: "открыты настройки",
+                  memory: "открыта память",
+                  search: "открыт поиск",
+                  mesh: "открыта сеть устройств",
+                  bluetooth: "открыт Bluetooth",
+                };
+                appliedLabels.push(panelTitles[p]);
+              }
+            }
+
+            if (Object.keys(patch).length > 0) {
+              updateSettings(patch);
+            }
+
+            // Delay voice change slightly so the assistant can finish confirming before silent reconnect
+            if (nextVoice && nextVoice !== cur.voiceName) {
+              const targetVoice = nextVoice;
+              window.setTimeout(() => {
+                updateSettings({ voiceName: targetVoice });
+              }, 1100);
+            }
+
+            if (appliedLabels.length === 0) {
+              responses.push({
+                id: call.id,
+                name: call.name,
+                response: {
+                  ok: false,
+                  error: "Не указаны параметры настроек для изменения.",
+                },
+              });
+            } else {
+              pushNotice(`настройки: ${appliedLabels.slice(0, 2).join(", ")}`, "system");
+              responses.push({
+                id: call.id,
+                name: call.name,
+                response: {
+                  ok: true,
+                  applied: appliedLabels,
+                },
+              });
+            }
+            break;
+          }
+
           default:
             responses.push({
               id: call.id,
@@ -1135,13 +1371,39 @@ export default function App() {
     [people]
   );
 
+  // High-clarity frame capture dedicated to spatial object/face/scene recognition
+  const captureSpatialFrame = useCallback(() => {
+    const dim = Math.max(448, settingsRef.current.visionResolution);
+    return captureFrame({ maxDim: dim, quality: 0.68 });
+  }, [captureFrame]);
+
   // Completely isolated spatial vision & fast multi-worker object tracking side-channel
   const spatial = useSpatialVision({
     enabled: settings.showSpatialLabels,
     cameraActive: Boolean(cameraStream),
-    captureFrame,
+    captureFrame: captureSpatialFrame,
     peopleRoster,
+    labelAliases,
   });
+
+  // Device compass, magnetometer & IMU sensors for EM filter fusion
+  const compass = useCompassAndSensors(
+    settings.activeStreamFilters.includes("em-field")
+  );
+
+  // Separate non-blocking independent Web Workers for video stream filters
+  const workerFilters = useStreamFilterWorkers({
+    activeFilters: settings.activeStreamFilters,
+    sensitivity: settings.streamFilterSensitivity,
+    stream: cameraStream,
+    compass: compass.snapshot,
+    bluetoothDevicesCount: bluetooth.connectedCount,
+    networkRttMs: environment.snapshot.rttMs,
+  });
+
+  useEffect(() => {
+    filterContextRef.current = workerFilters.contextSummary;
+  }, [workerFilters.contextSummary]);
 
   // Surface a single notice when vision API reports rate-limit or auth issue
   const lastVisionErrorRef = useRef<string | null>(null);
@@ -1218,6 +1480,18 @@ export default function App() {
   useEffect(() => {
     fusedContextRef.current = mesh.fusedContextSummary;
   }, [mesh.fusedContextSummary]);
+
+  useEffect(() => {
+    if (mesh.discoveredRooms.length > 0) {
+      saveLocalMeshRoomsCache(mesh.discoveredRooms);
+    }
+  }, [mesh.discoveredRooms]);
+
+  useEffect(() => {
+    if (meshHubOpen) {
+      void mesh.discoverNetworkStreams(true);
+    }
+  }, [meshHubOpen, mesh.discoverNetworkStreams]);
 
   useEffect(() => {
     externalNodesRef.current = mesh.externalNodes;
@@ -1498,8 +1772,12 @@ export default function App() {
       })
       .slice(0, 3);
 
+    const targetDim = settingsRef.current.visionResolution;
+    const singleQuality =
+      targetDim >= 512 ? 0.66 : targetDim >= 320 ? 0.56 : 0.48;
+
     if (readyExt.length === 0) {
-      return captureFrame({ maxDim: 256, quality: 0.34 });
+      return captureFrame({ maxDim: targetDim, quality: singleQuality });
     }
 
     const t0 = performance.now();
@@ -1512,12 +1790,12 @@ export default function App() {
     }
     const canvas = aiCompositeCanvasRef.current;
     const ctx = aiCompositeCtxRef.current;
-    if (!ctx) return captureFrame({ maxDim: 256, quality: 0.34 });
+    if (!ctx) return captureFrame({ maxDim: targetDim, quality: singleQuality });
 
-    const mainW = 288;
-    const mainH = 162;
-    const stripHeaderH = 14;
-    const stripTileH = 58;
+    const mainW = 480;
+    const mainH = 270;
+    const stripHeaderH = 18;
+    const stripTileH = 108;
     const totalH = mainH + stripHeaderH + stripTileH;
 
     if (canvas.width !== mainW || canvas.height !== totalH) {
@@ -1534,11 +1812,11 @@ export default function App() {
       ctx.fillStyle = "#18181b";
       ctx.fillRect(0, 0, mainW, mainH);
       ctx.fillStyle = "#a1a1aa";
-      ctx.font = "bold 11px monospace";
-      ctx.fillText("ОСНОВНАЯ КАМЕРА НЕДОСТУПНА", 12, mainH / 2);
+      ctx.font = "bold 13px monospace";
+      ctx.fillText("ОСНОВНАЯ КАМЕРА НЕДОСТУПНА", 16, mainH / 2);
     }
 
-    // Bottom strip: live external cameras with directional labels
+    // Bottom strip: sharp live external cameras with directional labels
     const cols = readyExt.length;
     const tileW = Math.floor(mainW / cols);
     readyExt.forEach((node, idx) => {
@@ -1550,11 +1828,11 @@ export default function App() {
       ctx.fillStyle = "#050507";
       ctx.fillRect(x, mainH, w, stripHeaderH);
       ctx.fillStyle = "#34d399";
-      ctx.font = "bold 8px monospace";
+      ctx.font = "bold 10px monospace";
       ctx.fillText(
-        `ВНЕШ: ${node.name} (${dir})`.slice(0, cols === 1 ? 34 : cols === 2 ? 19 : 12),
-        x + 4,
-        mainH + 10
+        `ВНЕШ: ${node.name} (${dir})`.slice(0, cols === 1 ? 42 : cols === 2 ? 24 : 15),
+        x + 6,
+        mainH + 13
       );
       const cached = extImageCacheRef.current.get(node.nodeId);
       if (cached?.ready) {
@@ -1567,9 +1845,9 @@ export default function App() {
     });
 
     lastAiExtRevRef.current = extRevRef.current;
-    const dataUrl = canvas.toDataURL("image/jpeg", 0.34);
+    const dataUrl = canvas.toDataURL("image/jpeg", 0.6);
     const comma = dataUrl.indexOf(",");
-    if (comma < 0) return captureFrame({ maxDim: 256, quality: 0.34 });
+    if (comma < 0) return captureFrame({ maxDim: targetDim, quality: singleQuality });
     const data = dataUrl.slice(comma + 1);
     const encodeMs = Math.max(0.1, Number((performance.now() - t0).toFixed(1)));
     const kb = Number(((data.length * 0.75) / 1024).toFixed(1));
@@ -1648,12 +1926,14 @@ export default function App() {
     ? `Привет, ${userFirstName}. Я Око — вижу камеру и готов отвечать без задержек.`
     : "Привет. Я Око — вижу камеру и готов отвечать без задержек.";
 
-  // Push updated memory, external-camera & Bluetooth sensor context into active live session
+  // Push updated memory, external-camera, Bluetooth, environment & filter context into active live session
   useEffect(() => {
     if (live.state === "listening" || live.state === "speaking") {
       const parts = [buildMemorySnapshot(people, memories)];
       if (mesh.fusedContextSummary) parts.push(mesh.fusedContextSummary);
       if (bluetooth.spatialContextSummary) parts.push(bluetooth.spatialContextSummary);
+      if (environment.contextSummary) parts.push(environment.contextSummary);
+      if (workerFilters.contextSummary) parts.push(workerFilters.contextSummary);
       live.sendContextUpdate(parts.join("\n\n"));
     }
   }, [
@@ -1661,6 +1941,8 @@ export default function App() {
     memories,
     mesh.fusedContextSummary,
     bluetooth.spatialContextSummary,
+    environment.contextSummary,
+    workerFilters.contextSummary,
     live.state,
     live.sendContextUpdate,
   ]);
@@ -2099,6 +2381,17 @@ export default function App() {
               stereoDepth={effectiveCardboardDepth}
               trackerRef={spatial.trackerRef}
             />
+            <StreamFilterOverlay
+              activeFilters={settings.activeStreamFilters}
+              renderState={workerFilters.renderState}
+              layerCanvasesRef={workerFilters.layerCanvasesRef}
+              subscribeLayerDraw={workerFilters.subscribeLayerDraw}
+              compass={compass.snapshot}
+              facingMode={settings.facingMode}
+              offsetX={leftCamOffsetX}
+              zoom={settings.lensZoom}
+              compact
+            />
             <SpatialLabelsLayer
               trackerRef={spatial.trackerRef}
               stream={cameraStream}
@@ -2251,6 +2544,17 @@ export default function App() {
               stereoDepth={effectiveCardboardDepth}
               trackerRef={spatial.trackerRef}
             />
+            <StreamFilterOverlay
+              activeFilters={settings.activeStreamFilters}
+              renderState={workerFilters.renderState}
+              layerCanvasesRef={workerFilters.layerCanvasesRef}
+              subscribeLayerDraw={workerFilters.subscribeLayerDraw}
+              compass={compass.snapshot}
+              facingMode={settings.facingMode}
+              offsetX={rightCamOffsetX}
+              zoom={settings.lensZoom}
+              compact
+            />
             <SpatialLabelsLayer
               trackerRef={spatial.trackerRef}
               stream={cameraStream}
@@ -2397,6 +2701,18 @@ export default function App() {
             facingMode={settings.facingMode}
             zoom={settings.lensZoom}
           />
+          <StreamFilterOverlay
+            activeFilters={settings.activeStreamFilters}
+            renderState={workerFilters.renderState}
+            layerCanvasesRef={workerFilters.layerCanvasesRef}
+            subscribeLayerDraw={workerFilters.subscribeLayerDraw}
+            compass={compass.snapshot}
+            facingMode={settings.facingMode}
+            zoom={settings.lensZoom}
+            onRequestOrientationPermission={() =>
+              void compass.requestOrientationPermission()
+            }
+          />
           <SpatialLabelsLayer
             trackerRef={spatial.trackerRef}
             stream={cameraStream}
@@ -2417,6 +2733,15 @@ export default function App() {
             roomPins={roomPins}
             onPlayPin={handlePlayPin}
             onRemovePin={handleRemovePin}
+            onEditLabel={(info) =>
+              setEditingLabel({
+                trackId: info.trackId,
+                rawLabel: info.label,
+                draft: info.label,
+                kind: info.kind,
+                saveToMemory: info.kind === "person",
+              })
+            }
           />
           <HudOverlay
             eyeOffsetPx={0}
@@ -2496,202 +2821,353 @@ export default function App() {
         </div>
       )}
 
-      {/* BARE FLOATING ICON CONTROLS — zero background, auto-hides in Full Immersion Mode */}
+      {/* FLOATING GLASS CONTROL DOCK — auto-hides in Full Immersion Mode */}
       {(effectiveImmersion
         ? immersionChromeVisible
         : !settings.cardboardMode || stereoControlsVisible) && (
         <div
-          className={`fixed top-0 z-30 flex items-center hud-safe-top pt-1 transition-opacity duration-200 ${
+          className={`fixed top-0 z-30 hud-safe-top pt-2 transition-opacity duration-200 pointer-events-none ${
             settings.cardboardMode
-              ? "left-1/2 -translate-x-1/2 gap-0.5 opacity-80"
-              : "right-0 hud-safe-x gap-0.5"
+              ? "left-1/2 -translate-x-1/2 opacity-90"
+              : "right-0 hud-safe-x"
           }`}
-          onClick={(e) => e.stopPropagation()}
         >
-          <button
-            type="button"
-            onClick={handleToggleLive}
-            className={`min-w-[40px] min-h-[40px] flex items-center justify-center transition-colors hud-icon-ink cursor-pointer ${
-              isLive
-                ? "text-emerald-950 hover:opacity-75"
-                : "text-zinc-950 hover:opacity-75"
-            }`}
-            aria-label={isLive ? "Остановить эфир" : "Начать эфир"}
-            title={isLive ? "Остановить эфир" : "Начать эфир"}
+          <div
+            role="toolbar"
+            aria-label="Панель управления"
+            className="pointer-events-auto hud-topbar-dock flex items-center gap-0.5 sm:gap-1 rounded-2xl p-1 max-w-[calc(100vw-20px)] overflow-x-auto"
+            onClick={(e) => e.stopPropagation()}
           >
-            {isLive ? (
-              <Square className="w-3.5 h-3.5" />
-            ) : (
-              <Radio className="w-4 h-4" />
-            )}
-          </button>
-
-          {isLive && (
             <button
               type="button"
-              onClick={live.toggleMute}
-              className={`min-w-[40px] min-h-[40px] flex items-center justify-center transition-colors hud-icon-ink cursor-pointer ${
-                live.isMuted
-                  ? "text-rose-900"
-                  : "text-zinc-950 hover:opacity-75"
-              }`}
-              aria-label={live.isMuted ? "Включить микрофон" : "Выключить микрофон"}
-              title={live.isMuted ? "Включить микрофон" : "Выключить микрофон"}
+              onClick={handleToggleLive}
+              className={`hud-ctrl-btn ${isLive ? "hud-ctrl-btn-live" : ""}`}
+              aria-pressed={isLive}
+              aria-label={isLive ? "Остановить эфир" : "Начать эфир"}
+              title={isLive ? "Остановить эфир" : "Начать эфир"}
             >
-              {live.isMuted ? (
-                <MicOff className="w-4 h-4" />
+              {isLive ? (
+                <Square className="w-3.5 h-3.5" />
               ) : (
-                <Mic className="w-4 h-4" />
+                <Radio className="w-4 h-4" />
               )}
             </button>
-          )}
 
-          <button
-            type="button"
-            onClick={() =>
-              updateSettings({
-                facingMode:
-                  settings.facingMode === "environment" ? "user" : "environment",
-              })
-            }
-            className="min-w-[40px] min-h-[40px] flex items-center justify-center text-zinc-950 hover:opacity-75 transition-opacity hud-icon-ink cursor-pointer"
-            aria-label="Переключить камеру"
-            title="Переключить камеру"
-          >
-            <SwitchCamera className="w-4 h-4" />
-          </button>
-
-          <button
-            type="button"
-            onClick={() =>
-              updateSettings({ showSpatialLabels: !settings.showSpatialLabels })
-            }
-            className={`min-w-[40px] min-h-[40px] flex items-center justify-center transition-opacity hud-icon-ink cursor-pointer ${
-              settings.showSpatialLabels
-                ? "text-zinc-950"
-                : "text-zinc-900/50 hover:opacity-80"
-            }`}
-            aria-label="Метки объектов"
-            title="Метки объектов и описание кадра"
-          >
-            <ScanEye className="w-4 h-4" />
-          </button>
-
-          <button
-            type="button"
-            onClick={() => void handleTogglePinRecord()}
-            className={`min-w-[40px] min-h-[40px] flex items-center justify-center transition-opacity hud-icon-ink cursor-pointer ${
-              isRecordingPin
-                ? "text-emerald-950 hud-live-pulse"
-                : "text-zinc-950 hover:opacity-75"
-            }`}
-            aria-label={isRecordingPin ? "Остановить запись точки" : "Голосовая заметка к точке"}
-            title={isRecordingPin ? "Остановить запись точки" : "Голосовая заметка к точке"}
-          >
-            <MapPin className="w-4 h-4" />
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setMeshHubOpen(true)}
-            className={`min-w-[40px] min-h-[40px] flex items-center justify-center transition-opacity hud-icon-ink cursor-pointer ${
-              mesh.externalNodes.length > 0
-                ? "text-emerald-950"
-                : settings.meshEnabled
-                  ? "text-zinc-950"
-                  : "text-zinc-900/65 hover:opacity-90"
-            }`}
-            aria-label="Сеть девайсов и камер"
-            title={`Сеть девайсов и камер (${mesh.externalNodes.length})`}
-          >
-            <Radar className="w-4 h-4" />
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setBluetoothOpen(true)}
-            className={`min-w-[40px] min-h-[40px] flex items-center justify-center transition-opacity hud-icon-ink cursor-pointer ${
-              bluetooth.hasObstacleAlert
-                ? "text-amber-900 hud-live-pulse"
-                : bluetooth.connectedCount > 0
-                  ? "text-emerald-950"
-                  : "text-zinc-900/65 hover:opacity-90"
-            }`}
-            aria-label="Bluetooth-устройства и сенсоры"
-            title={`Bluetooth-устройства и сенсоры (${bluetooth.connectedCount})`}
-          >
-            <Bluetooth className="w-4 h-4" />
-          </button>
-
-          <button
-            type="button"
-            onClick={() => void handleToggleCardboard()}
-            className={`min-w-[40px] min-h-[40px] flex items-center justify-center transition-opacity hud-icon-ink cursor-pointer ${
-              settings.cardboardMode
-                ? "text-zinc-950"
-                : "text-zinc-900/65 hover:opacity-90"
-            }`}
-            aria-label="Режим Cardboard"
-            title="Режим Cardboard"
-          >
-            <Glasses className="w-4 h-4" />
-          </button>
-
-          <button
-            type="button"
-            onClick={() => void toggleFullImmersion()}
-            className={`min-w-[40px] min-h-[40px] flex items-center justify-center transition-opacity hud-icon-ink cursor-pointer ${
-              settings.immersionMode || isFullscreen
-                ? "text-emerald-950"
-                : "text-zinc-950 hover:opacity-75"
-            }`}
-            aria-label={
-              settings.immersionMode
-                ? "Выйти из полного погружения"
-                : "Полное погружение и полный экран"
-            }
-            title={
-              settings.immersionMode
-                ? "Выйти из полного погружения (F / Esc)"
-                : "Полное погружение и полный экран (F)"
-            }
-          >
-            {settings.immersionMode || isFullscreen ? (
-              <Minimize className="w-4 h-4" />
-            ) : (
-              <Maximize className="w-4 h-4" />
+            {isLive && (
+              <button
+                type="button"
+                onClick={live.toggleMute}
+                className={`hud-ctrl-btn ${
+                  live.isMuted ? "hud-ctrl-btn-danger" : ""
+                }`}
+                aria-pressed={live.isMuted}
+                aria-label={
+                  live.isMuted ? "Включить микрофон" : "Выключить микрофон"
+                }
+                title={
+                  live.isMuted ? "Включить микрофон" : "Выключить микрофон"
+                }
+              >
+                {live.isMuted ? (
+                  <MicOff className="w-4 h-4" />
+                ) : (
+                  <Mic className="w-4 h-4" />
+                )}
+              </button>
             )}
-          </button>
 
-          <button
-            type="button"
-            onClick={() => setOpticsOpen(true)}
-            className="min-w-[40px] min-h-[40px] flex items-center justify-center text-zinc-950 hover:opacity-75 transition-opacity hud-icon-ink cursor-pointer"
-            aria-label="Оптика и голос"
-            title="Оптика и голос"
-          >
-            <SlidersHorizontal className="w-3.5 h-3.5" />
-          </button>
+            <span className="hud-topbar-divider" aria-hidden="true" />
 
-          <button
-            type="button"
-            onClick={() => setVoiceSearchOpen(true)}
-            className="min-w-[40px] min-h-[40px] flex items-center justify-center text-zinc-950 hover:opacity-75 transition-opacity hud-icon-ink cursor-pointer"
-            aria-label="Голосовой поиск по памяти и камерам"
-            title="Голосовой поиск"
-          >
-            <Search className="w-4 h-4" />
-          </button>
+            <button
+              type="button"
+              onClick={() =>
+                updateSettings({
+                  facingMode:
+                    settings.facingMode === "environment"
+                      ? "user"
+                      : "environment",
+                })
+              }
+              className="hud-ctrl-btn"
+              aria-label="Переключить камеру"
+              title="Переключить камеру"
+            >
+              <SwitchCamera className="w-4 h-4" />
+            </button>
 
-          <button
-            type="button"
-            onClick={() => setMemoryOpen(true)}
-            className="min-w-[40px] min-h-[40px] flex items-center justify-center text-zinc-950 hover:opacity-75 transition-opacity hud-icon-ink cursor-pointer"
-            aria-label="Память людей и фактов"
-            title="Память"
-          >
-            <Users className="w-4 h-4" />
-          </button>
+            <button
+              type="button"
+              onClick={() =>
+                updateSettings({
+                  showSpatialLabels: !settings.showSpatialLabels,
+                })
+              }
+              className={`hud-ctrl-btn ${
+                settings.showSpatialLabels
+                  ? "hud-ctrl-btn-active"
+                  : "hud-ctrl-btn-dim"
+              }`}
+              aria-pressed={settings.showSpatialLabels}
+              aria-label="Метки объектов"
+              title="Метки объектов и описание кадра"
+            >
+              <ScanEye className="w-4 h-4" />
+            </button>
+
+            <button
+              type="button"
+              onClick={() => void handleTogglePinRecord()}
+              className={`hud-ctrl-btn ${
+                isRecordingPin ? "hud-ctrl-btn-alert" : ""
+              }`}
+              aria-pressed={isRecordingPin}
+              aria-label={
+                isRecordingPin
+                  ? "Остановить запись точки"
+                  : "Голосовая заметка к точке"
+              }
+              title={
+                isRecordingPin
+                  ? "Остановить запись точки"
+                  : "Голосовая заметка к точке"
+              }
+            >
+              <MapPin className="w-4 h-4" />
+            </button>
+
+            <span className="hud-topbar-divider" aria-hidden="true" />
+
+            <button
+              type="button"
+              onClick={() => setMeshHubOpen(true)}
+              className={`hud-ctrl-btn ${
+                mesh.externalNodes.length > 0
+                  ? "hud-ctrl-btn-active"
+                  : settings.meshEnabled
+                    ? ""
+                    : "hud-ctrl-btn-dim"
+              }`}
+              aria-label="Сеть девайсов и камер"
+              title={`Сеть девайсов и камер (${mesh.externalNodes.length})`}
+            >
+              <Radar className="w-4 h-4" />
+              {mesh.externalNodes.length > 0 && (
+                <span
+                  aria-hidden="true"
+                  className="absolute top-1.5 right-1.5 w-1.5 h-1.5 rounded-full bg-emerald-300 shadow-[0_0_6px_rgba(110,231,183,0.95)]"
+                />
+              )}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setBluetoothOpen(true)}
+              className={`hud-ctrl-btn ${
+                bluetooth.hasObstacleAlert
+                  ? "hud-ctrl-btn-alert"
+                  : bluetooth.connectedCount > 0
+                    ? "hud-ctrl-btn-active"
+                    : "hud-ctrl-btn-dim"
+              }`}
+              aria-label="Bluetooth-устройства и сенсоры"
+              title={`Bluetooth-устройства и сенсоры (${bluetooth.connectedCount})`}
+            >
+              <Bluetooth className="w-4 h-4" />
+              {(bluetooth.hasObstacleAlert || bluetooth.connectedCount > 0) && (
+                <span
+                  aria-hidden="true"
+                  className={`absolute top-1.5 right-1.5 w-1.5 h-1.5 rounded-full ${
+                    bluetooth.hasObstacleAlert
+                      ? "bg-amber-300 shadow-[0_0_6px_rgba(252,211,77,0.95)]"
+                      : "bg-emerald-300 shadow-[0_0_6px_rgba(110,231,183,0.95)]"
+                  }`}
+                />
+              )}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => void handleToggleCardboard()}
+              className={`hud-ctrl-btn ${
+                settings.cardboardMode
+                  ? "hud-ctrl-btn-active"
+                  : "hud-ctrl-btn-dim"
+              }`}
+              aria-pressed={settings.cardboardMode}
+              aria-label="Режим Cardboard"
+              title="Режим Cardboard"
+            >
+              <Glasses className="w-4 h-4" />
+            </button>
+
+            <button
+              type="button"
+              onClick={() => void toggleFullImmersion()}
+              className={`hud-ctrl-btn ${
+                settings.immersionMode || isFullscreen
+                  ? "hud-ctrl-btn-active"
+                  : ""
+              }`}
+              aria-pressed={settings.immersionMode || isFullscreen}
+              aria-label={
+                settings.immersionMode
+                  ? "Выйти из полного погружения"
+                  : "Полное погружение и полный экран"
+              }
+              title={
+                settings.immersionMode
+                  ? "Выйти из полного погружения (F / Esc)"
+                  : "Полное погружение и полный экран (F)"
+              }
+            >
+              {settings.immersionMode || isFullscreen ? (
+                <Minimize className="w-4 h-4" />
+              ) : (
+                <Maximize className="w-4 h-4" />
+              )}
+            </button>
+
+            <span className="hud-topbar-divider" aria-hidden="true" />
+
+            <button
+              type="button"
+              onClick={() => setFiltersMenuOpen((v) => !v)}
+              className={`hud-ctrl-btn ${
+                settings.activeStreamFilters.length > 0
+                  ? "hud-ctrl-btn-active"
+                  : filtersMenuOpen
+                    ? ""
+                    : "hud-ctrl-btn-dim"
+              }`}
+              aria-pressed={filtersMenuOpen || settings.activeStreamFilters.length > 0}
+              aria-label="Фильтры видеопотока (скрытые объекты, камеры, ЭМ)"
+              title={`Фильтры видеопотока (${settings.activeStreamFilters.length})`}
+            >
+              <Layers className="w-4 h-4" />
+              {settings.activeStreamFilters.length > 0 && (
+                <span
+                  aria-hidden="true"
+                  className="absolute top-1.5 right-1.5 w-1.5 h-1.5 rounded-full bg-cyan-300 shadow-[0_0_6px_rgba(103,232,249,0.95)]"
+                />
+              )}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setOpticsOpen(true)}
+              className="hud-ctrl-btn"
+              aria-label="Оптика и голос"
+              title="Оптика и голос"
+            >
+              <SlidersHorizontal className="w-3.5 h-3.5" />
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setVoiceSearchOpen(true)}
+              className="hud-ctrl-btn"
+              aria-label="Голосовой поиск по памяти и камерам"
+              title="Голосовой поиск"
+            >
+              <Search className="w-4 h-4" />
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setMemoryOpen(true)}
+              className="hud-ctrl-btn"
+              aria-label="Память людей и фактов"
+              title="Память"
+            >
+              <Users className="w-4 h-4" />
+            </button>
+          </div>
+
+          {/* Quick independent Web Worker filter popover anchored cleanly below toolbar */}
+          {filtersMenuOpen && !settings.cardboardMode && (
+            <div
+              className="pointer-events-auto mt-2 ml-auto w-72 bg-neutral-950/94 border border-white/15 p-3 flex flex-col gap-2 text-xs shadow-2xl"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="flex items-center justify-between border-b border-white/10 pb-1.5">
+                <span className="font-semibold text-white/90 flex items-center gap-1.5">
+                  <Compass className="w-3.5 h-3.5 text-cyan-300" />
+                  Воркер-фильтры потока
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setFiltersMenuOpen(false)}
+                  className="text-white/55 hover:text-white cursor-pointer"
+                  aria-label="Закрыть панель фильтров"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+              {(
+                [
+                  { id: "hidden-objects" as StreamFilterId, label: "Скрытые объекты и тени" },
+                  { id: "hidden-cameras" as StreamFilterId, label: "Скрытые камеры и ИК-диоды" },
+                  { id: "em-field" as StreamFilterId, label: "ЭМ-излучение и компас" },
+                ] as const
+              ).map((f) => {
+                const active = settings.activeStreamFilters.includes(f.id);
+                return (
+                  <button
+                    key={f.id}
+                    type="button"
+                    onClick={() => {
+                      const next = active
+                        ? settings.activeStreamFilters.filter((x) => x !== f.id)
+                        : [...settings.activeStreamFilters, f.id];
+                      updateSettings({ activeStreamFilters: next });
+                    }}
+                    className={`px-2.5 py-1.5 text-left border flex items-center justify-between gap-2 cursor-pointer transition-colors ${
+                      active
+                        ? "border-cyan-400/70 bg-cyan-500/15 text-white"
+                        : "border-white/12 text-white/75 hover:border-white/35"
+                    }`}
+                  >
+                    <span className="truncate">{f.label}</span>
+                    <span
+                      className={`text-[10px] font-mono ${
+                        active ? "text-cyan-300" : "text-white/45"
+                      }`}
+                    >
+                      {active ? "ВКЛ" : "ВЫКЛ"}
+                    </span>
+                  </button>
+                );
+              })}
+              <label className="flex flex-col gap-1 pt-1">
+                <span className="flex justify-between text-[10.5px] text-white/65">
+                  <span>Чувствительность</span>
+                  <span className="font-mono tabular-nums text-white/90">
+                    {settings.streamFilterSensitivity}%
+                  </span>
+                </span>
+                <input
+                  type="range"
+                  min={20}
+                  max={100}
+                  step={5}
+                  value={settings.streamFilterSensitivity}
+                  onChange={(e) =>
+                    updateSettings({ streamFilterSensitivity: Number(e.target.value) })
+                  }
+                  className="accent-white w-full"
+                />
+              </label>
+              {settings.activeStreamFilters.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => updateSettings({ activeStreamFilters: [] })}
+                  className="py-1 text-[10.5px] font-mono border border-white/15 text-white/70 hover:text-white cursor-pointer"
+                >
+                  Выключить все фильтры
+                </button>
+              )}
+            </div>
+          )}
         </div>
       )}
 
@@ -2768,6 +3244,29 @@ export default function App() {
       <OpticsPanel
         isOpen={opticsOpen}
         settings={settings}
+        labelAliases={labelAliases}
+        localCacheStats={{
+          peopleCount: people.length,
+          memoriesCount: memories.length,
+          pinsCount: roomPins.length,
+          aliasesCount: labelAliases.length,
+          roomsCount:
+            mesh.discoveredRooms.length > 0
+              ? mesh.discoveredRooms.length
+              : loadLocalMeshRoomsCache().length,
+          hasSceneCache: Boolean(loadLocalSpatialCache()),
+          sizeKb: estimateLocalCacheSizeKb(),
+        }}
+        onRemoveAlias={(rawKey) => {
+          setLabelAliases(removeLocalLabelAlias(rawKey));
+          spatial.forceRescan();
+          pushNotice("переименование удалено", "system");
+        }}
+        onClearVolatileCaches={() => {
+          clearVolatileLocalCaches();
+          setLabelAliases([]);
+          pushNotice("локальный кэш меток очищен", "system");
+        }}
         onChange={updateSettings}
         onClose={() => setOpticsOpen(false)}
       />
@@ -2787,6 +3286,16 @@ export default function App() {
         effectiveViewerBearingDeg={mesh.effectiveViewerBearingDeg}
         fusedContextSummary={mesh.fusedContextSummary}
         pipNodeId={pipNodeId}
+        discoveredRooms={
+          mesh.discoveredRooms.length > 0
+            ? mesh.discoveredRooms
+            : loadLocalMeshRoomsCache()
+        }
+        lanAddresses={mesh.lanAddresses}
+        isDiscoveringStreams={mesh.isDiscoveringStreams}
+        environmentSnapshot={environment.snapshot}
+        onDiscoverStreams={() => void mesh.discoverNetworkStreams(false)}
+        onRequestGeolocation={environment.requestGeolocation}
         onSelectPipNode={setPipNodeId}
         onChange={updateSettings}
         onRefreshCameras={() => void mesh.refreshCameras()}
@@ -2798,6 +3307,101 @@ export default function App() {
         onClose={() => setMeshHubOpen(false)}
       />
 
+      {/* Tap-to-rename modal for immediate post-recognition updates of names & objects */}
+      {editingLabel && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 backdrop-blur-[2px] p-4"
+          onClick={() => setEditingLabel(null)}
+        >
+          <form
+            className="w-full max-w-xs bg-neutral-950/95 border border-white/18 p-4 flex flex-col gap-3 text-xs text-white"
+            onClick={(e) => e.stopPropagation()}
+            onSubmit={(e) => {
+              e.preventDefault();
+              const nextName = editingLabel.draft.trim();
+              if (!nextName) return;
+              const nextKind = editingLabel.saveToMemory ? "person" : editingLabel.kind;
+              spatial.trackerRef.current?.updateTrackLabel(
+                editingLabel.trackId,
+                nextName,
+                nextKind
+              );
+              const updatedAliases = saveLocalLabelAlias(
+                editingLabel.rawLabel,
+                nextName,
+                nextKind
+              );
+              setLabelAliases(updatedAliases);
+              if (editingLabel.saveToMemory) {
+                void upsertPerson({
+                  name: nextName,
+                  role: "распознан в кадре",
+                });
+              }
+              pushNotice(`метка: ${editingLabel.rawLabel} → ${nextName}`, "system");
+              setEditingLabel(null);
+            }}
+          >
+            <div className="flex items-center justify-between border-b border-white/10 pb-2">
+              <span className="font-semibold">Обновить метку</span>
+              <button
+                type="button"
+                onClick={() => setEditingLabel(null)}
+                className="text-white/60 hover:text-white cursor-pointer"
+                aria-label="Закрыть редактирование"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="text-[11px] font-mono text-white/55 truncate">
+              Было: {editingLabel.rawLabel}
+            </div>
+            <input
+              type="text"
+              autoFocus
+              maxLength={36}
+              value={editingLabel.draft}
+              onChange={(e) =>
+                setEditingLabel((prev) =>
+                  prev ? { ...prev, draft: e.target.value } : null
+                )
+              }
+              placeholder="Имя человека или название объекта"
+              className="w-full bg-white/5 border border-white/20 px-2.5 py-2 text-xs text-white outline-none focus:border-cyan-400/70"
+            />
+            <label className="flex items-center justify-between text-[11px] text-white/80 cursor-pointer">
+              <span>Сохранить в базу людей</span>
+              <input
+                type="checkbox"
+                checked={editingLabel.saveToMemory}
+                onChange={(e) =>
+                  setEditingLabel((prev) =>
+                    prev ? { ...prev, saveToMemory: e.target.checked } : null
+                  )
+                }
+                className="accent-white w-4 h-4"
+              />
+            </label>
+            <div className="flex items-center gap-2 pt-1">
+              <button
+                type="submit"
+                disabled={!editingLabel.draft.trim()}
+                className="flex-1 py-2 bg-white text-black font-semibold text-xs hover:bg-white/90 disabled:opacity-40 cursor-pointer"
+              >
+                Обновить
+              </button>
+              <button
+                type="button"
+                onClick={() => setEditingLabel(null)}
+                className="px-3 py-2 border border-white/20 text-white/75 hover:text-white text-xs cursor-pointer"
+              >
+                Отмена
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
       {/* Voice & Text Search Modal across memories, people, and device streams */}
       <VoiceSearchModal
         isOpen={voiceSearchOpen}
@@ -2806,6 +3410,9 @@ export default function App() {
         memories={memories}
         meshNodes={mesh.externalNodes}
         sceneDescription={spatial.sceneDescription}
+        captureSearchFrame={() =>
+          captureFrame({ maxDim: 768, quality: 0.72 })?.data ?? null
+        }
         onSelectNode={(node) => {
           if (
             pipNodeId !== node.nodeId &&
@@ -2823,11 +3430,14 @@ export default function App() {
       <BluetoothDrawer
         isOpen={bluetoothOpen}
         isBleSupported={bluetooth.isBleSupported}
+        isBlePolicyBlocked={bluetooth.isBlePolicyBlocked}
+        isBleAvailable={bluetooth.isBleAvailable}
         devices={bluetooth.devices}
         isScanning={bluetooth.isScanning}
         lastError={bluetooth.lastError}
         audioInputs={bluetooth.audioInputs}
         audioOutputs={bluetooth.audioOutputs}
+        audioLabelsHidden={bluetooth.audioLabelsHidden}
         selectedAudioInputId={settings.bluetoothAudioInputId || ""}
         selectedAudioOutputId={settings.bluetoothAudioOutputId || ""}
         spatialContextSummary={bluetooth.spatialContextSummary}
@@ -2838,6 +3448,7 @@ export default function App() {
         onSelectAudioInput={(id) => updateSettings({ bluetoothAudioInputId: id })}
         onSelectAudioOutput={(id) => updateSettings({ bluetoothAudioOutputId: id })}
         onRefreshAudio={() => void bluetooth.refreshAudioDevices()}
+        onRequestAudioLabels={() => void bluetooth.requestMicAndRefreshAudio()}
         onClose={() => setBluetoothOpen(false)}
       />
 
