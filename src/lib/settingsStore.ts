@@ -38,6 +38,7 @@ function readUrlRoomCode(): string | null {
 }
 
 export const DEFAULT_SETTINGS: AssistantSettings = {
+  videoEnabled: true,
   cardboardMode: false,
   immersionMode: false,
   cardboardEyeGapPx: 36,
@@ -76,6 +77,13 @@ export const DEFAULT_SETTINGS: AssistantSettings = {
   bluetoothAudioOutputId: "",
   activeStreamFilters: [],
   streamFilterSensitivity: 65,
+  hapticsEnabled: true,
+  wakeLockEnabled: true,
+  ecoMode: "auto",
+  swarmAutoOffload: true,
+  swarmSyncMemory: true,
+  anomalySearchMode: true,
+  magneticFieldGain: 4,
 };
 
 export function loadSettings(): AssistantSettings {
@@ -107,6 +115,10 @@ export function loadSettings(): AssistantSettings {
         ? parsed.meshRoomCode.toUpperCase().replace(/[^A-Z0-9_-]/g, "").slice(0, 20)
         : "";
     return {
+      videoEnabled:
+        typeof parsed.videoEnabled === "boolean"
+          ? parsed.videoEnabled
+          : DEFAULT_SETTINGS.videoEnabled,
       cardboardMode: Boolean(parsed.cardboardMode),
       immersionMode: Boolean(parsed.immersionMode),
       cardboardEyeGapPx:
@@ -228,7 +240,12 @@ export function loadSettings(): AssistantSettings {
         }
         return rawName.slice(0, 32);
       })(),
-      meshRole: parsed.meshRole === "sensor" ? "sensor" : "viewer",
+      meshRole:
+        parsed.meshRole === "sensor" ||
+        parsed.meshRole === "compute" ||
+        parsed.meshRole === "beacon"
+          ? parsed.meshRole
+          : "viewer",
       meshBearingDeg:
         typeof parsed.meshBearingDeg === "number" && Number.isFinite(parsed.meshBearingDeg)
           ? Math.max(-180, Math.min(180, Math.round(parsed.meshBearingDeg)))
@@ -266,6 +283,33 @@ export function loadSettings(): AssistantSettings {
         Number.isFinite(parsed.streamFilterSensitivity)
           ? Math.max(20, Math.min(100, Math.round(parsed.streamFilterSensitivity)))
           : DEFAULT_SETTINGS.streamFilterSensitivity,
+      hapticsEnabled:
+        typeof parsed.hapticsEnabled === "boolean"
+          ? parsed.hapticsEnabled
+          : DEFAULT_SETTINGS.hapticsEnabled,
+      wakeLockEnabled:
+        typeof parsed.wakeLockEnabled === "boolean"
+          ? parsed.wakeLockEnabled
+          : DEFAULT_SETTINGS.wakeLockEnabled,
+      ecoMode:
+        parsed.ecoMode === "off" || parsed.ecoMode === "force" ? parsed.ecoMode : "auto",
+      swarmAutoOffload:
+        typeof parsed.swarmAutoOffload === "boolean"
+          ? parsed.swarmAutoOffload
+          : DEFAULT_SETTINGS.swarmAutoOffload,
+      swarmSyncMemory:
+        typeof parsed.swarmSyncMemory === "boolean"
+          ? parsed.swarmSyncMemory
+          : DEFAULT_SETTINGS.swarmSyncMemory,
+      anomalySearchMode:
+        typeof parsed.anomalySearchMode === "boolean"
+          ? parsed.anomalySearchMode
+          : DEFAULT_SETTINGS.anomalySearchMode,
+      magneticFieldGain:
+        typeof parsed.magneticFieldGain === "number" &&
+        Number.isFinite(parsed.magneticFieldGain)
+          ? Math.max(1, Math.min(10, Math.round(parsed.magneticFieldGain)))
+          : DEFAULT_SETTINGS.magneticFieldGain,
     };
   } catch {
     return urlRoom

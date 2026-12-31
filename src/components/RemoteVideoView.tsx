@@ -110,22 +110,34 @@ export function RemoteVideoView({
     el.addEventListener("loadeddata", markReady);
     el.addEventListener("canplay", onTrackUnmute);
     el.addEventListener("playing", markReady);
+    el.addEventListener("pause", ensurePlay);
+    el.addEventListener("stalled", ensurePlay);
+    el.addEventListener("waiting", ensurePlay);
     stream.addEventListener("addtrack", onAddTrack);
     stream.addEventListener("removetrack", onRemoveTrack);
     document.addEventListener("visibilitychange", onVisibility);
 
-    const watchdog = window.setInterval(() => {
-      if (!document.hidden) {
-        ensurePlay();
+    let rvfcId = 0;
+    const videoWithRvfc = el as HTMLVideoElement & {
+      requestVideoFrameCallback?: (cb: () => void) => number;
+      cancelVideoFrameCallback?: (id: number) => void;
+    };
+    if (typeof videoWithRvfc.requestVideoFrameCallback === "function") {
+      rvfcId = videoWithRvfc.requestVideoFrameCallback(() => {
         markReady();
-      }
-    }, 2500);
+      });
+    }
 
     return () => {
-      window.clearInterval(watchdog);
+      if (rvfcId && typeof videoWithRvfc.cancelVideoFrameCallback === "function") {
+        videoWithRvfc.cancelVideoFrameCallback(rvfcId);
+      }
       el.removeEventListener("loadeddata", markReady);
       el.removeEventListener("canplay", onTrackUnmute);
       el.removeEventListener("playing", markReady);
+      el.removeEventListener("pause", ensurePlay);
+      el.removeEventListener("stalled", ensurePlay);
+      el.removeEventListener("waiting", ensurePlay);
       stream.removeEventListener("addtrack", onAddTrack);
       stream.removeEventListener("removetrack", onRemoveTrack);
       document.removeEventListener("visibilitychange", onVisibility);
@@ -136,7 +148,7 @@ export function RemoteVideoView({
     };
   }, [stream]);
 
-  // Low-overhead (~0.3ms at 650ms cadence) fallback object scan when stream has no remote AI labels yet
+  // Low-overhead (~0.3ms at 800ms cadence) fallback object scan when stream has no remote AI labels yet
   useEffect(() => {
     if (!fallbackDetect || !onFallbackRef.current) return;
     const state = createStreamScanState();
@@ -155,7 +167,7 @@ export function RemoteVideoView({
       if (!source) return;
       const detected = scanVideoForEntities(source, state);
       onFallbackRef.current?.(detected);
-    }, 650);
+    }, 800);
 
     return () => window.clearInterval(timer);
   }, [fallbackDetect, hasLiveFrames, stream]);
@@ -176,6 +188,7 @@ export function RemoteVideoView({
           muted
           playsInline
           autoPlay
+          disablePictureInPicture
           className={`absolute inset-0 ${className} transition-opacity duration-150 ${
             hasLiveFrames ? "opacity-100" : "opacity-0"
           }`}

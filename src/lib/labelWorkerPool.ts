@@ -252,13 +252,13 @@ self.onmessage = (ev) => {
         bestY = predY;
       }
 
-      // Stationary rock-solid lock: webcam compression shimmer gives 0.85..0.96 NCC even when completely still!
-      const cameraStill = Math.abs(camShiftX) < 0.01 && Math.abs(camShiftY) < 0.01 && !shaking && camSpeed < 0.25;
-      const skipSearch = stayScore >= (cameraStill ? 0.85 : 0.94) && speed < 2.2 && !shaking && camSpeed < 0.3;
+      // Stationary rock-solid lock: webcam compression shimmer gives 0.78..0.96 NCC even when completely still!
+      const cameraStill = Math.abs(camShiftX) < 0.02 && Math.abs(camShiftY) < 0.02 && !shaking && camSpeed < 0.35;
+      const skipSearch = stayScore >= (cameraStill ? 0.78 : 0.88) && speed < 3.0 && !shaking && camSpeed < 0.35;
 
       if (!skipSearch) {
-        const coarseRange = clamp(Math.round(8 + speed * 0.06 + camSpeed * 0.85), 8, 28);
-        const distPenalty = isFastObject || shaking ? 0.0018 : 0.0045;
+        const coarseRange = clamp(Math.round(8 + speed * 0.075 + camSpeed * 1.05), 8, 30);
+        const distPenalty = isFastObject || shaking ? 0.0022 : 0.0055;
 
         for (let dy = -coarseRange; dy <= coarseRange; dy += 2) {
           const gy = clamp(scY + dy, 0, GH - 1);
@@ -334,11 +334,11 @@ self.onmessage = (ev) => {
           const dx = peakX + subX - cx;
           const dy = peakY + subY - cy;
           const stepLen = Math.hypot(dx, dy);
-          const deadzone = shaking || isFastObject ? 0.2 : stayScore >= 0.74 ? 0.72 : 0.48;
+          const deadzone = shaking || isFastObject ? 0.28 : stayScore >= 0.75 ? 0.95 : 0.65;
 
           if (stepLen > deadzone) {
-            const alpha = stepLen > 2.2 || shaking ? 0.96 : 0.82;
-            const beta = stepLen > 3 || isFastObject ? 0.32 : 0.16;
+            const alpha = stepLen > 2.8 || isFastObject ? 0.92 : stepLen > 1.4 ? 0.72 : 0.52;
+            const beta = stepLen > 3.0 || isFastObject ? 0.30 : 0.14;
             const nextCx = cx + alpha * dx;
             const nextCy = cy + alpha * dy;
             if (nextCx < 1 || nextCx > GW - 1 || nextCy < 1 || nextCy > GH - 1) {
@@ -347,13 +347,13 @@ self.onmessage = (ev) => {
             } else {
               cx = nextCx;
               cy = nextCy;
-              vx = clamp(vx * 0.55 + (beta * dx) / frameDt, -480, 480);
-              vy = clamp(vy * 0.55 + (beta * dy) / frameDt, -480, 480);
+              vx = clamp(vx * 0.58 + (beta * dx) / frameDt, -480, 480);
+              vy = clamp(vy * 0.58 + (beta * dy) / frameDt, -480, 480);
               confidence = clamp(confidence * 0.88 + peakRaw * 0.16, 0, 1);
               blurCoastFrames = 0;
 
-              if (peakRaw > 0.80 && stepLen >= 0.85 && (stepLen < 10 || isFastObject)) {
-                const rate = peakRaw > 0.88 ? 0.04 : 0.08;
+              if (peakRaw > 0.84 && stepLen >= 0.9 && stepLen < 8) {
+                const rate = peakRaw > 0.92 ? 0.03 : 0.05;
                 if (samplePatch(luma, cx, cy, halfX, halfY, freshPatch)) {
                   const keep = 1 - rate;
                   for (let k = 0; k < PATCH_LEN; k++) {
@@ -454,6 +454,7 @@ export class LabelWorkerPool {
   private slotKinds: TrackKind[] = [];
   private blobUrl: string | null = null;
   private slotCount: number;
+  private maxWorkers: number;
   private supported = typeof Worker !== "undefined" && typeof Blob !== "undefined";
   private onState: (slotIdx: number, state: WorkerTrackState) => void;
   private static readonly IDLE_TERMINATE_MS = 10_000;
@@ -463,6 +464,7 @@ export class LabelWorkerPool {
     onState: (slotIdx: number, state: WorkerTrackState) => void
   ) {
     this.slotCount = slotCount;
+    this.maxWorkers = slotCount;
     this.busy = new Uint8Array(slotCount);
     this.onState = onState;
 
@@ -514,6 +516,9 @@ export class LabelWorkerPool {
     this.cancelIdleTimer(slotIdx);
     const existing = this.workers[slotIdx];
     if (existing) return existing;
+    if (this.getActiveWorkerCount() >= this.maxWorkers) {
+      return null;
+    }
     try {
       const w = new Worker(this.blobUrl);
       w.onmessage = (ev: MessageEvent) => {
@@ -530,6 +535,26 @@ export class LabelWorkerPool {
       return w;
     } catch {
       return null;
+    }
+  }
+
+  public setMaxWorkers(limit: number): void {
+    const nextMax = Math.max(1, Math.min(this.slotCount, Math.round(limit)));
+    this.maxWorkers = nextMax;
+    let active = this.getActiveWorkerCount();
+    if (active <= nextMax) return;
+    for (let i = this.workers.length - 1; i >= 0 && active > nextMax; i--) {
+      const w = this.workers[i];
+      if (!w) continue;
+      this.cancelIdleTimer(i);
+      try {
+        w.terminate();
+      } catch {
+        // ignore terminate errors
+      }
+      this.workers[i] = null;
+      this.busy[i] = 0;
+      active--;
     }
   }
 

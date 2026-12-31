@@ -33,13 +33,18 @@ interface SpatialLabelsLayerProps {
   faceMaskScale?: number;
   calibrating?: boolean;
   roomPins?: AnchoredRoomPin[];
+  peopleProfiles?: Array<{ name: string; role?: string; notes?: string }>;
   onPlayPin?: (pin: AnchoredRoomPin) => void;
   onRemovePin?: (pinId: string) => void;
   onEditLabel?: (info: {
     trackId: number;
     label: string;
     kind: TrackKind;
+    isSelected?: boolean;
+    isSegmented?: boolean;
+    customNotes?: string;
   }) => void;
+  onSelectTrack?: (trackId: number, segment?: boolean) => void;
 }
 
 const MAX_NODES = 15;
@@ -48,11 +53,12 @@ const TWO_PI = Math.PI * 2;
 const DEG2RAD = Math.PI / 180;
 const SVG_NS = "http://www.w3.org/2000/svg";
 
-// Zero-lag tuned One Euro Filter + brief velocity lead
-const EURO_MIN_CUTOFF = 3.2;
-const EURO_BETA = 0.16;
-const EURO_D_CUTOFF = 1.4;
-const VELOCITY_LEAD_SEC = 0.028;
+// Ultra-responsive One Euro Filter + adaptive velocity lead for zero-lag fast motion
+const EURO_MIN_CUTOFF = 1.6;
+const EURO_BETA = 0.14;
+const EURO_D_CUTOFF = 1.2;
+const VELOCITY_LEAD_BASE_SEC = 0.0;
+const VELOCITY_LEAD_BOOST_SEC = 0.022;
 
 const PLANE_LABELS: Record<PlaneKind, string> = {
   wall: "стена",
@@ -108,6 +114,11 @@ interface LabelNodeRefs {
   lastTitle: string;
   lastDist: string;
   lastDetail: string;
+  segPath: SVGPathElement;
+  cornerPath: SVGPathElement;
+  lastSegState: string;
+  ocrLine: HTMLSpanElement;
+  lastOcrText: string;
 }
 
 interface PlacedRect {
@@ -191,6 +202,7 @@ export function SpatialLabelsLayer({
   stereoDepthScale = 1,
   calibrating = false,
   roomPins = [],
+  peopleProfiles = [],
   onPlayPin,
   onRemovePin,
   onEditLabel,
@@ -215,6 +227,22 @@ export function SpatialLabelsLayer({
   useEffect(() => {
     onEditLabelRef.current = onEditLabel;
   }, [onEditLabel]);
+  const peopleLookupRef = useRef<Map<string, { role: string; notes: string }>>(
+    new Map()
+  );
+  useEffect(() => {
+    const map = new Map<string, { role: string; notes: string }>();
+    for (const p of peopleProfiles) {
+      const key = p.name.trim().toLowerCase().replace(/ё/g, "е");
+      if (key) {
+        map.set(key, {
+          role: (p.role || "").trim(),
+          notes: (p.notes || "").trim(),
+        });
+      }
+    }
+    peopleLookupRef.current = map;
+  }, [peopleProfiles]);
 
   const propsRef = useRef({
     enabled,
@@ -397,6 +425,22 @@ export function SpatialLabelsLayer({
       tetherLine.style.opacity = "0";
       svg.appendChild(tetherLine);
 
+      // Dedicated segmentation & selection contour path (neon outline + soft fill)
+      const segPath = document.createElementNS(SVG_NS, "path");
+      segPath.setAttribute("fill", "none");
+      segPath.setAttribute("stroke-linecap", "round");
+      segPath.setAttribute("stroke-linejoin", "round");
+      segPath.style.opacity = "0";
+      svg.appendChild(segPath);
+
+      // Architectural AR corner brackets for AI-found / selected objects & text regions
+      const cornerPath = document.createElementNS(SVG_NS, "path");
+      cornerPath.setAttribute("fill", "none");
+      cornerPath.setAttribute("stroke-linecap", "square");
+      cornerPath.setAttribute("stroke-linejoin", "miter");
+      cornerPath.style.opacity = "0";
+      svg.appendChild(cornerPath);
+
       // 3D spatial anchor (contact shadow + perspective disc ring + glowing node)
       const anchorRoot = document.createElement("div");
       anchorRoot.setAttribute("data-spatial-pool", "1");
@@ -450,37 +494,44 @@ export function SpatialLabelsLayer({
       labelRoot.className =
         "pointer-events-none absolute top-0 left-0 will-change-transform opacity-0 origin-left hud-spatial-plate flex items-stretch overflow-hidden";
       labelRoot.style.transform = "translate3d(-200px, -200px, 0)";
-      labelRoot.style.padding = compact ? "2.5px 6px 2.5px 0" : "4px 8px 4px 0";
+      labelRoot.style.padding = compact ? "3px 6px 3px 0" : "5px 9px 5px 0";
 
       const accentBar = document.createElement("span");
       accentBar.style.cssText =
-        "width:2.5px;background:#38bdf8;flex-shrink:0;margin-right:6px;";
+        "width:3px;background:#38bdf8;flex-shrink:0;margin-right:7px;border-radius:1px;";
 
       const contentWrap = document.createElement("div");
-      contentWrap.className = "flex flex-col leading-none whitespace-nowrap min-w-0";
+      contentWrap.className = "flex flex-col leading-none min-w-0 max-w-[220px]";
 
       const headerRow = document.createElement("div");
-      headerRow.className = "flex items-baseline justify-between gap-2";
+      headerRow.className = "flex items-baseline justify-between gap-2.5 whitespace-nowrap";
 
       const title = document.createElement("span");
       title.className = compact
         ? "font-sans text-[9.5px] font-bold tracking-[0.015em] text-white"
-        : "font-sans text-[11.5px] font-bold tracking-[0.015em] text-white";
+        : "font-sans text-[12px] font-bold tracking-[0.012em] text-white";
 
       const distBadge = document.createElement("span");
       distBadge.className = compact
         ? "font-mono text-[7.5px] font-semibold text-white/75 tabular-nums"
-        : "font-mono text-[9px] font-semibold text-white/75 tabular-nums";
+        : "font-mono text-[9.5px] font-semibold text-sky-200/85 tabular-nums";
 
       const detail = document.createElement("span");
       detail.className = compact
-        ? "font-mono text-[7.5px] font-medium text-white/70 mt-[2px] tracking-tight"
-        : "font-mono text-[9px] font-medium text-white/72 mt-[2.5px] tracking-tight";
+        ? "font-mono text-[7.5px] font-medium text-white/75 mt-[2px] tracking-tight truncate"
+        : "font-mono text-[9.5px] font-medium text-slate-200/80 mt-[2.5px] tracking-tight truncate";
+
+      const ocrLine = document.createElement("span");
+      ocrLine.className = compact
+        ? "font-mono text-[8px] font-semibold text-amber-200 mt-[3px] leading-tight whitespace-normal line-clamp-2"
+        : "font-mono text-[10.5px] font-semibold text-amber-200 mt-[3.5px] leading-snug whitespace-normal line-clamp-3";
+      ocrLine.style.display = "none";
 
       headerRow.appendChild(title);
       headerRow.appendChild(distBadge);
       contentWrap.appendChild(headerRow);
       contentWrap.appendChild(detail);
+      contentWrap.appendChild(ocrLine);
       labelRoot.appendChild(accentBar);
       labelRoot.appendChild(contentWrap);
       container.appendChild(labelRoot);
@@ -530,17 +581,28 @@ export function SpatialLabelsLayer({
         lastTitle: "",
         lastDist: "",
         lastDetail: "",
+        segPath,
+        cornerPath,
+        lastSegState: "",
+        ocrLine,
+        lastOcrText: "",
       };
 
       if (!compact) {
-        labelRoot.title = "Нажмите, чтобы обновить имя или название объекта";
+        labelRoot.title = "Нажмите, чтобы выделить, сегментировать или переименовать объект";
         labelRoot.addEventListener("click", (ev) => {
           if (nodeRec.boundId < 0 || !onEditLabelRef.current) return;
           ev.stopPropagation();
+          const tr = trackerRef.current?.getSlotSnapshot(
+            nodesRef.current.indexOf(nodeRec)
+          );
           onEditLabelRef.current({
             trackId: nodeRec.boundId,
             label: nodeRec.lastTitle,
             kind: nodeRec.kind,
+            isSelected: tr?.isSelected,
+            isSegmented: tr?.isSegmented,
+            customNotes: tr?.customNotes,
           });
         });
       }
@@ -632,6 +694,9 @@ export function SpatialLabelsLayer({
       node.smoothOpacity = 0;
       node.boundId = -1;
       node.hasFilter = false;
+      node.segPath.style.opacity = "0";
+      node.cornerPath.style.opacity = "0";
+      node.lastSegState = "hidden";
       if (node.lastOpacity !== "0") {
         node.lastOpacity = "0";
         node.anchorRoot.style.opacity = "0";
@@ -657,6 +722,10 @@ export function SpatialLabelsLayer({
           if (node.lastTetherState !== "0") {
             node.tetherHalo.style.opacity = (node.smoothOpacity * 0.7).toFixed(2);
             node.tetherLine.style.opacity = (node.smoothOpacity * 0.88).toFixed(2);
+          }
+          if (node.lastSegState !== "hidden") {
+            node.segPath.style.opacity = (node.smoothOpacity * 0.75).toFixed(2);
+            node.cornerPath.style.opacity = (node.smoothOpacity * 0.85).toFixed(2);
           }
         }
       }
@@ -900,8 +969,14 @@ export function SpatialLabelsLayer({
           stereoSign !== 0
             ? stereoSign * (convBase + (dEst - 0.35) * 18 * depthMult)
             : convBase;
-        const leadPxX = clamp(tr.vx * VELOCITY_LEAD_SEC * renderW * z * leadDirX, -24, 24);
-        const leadPxY = clamp(tr.vy * VELOCITY_LEAD_SEC * renderH * z, -24, 24);
+        const objSpeedInit = Math.hypot(tr.vx, tr.vy);
+        const leadSecInit =
+          objSpeedInit > 0.08
+            ? VELOCITY_LEAD_BASE_SEC +
+              clamp((objSpeedInit - 0.08) / 0.65, 0, 1) * VELOCITY_LEAD_BOOST_SEC
+            : 0;
+        const leadPxX = clamp(tr.vx * leadSecInit * renderW * z * leadDirX, -20, 20);
+        const leadPxY = clamp(tr.vy * leadSecInit * renderH * z, -20, 20);
         const rawCx =
           tr.kind === "action"
             ? tr.segCx
@@ -943,17 +1018,17 @@ export function SpatialLabelsLayer({
           node.smoothTiltY = tr.tiltY;
           node.smoothRoll = tr.roll;
         } else {
-          if (Math.abs(tr.depth - node.smoothDepth) > 0.015) {
-            node.smoothDepth += (tr.depth - node.smoothDepth) * 0.24;
+          if (Math.abs(tr.depth - node.smoothDepth) > 0.025) {
+            node.smoothDepth += (tr.depth - node.smoothDepth) * 0.16;
           }
-          if (Math.abs(adjTiltX - node.smoothTiltX) > 1.0) {
-            node.smoothTiltX += (adjTiltX - node.smoothTiltX) * 0.28;
+          if (Math.abs(adjTiltX - node.smoothTiltX) > 1.6) {
+            node.smoothTiltX += (adjTiltX - node.smoothTiltX) * 0.16;
           }
-          if (Math.abs(tr.tiltY - node.smoothTiltY) > 1.0) {
-            node.smoothTiltY += (tr.tiltY - node.smoothTiltY) * 0.28;
+          if (Math.abs(tr.tiltY - node.smoothTiltY) > 1.6) {
+            node.smoothTiltY += (tr.tiltY - node.smoothTiltY) * 0.16;
           }
-          if (Math.abs(tr.roll - node.smoothRoll) > 1.0) {
-            node.smoothRoll += (tr.roll - node.smoothRoll) * 0.28;
+          if (Math.abs(tr.roll - node.smoothRoll) > 1.6) {
+            node.smoothRoll += (tr.roll - node.smoothRoll) * 0.16;
           }
         }
 
@@ -978,10 +1053,10 @@ export function SpatialLabelsLayer({
         node.occluded = tr.occluded;
 
         // Depth-scaled spatial scale curve + subtle gaze spotlight
-        const gazeBoost = gazeFocusedNodeId === tr.id ? 1.1 : 1;
+        const gazeBoost = gazeFocusedNodeId === tr.id ? 1.1 : tr.isAiAnnotation ? 1.06 : 1;
         const targetScale = clamp(
-          (0.72 + Math.pow(node.smoothDepth, 1.05) * 0.56) * gazeBoost,
-          0.68,
+          (0.76 + Math.pow(node.smoothDepth, 1.0) * 0.48) * gazeBoost,
+          0.72,
           1.34
         );
 
@@ -1002,27 +1077,27 @@ export function SpatialLabelsLayer({
           const dtSec = clamp((nowMs - node.lastFilterMs) / 1000, 0.004, 0.08);
           node.lastFilterMs = nowMs;
           const rawDist = Math.hypot(targetX - node.smoothX, targetY - node.smoothY);
-          if (stationaryObj && rawDist < 1.8) {
+          if (stationaryObj && rawDist < 2.2) {
             node.xPrev = node.smoothX;
             node.yPrev = node.smoothY;
             node.dxPrev = 0;
             node.dyPrev = 0;
           } else {
             const objDyn = clamp(
-              Math.max(tr.motionEnergy * 0.7, (Math.hypot(tr.vx, tr.vy) - 0.04) / 0.55),
+              Math.max(tr.motionEnergy * 0.6, (Math.hypot(tr.vx, tr.vy) - 0.05) / 0.4),
               0,
               1
             );
-            const dyn = Math.max(shakeLevel, objDyn);
+            const dyn = Math.max(shakeLevel * 0.85, objDyn);
             const prevDist = Math.hypot(targetX - node.xPrev, targetY - node.yPrev);
-            if (prevDist > 14 || dyn > 0.45) {
+            if (prevDist > 90) {
               node.xPrev = targetX;
               node.yPrev = targetY;
               node.smoothX = targetX;
               node.smoothY = targetY;
             } else {
-              const minCutoff = EURO_MIN_CUTOFF + dyn * 5.0;
-              const beta = EURO_BETA + dyn * 0.14;
+              const minCutoff = EURO_MIN_CUTOFF + dyn * 7.0;
+              const beta = EURO_BETA + dyn * 0.22;
               const dAlpha = euroAlpha(EURO_D_CUTOFF, dtSec);
               const fDx = dAlpha * ((targetX - node.xPrev) / dtSec) + (1 - dAlpha) * node.dxPrev;
               const fDy = dAlpha * ((targetY - node.yPrev) / dtSec) + (1 - dAlpha) * node.dyPrev;
@@ -1036,8 +1111,8 @@ export function SpatialLabelsLayer({
               node.smoothY = node.yPrev;
             }
           }
-          if (Math.abs(targetScale - node.smoothScale) >= 0.01) {
-            node.smoothScale += (targetScale - node.smoothScale) * 0.28;
+          if (Math.abs(targetScale - node.smoothScale) >= 0.015) {
+            node.smoothScale += (targetScale - node.smoothScale) * 0.18;
           }
         }
 
@@ -1053,18 +1128,35 @@ export function SpatialLabelsLayer({
         }
 
         let subParts = "";
-        if (tr.action) subParts = tr.action;
-        const planeHint = PLANE_LABELS[tr.plane];
-        if (planeHint && tr.kind === "object") {
-          subParts = subParts ? `${subParts} · ${planeHint}` : planeHint;
+        const realDesc = (tr.customNotes || tr.detail || "").trim();
+        if (tr.kind === "person") {
+          const normName = tr.label.trim().toLowerCase().replace(/ё/g, "е");
+          const profile = peopleLookupRef.current.get(normName);
+          if (profile) {
+            const memText = [profile.role, profile.notes].filter(Boolean).join(" · ").slice(0, 48);
+            if (memText) subParts = memText;
+          }
         }
-        if (!tr.action && tr.detail) {
-          subParts = subParts ? `${subParts} · ${tr.detail}` : tr.detail;
+        if (realDesc) {
+          subParts = subParts ? `${subParts} · ${realDesc}` : realDesc;
+        }
+        if (tr.action) {
+          subParts = subParts ? `${tr.action} · ${subParts}` : tr.action;
+        }
+        if (!subParts && tr.kind === "object" && !tr.isAiAnnotation) {
+          const planeHint = PLANE_LABELS[tr.plane];
+          if (planeHint) subParts = planeHint;
         }
         if (subParts !== node.lastDetail) {
           node.lastDetail = subParts;
           node.detail.textContent = subParts;
           node.detail.style.display = subParts ? "block" : "none";
+        }
+        const nextOcr = tr.ocrText ? tr.ocrText.trim() : "";
+        if (nextOcr !== node.lastOcrText) {
+          node.lastOcrText = nextOcr;
+          node.ocrLine.textContent = nextOcr;
+          node.ocrLine.style.display = nextOcr ? "block" : "none";
         }
 
         depthOrder[validActive++] = s;
@@ -1154,12 +1246,13 @@ export function SpatialLabelsLayer({
         }
 
         const dispToTarget = Math.hypot(chosenX - node.labelX, chosenY - node.labelY);
-        if (dispToTarget > 96) {
+        if (dispToTarget > 110) {
           node.labelX = chosenX;
           node.labelY = chosenY;
-        } else if (dispToTarget >= 1.2) {
-          node.labelX += (chosenX - node.labelX) * 0.42;
-          node.labelY += (chosenY - node.labelY) * 0.42;
+        } else if (dispToTarget >= 1.8) {
+          const layoutLerp = Math.hypot(tr.vx, tr.vy) > 0.12 || shakeLevel > 0.2 ? 0.52 : 0.28;
+          node.labelX += (chosenX - node.labelX) * layoutLerp;
+          node.labelY += (chosenY - node.labelY) * layoutLerp;
         }
 
         // Depth-weighted parallax & stereo pop-out for unmistakable 3D spatial depth illusion
@@ -1170,15 +1263,15 @@ export function SpatialLabelsLayer({
         const labelExtraZ = zOffsetPx + 38;
         const labelStereoPop = stereoSign !== 0 ? stereoSign * 3.5 * depthMult : 0;
 
-        const depthFade = 0.58 + Math.pow(node.smoothDepth, 0.85) * 0.41;
+        const depthFade = 0.62 + Math.pow(node.smoothDepth, 0.85) * 0.38;
         const occFactor = node.occluded ? 0.78 : 1.0;
-        const gazeAlpha = gazeFocusedNodeId === tr.id ? 1.0 : 0.98;
+        const gazeAlpha = gazeFocusedNodeId === tr.id || tr.isAiAnnotation ? 1.0 : 0.98;
         const targetOpacity = clamp(
-          (tr.confidence - 0.12) * 1.45 * depthFade * occFactor,
+          (tr.confidence - 0.12) * 1.5 * depthFade * occFactor,
           0,
           gazeAlpha
         );
-        node.smoothOpacity += (targetOpacity - node.smoothOpacity) * 0.4;
+        node.smoothOpacity += (targetOpacity - node.smoothOpacity) * 0.25;
 
         const zStr = String(12 + Math.round(node.smoothDepth * 28));
         if (zStr !== node.lastZIndex) {
@@ -1188,39 +1281,43 @@ export function SpatialLabelsLayer({
         }
 
         const canTapLabel = Boolean(!isCompact && onEditLabelRef.current);
-        const kindKey = `${node.kind}:${node.occluded ? 1 : 0}:${canTapLabel ? 1 : 0}`;
+        const accentHex = tr.isAiAnnotation
+          ? tr.highlightColor === "amber"
+            ? "#fbbf24"
+            : tr.highlightColor === "rose"
+              ? "#fb7185"
+              : tr.highlightColor === "violet"
+                ? "#c084fc"
+                : tr.highlightColor === "emerald"
+                  ? "#34d399"
+                  : "#38bdf8"
+          : node.kind === "person"
+            ? "#34d399"
+            : node.kind === "action"
+              ? "#fbbf24"
+              : node.occluded
+                ? "#7dd3fc"
+                : "#38bdf8";
+        const kindKey = `${node.kind}:${node.occluded ? 1 : 0}:${canTapLabel ? 1 : 0}:${tr.isAiAnnotation ? 1 : 0}:${accentHex}`;
         if (kindKey !== node.lastKindStyle) {
           node.lastKindStyle = kindKey;
           node.labelRoot.className = `${
             canTapLabel ? "pointer-events-auto cursor-pointer" : "pointer-events-none"
           } absolute top-0 left-0 will-change-transform origin-left flex items-stretch overflow-hidden ${
-            node.occluded ? "hud-spatial-plate-occ" : "hud-spatial-plate"
+            tr.isAiAnnotation
+              ? "hud-spatial-plate-ai"
+              : node.occluded
+                ? "hud-spatial-plate-occ"
+                : "hud-spatial-plate"
           }`;
           node.labelRoot.style.pointerEvents = canTapLabel ? "auto" : "none";
-          if (node.kind === "person") {
-            node.accentBar.style.background = "#34d399";
-            node.anchorCore.style.background = "#34d399";
-            node.surfaceRing.style.borderColor = "rgba(52,211,153,0.85)";
-            node.tetherLine.setAttribute("stroke", "rgba(110,231,183,0.92)");
-            node.anchorPulse.style.display = "none";
-          } else if (node.kind === "action") {
-            node.accentBar.style.background = "#fbbf24";
-            node.anchorCore.style.background = "#fbbf24";
-            node.surfaceRing.style.borderColor = "rgba(251,191,36,0.88)";
-            node.tetherLine.setAttribute("stroke", "rgba(252,211,77,0.92)");
-            node.anchorPulse.style.display = "block";
-          } else {
-            node.accentBar.style.background = node.occluded ? "#7dd3fc" : "#38bdf8";
-            node.anchorCore.style.background = "#ffffff";
-            node.surfaceRing.style.borderColor = node.occluded
-              ? "rgba(125,211,252,0.72)"
-              : "rgba(255,255,255,0.82)";
-            node.tetherLine.setAttribute(
-              "stroke",
-              node.occluded ? "rgba(125,211,252,0.78)" : "rgba(255,255,255,0.88)"
-            );
-            node.anchorPulse.style.display = "none";
-          }
+          node.labelRoot.style.borderColor = tr.isAiAnnotation ? `${accentHex}99` : "";
+          node.accentBar.style.background = accentHex;
+          node.anchorCore.style.background = tr.isAiAnnotation || node.kind !== "object" ? accentHex : "#ffffff";
+          node.surfaceRing.style.borderColor = `${accentHex}d9`;
+          node.tetherLine.setAttribute("stroke", `${accentHex}eb`);
+          // Keep anchors solid and calm (no distracting blinking ping ring)
+          node.anchorPulse.style.display = "none";
         }
 
         const rawTiltX = node.smoothTiltX;
@@ -1230,9 +1327,9 @@ export function SpatialLabelsLayer({
         // Grounded 3D anchor transform (sits on surface plane with real perspective ellipse)
         const ax = node.smoothX + pOffX * 0.45;
         const ay = node.smoothY + pOffY * 0.45;
-        const nextAnchorTransform = `translate3d(${ax.toFixed(1)}px, ${ay.toFixed(
-          1
-        )}px, ${zOffsetPx.toFixed(1)}px)`;
+        const nextAnchorTransform = `translate3d(${Math.round(ax)}px, ${Math.round(
+          ay
+        )}px, ${Math.round(zOffsetPx)}px)`;
         if (nextAnchorTransform !== node.lastAnchorTransform) {
           node.lastAnchorTransform = nextAnchorTransform;
           node.anchorRoot.style.transform = nextAnchorTransform;
@@ -1271,11 +1368,13 @@ export function SpatialLabelsLayer({
         const cssRx = clamp(rawTiltX * 0.28 + gyroPitch * 0.14, -22, 22);
         const cssRy = clamp(rawTiltY * 0.36 + (node.smoothX / cw - 0.5) * -14, -26, 26);
         const cssRz = clamp(rawRoll * 0.28, -14, 14);
-        const nextLabelTransform = `translate3d(${pxFinal.toFixed(1)}px, ${pyFinal.toFixed(
-          1
-        )}px, ${labelExtraZ.toFixed(1)}px) rotateX(${cssRx.toFixed(1)}deg) rotateY(${cssRy.toFixed(
-          1
-        )}deg) rotateZ(${cssRz.toFixed(1)}deg) scale(${node.smoothScale.toFixed(3)})`;
+        const nextLabelTransform = `translate3d(${Math.round(pxFinal)}px, ${Math.round(
+          pyFinal
+        )}px, ${Math.round(labelExtraZ)}px) rotateX(${Math.round(
+          cssRx
+        )}deg) rotateY(${Math.round(cssRy)}deg) rotateZ(${Math.round(
+          cssRz
+        )}deg) scale(${node.smoothScale.toFixed(2)})`;
         if (nextLabelTransform !== node.lastLabelTransform) {
           node.lastLabelTransform = nextLabelTransform;
           node.labelRoot.style.transform = nextLabelTransform;
@@ -1307,6 +1406,107 @@ export function SpatialLabelsLayer({
           node.tetherLine.setAttribute("stroke-dasharray", dash);
           node.tetherHalo.style.opacity = (node.smoothOpacity * 0.68).toFixed(2);
           node.tetherLine.style.opacity = (node.smoothOpacity * 0.88).toFixed(2);
+        }
+
+        // Live segmentation contour, AI spatial bounding frame, and corner brackets in stream
+        if (
+          tr.isSelected ||
+          tr.isSegmented ||
+          tr.isAiAnnotation ||
+          (tr.polygon && tr.polygon.length >= 3)
+        ) {
+          const stereoDepthShift =
+            stereoSign !== 0
+              ? stereoSign * (convBase + (node.smoothDepth - 0.35) * 18 * depthMult)
+              : convBase;
+          const objSpeed = Math.hypot(tr.vx, tr.vy);
+          const leadSec =
+            objSpeed > 0.08
+              ? VELOCITY_LEAD_BASE_SEC +
+                clamp((objSpeed - 0.08) / 0.65, 0, 1) * VELOCITY_LEAD_BOOST_SEC
+              : 0;
+          const leadPxX = clamp(tr.vx * leadSec * renderW * z * leadDirX, -20, 20);
+          const leadPxY = clamp(tr.vy * leadSec * renderH * z, -20, 20);
+          const strokeCol =
+            tr.highlightColor === "cyan"
+              ? "#22d3ee"
+              : tr.highlightColor === "amber"
+                ? "#fbbf24"
+                : tr.highlightColor === "rose"
+                  ? "#fb7185"
+                  : tr.highlightColor === "violet"
+                    ? "#c084fc"
+                    : "#34d399";
+          const fillCol =
+            tr.highlightColor === "cyan"
+              ? "rgba(34,211,238,0.14)"
+              : tr.highlightColor === "amber"
+                ? "rgba(251,191,36,0.16)"
+                : tr.highlightColor === "rose"
+                  ? "rgba(251,113,133,0.15)"
+                  : tr.highlightColor === "violet"
+                    ? "rgba(192,132,252,0.15)"
+                    : "rgba(52,211,153,0.15)";
+
+          const [bLeft, bTop] = projectWarp(
+            tr.cx - tr.w * 0.5,
+            tr.cy - tr.h * 0.5,
+            stereoDepthShift,
+            leadPxX,
+            leadPxY
+          );
+          const [bRight, bBottom] = projectWarp(
+            tr.cx + tr.w * 0.5,
+            tr.cy + tr.h * 0.5,
+            stereoDepthShift,
+            leadPxX,
+            leadPxY
+          );
+          const rX = Math.min(bLeft, bRight);
+          const rY = Math.min(bTop, bBottom);
+          const rW = Math.max(16, Math.abs(bRight - bLeft));
+          const rH = Math.max(16, Math.abs(bBottom - bTop));
+
+          let segD = "";
+          if (tr.polygon && tr.polygon.length >= 3 && tr.isSegmented) {
+            const polyCoords = tr.polygon.map(([px, py]) => {
+              const [sx, sy] = projectWarp(px, py, stereoDepthShift, leadPxX, leadPxY);
+              return `${sx.toFixed(1)},${sy.toFixed(1)}`;
+            });
+            segD = `M${polyCoords.join(" L")} Z`;
+          } else {
+            const cr = Math.min(8, rW * 0.14, rH * 0.14);
+            segD = `M${(rX + cr).toFixed(1)},${rY.toFixed(1)} h${(rW - 2 * cr).toFixed(1)} a${cr},${cr} 0 0 1 ${cr},${cr} v${(rH - 2 * cr).toFixed(1)} a${cr},${cr} 0 0 1 -${cr},${cr} h-${(rW - 2 * cr).toFixed(1)} a${cr},${cr} 0 0 1 -${cr},-${cr} v-${(rH - 2 * cr).toFixed(1)} a${cr},${cr} 0 0 1 ${cr},-${cr} Z`;
+          }
+
+          // Crisp architectural corner brackets [  ] around highlighted/AI target
+          const brk = Math.max(8, Math.min(24, Math.min(rW, rH) * 0.24));
+          const cornerD =
+            `M${rX.toFixed(1)},${(rY + brk).toFixed(1)} L${rX.toFixed(1)},${rY.toFixed(1)} L${(rX + brk).toFixed(1)},${rY.toFixed(1)} ` +
+            `M${(rX + rW - brk).toFixed(1)},${rY.toFixed(1)} L${(rX + rW).toFixed(1)},${rY.toFixed(1)} L${(rX + rW).toFixed(1)},${(rY + brk).toFixed(1)} ` +
+            `M${(rX + rW).toFixed(1)},${(rY + rH - brk).toFixed(1)} L${(rX + rW).toFixed(1)},${(rY + rH).toFixed(1)} L${(rX + rW - brk).toFixed(1)},${(rY + rH).toFixed(1)} ` +
+            `M${(rX + brk).toFixed(1)},${(rY + rH).toFixed(1)} L${rX.toFixed(1)},${(rY + rH).toFixed(1)} L${rX.toFixed(1)},${(rY + rH - brk).toFixed(1)}`;
+
+          const segState = `${segD}|${cornerD}|${strokeCol}|${tr.isSegmented ? 1 : 0}|${tr.isAiAnnotation ? 1 : 0}`;
+          if (segState !== node.lastSegState) {
+            node.lastSegState = segState;
+            node.segPath.setAttribute("d", segD);
+            node.segPath.setAttribute("fill", fillCol);
+            node.segPath.setAttribute("stroke", strokeCol);
+            node.segPath.setAttribute("stroke-width", tr.isSegmented ? "2.0" : "1.1");
+            node.segPath.setAttribute("stroke-opacity", tr.isSegmented ? "0.95" : "0.52");
+            node.segPath.setAttribute("stroke-dasharray", tr.isSegmented ? "6,4" : "none");
+            node.segPath.style.opacity = Math.max(0.75, node.smoothOpacity).toFixed(2);
+
+            node.cornerPath.setAttribute("d", cornerD);
+            node.cornerPath.setAttribute("stroke", strokeCol);
+            node.cornerPath.setAttribute("stroke-width", tr.isAiAnnotation ? "2.6" : "2.0");
+            node.cornerPath.style.opacity = Math.max(0.88, node.smoothOpacity).toFixed(2);
+          }
+        } else if (node.lastSegState !== "hidden") {
+          node.lastSegState = "hidden";
+          node.segPath.style.opacity = "0";
+          node.cornerPath.style.opacity = "0";
         }
       }
 

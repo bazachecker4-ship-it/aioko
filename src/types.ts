@@ -57,6 +57,8 @@ export interface HudNotice {
   text: string;
   kind: "memory" | "person" | "system" | "error";
   createdAt: number;
+  count?: number;
+  priority?: "low" | "normal" | "high";
 }
 
 export interface SpatialPin {
@@ -76,7 +78,42 @@ export interface SpatialPin {
   audioUrl?: string;
 }
 
-export type MeshNodeRole = "viewer" | "sensor";
+export type MeshNodeRole = "viewer" | "sensor" | "compute" | "beacon";
+
+export type EcoModeSetting = "auto" | "off" | "force";
+
+export type DevicePerformanceTier = "low" | "balanced" | "high";
+
+export interface DeviceCapabilityProfile {
+  tier: DevicePerformanceTier;
+  cpuCores: number;
+  memoryGb: number | null;
+  hasHardwareGpu: boolean;
+  powerScore: number;
+  networkType: string | null;
+  downlinkMbps: number | null;
+  rttMs: number | null;
+  networkSignature: string;
+  maxWorkers: number;
+  workerFrameSkip: number;
+  idealCameraWidth: number;
+  idealCameraHeight: number;
+  idealCameraFps: number;
+  visionIntervalScale: number;
+  maxRemoteVideoStreams: number;
+}
+
+export interface MeshCapabilities {
+  camera: boolean;
+  mic: boolean;
+  ble: boolean;
+  ai: boolean;
+  tier?: DevicePerformanceTier;
+  cores?: number;
+  memoryGb?: number;
+  powerScore?: number;
+  activeTasks?: number;
+}
 
 export interface RemoteTrackedEntity {
   label: string;
@@ -97,6 +134,7 @@ export interface MeshNodeTelemetry {
   role: MeshNodeRole;
   /** Angle in degrees (-180..180) relative to primary room forward vector */
   bearingDeg: number;
+  compassDeg?: number | null;
   scene: string;
   entities: RemoteTrackedEntity[];
   facesCount: number;
@@ -108,6 +146,120 @@ export interface MeshNodeTelemetry {
   updatedAtMs: number;
   p2pStatus?: "connecting" | "open" | "closed";
   p2pLatencyMs?: number | null;
+  computeScore?: number;
+  isLeader?: boolean;
+  thermalThrottled?: boolean;
+  capabilities?: MeshCapabilities;
+  bleSummary?: string;
+  streamWatchersCount?: number;
+  activeTasksCount?: number;
+  sensorField?: MeshSensorFieldSnapshot;
+}
+
+export interface MeshSensorFieldSnapshot {
+  magneticUt: number | null;
+  magneticDeltaUt: number | null;
+  magneticMicroUt: number | null;
+  magneticVector?: { x: number; y: number; z: number } | null;
+  vectorTiltDeg?: number | null;
+  headingJitterDeg: number;
+  accelVibration: number;
+  gyroRateDegS?: number;
+  emAnomalyPct: number;
+  networkRttMs: number | null;
+  rttJitterMs: number | null;
+  lux?: number | null;
+  updatedAtMs: number;
+}
+
+export type PeerAcceptanceState = "pending" | "accepted" | "dismissed";
+
+export interface PendingDevicePrompt {
+  id: string;
+  kind: "mesh-peer" | "local-camera";
+  nodeId?: string;
+  cameraDeviceId?: string;
+  name: string;
+  role?: MeshNodeRole;
+  bearingDeg?: number;
+  scene?: string;
+  previewJpg?: string;
+  capabilities?: MeshCapabilities;
+  createdAtMs: number;
+}
+
+export type SwarmDropKind = "text" | "ocr" | "frame" | "link";
+
+export interface SwarmDrop {
+  id: string;
+  seq?: number;
+  fromNodeId: string;
+  fromName: string;
+  targetNodeId: string;
+  kind: SwarmDropKind;
+  text?: string;
+  url?: string;
+  imageJpg?: string;
+  ts: number;
+}
+
+export type SwarmTaskKind = "watch" | "hd-snap" | "ai-detect" | "locate" | "cross-search";
+export type SwarmTaskStatus = "queued" | "running" | "done" | "error";
+
+export interface SwarmTask {
+  id: string;
+  fromNodeId: string;
+  fromName: string;
+  targetNodeId: string;
+  kind: SwarmTaskKind;
+  query?: string;
+  imageJpg?: string;
+  status: SwarmTaskStatus;
+  resultText?: string;
+  resultImageJpg?: string;
+  createdAtMs: number;
+  updatedAtMs: number;
+}
+
+export interface SwarmCrossSearchHit {
+  nodeId: string;
+  nodeName: string;
+  matchText: string;
+  imageJpg?: string;
+  entities?: RemoteTrackedEntity[];
+  ts: number;
+}
+
+export interface MemoryTombstone {
+  id: string;
+  kind: "person" | "memory" | "alias";
+  deletedAtMs: number;
+}
+
+export interface MemorySyncBundle {
+  msgId?: string;
+  people?: PersonMemory[];
+  memories?: FactMemory[];
+  aliases?: Array<{
+    rawKey: string;
+    rawLabel: string;
+    customLabel: string;
+    kind?: "person" | "object" | "action" | "device" | "text" | "hazard";
+    notes?: string;
+    color?: string;
+    segmented?: boolean;
+    updatedAtMs: number;
+  }>;
+  tombstones?: MemoryTombstone[];
+  ts: number;
+}
+
+export interface SwarmActivityEntry {
+  id: string;
+  kind: "drop" | "task" | "memory" | "leader" | "locate" | "ping" | "message" | "p2p";
+  title: string;
+  detail?: string;
+  ts: number;
 }
 
 export interface CameraDeviceOption {
@@ -134,6 +286,7 @@ export interface StreamFilterTelemetry {
 }
 
 export interface AssistantSettings {
+  videoEnabled: boolean;
   cardboardMode: boolean;
   immersionMode: boolean;
   cardboardEyeGapPx: number;
@@ -172,6 +325,13 @@ export interface AssistantSettings {
   bluetoothAudioOutputId?: string;
   activeStreamFilters: StreamFilterId[];
   streamFilterSensitivity: number;
+  hapticsEnabled: boolean;
+  wakeLockEnabled: boolean;
+  ecoMode: EcoModeSetting;
+  swarmAutoOffload: boolean;
+  swarmSyncMemory: boolean;
+  anomalySearchMode: boolean;
+  magneticFieldGain: number;
 }
 
 export type RemoteOpticsPatch = Partial<

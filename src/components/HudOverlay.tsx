@@ -1,16 +1,20 @@
-import type { MutableRefObject } from "react";
+import { useEffect, useRef, useState, type MutableRefObject } from "react";
+import { Loader2, ScanSearch, Search, Type, X } from "lucide-react";
 import { AudioVisualizer } from "./AudioVisualizer";
+import { OfflineIndicator } from "./OfflineIndicator";
 import type {
   HudNotice,
   LiveConnectionState,
   LiveMetrics,
   MeshNodeTelemetry,
+  PendingDevicePrompt,
   TranscriptEntry,
 } from "../types";
 
 interface HudOverlayProps {
   eyeOffsetPx: number;
   isStereo: boolean;
+  darkSurface?: boolean;
   state: LiveConnectionState;
   isMuted: boolean;
   audioLevel: number;
@@ -43,6 +47,19 @@ interface HudOverlayProps {
   onOpenMesh?: () => void;
   onOpenBluetooth?: () => void;
   onSelectMeshNode?: (node: MeshNodeTelemetry) => void;
+  aiAnnotationCount?: number;
+  isAnnotating?: boolean;
+  onQuickAnnotate?: (query: string, mode: "object" | "text" | "highlight") => void;
+  onClearAnnotations?: () => void;
+  isOnline?: boolean;
+  outboxCount?: number;
+  ecoActive?: boolean;
+  hasMobileBottomDock?: boolean;
+  pendingPrompts?: PendingDevicePrompt[];
+  onAcceptDevicePrompt?: (promptId: string) => void;
+  onDismissDevicePrompt?: (promptId: string) => void;
+  onAcceptAllDevicePrompts?: () => void;
+  onDismissAllDevicePrompts?: () => void;
 }
 
 const STATE_LABELS: Record<LiveConnectionState, string> = {
@@ -56,6 +73,7 @@ const STATE_LABELS: Record<LiveConnectionState, string> = {
 export function HudOverlay({
   eyeOffsetPx,
   isStereo,
+  darkSurface = false,
   state,
   isMuted,
   audioLevel,
@@ -88,8 +106,73 @@ export function HudOverlay({
   onOpenMesh,
   onOpenBluetooth,
   onSelectMeshNode,
+  aiAnnotationCount = 0,
+  isAnnotating = false,
+  onQuickAnnotate,
+  onClearAnnotations,
+  isOnline = true,
+  outboxCount = 0,
+  ecoActive = false,
+  hasMobileBottomDock = false,
+  pendingPrompts = [],
+  onAcceptDevicePrompt,
+  onDismissDevicePrompt,
+  onAcceptAllDevicePrompts,
+  onDismissAllDevicePrompts,
 }: HudOverlayProps) {
+  const [annotateOpen, setAnnotateOpen] = useState(false);
+  const [annotateQuery, setAnnotateQuery] = useState("");
+  const annotateInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    if (annotateOpen) {
+      annotateInputRef.current?.focus();
+    }
+  }, [annotateOpen]);
+
+  const submitQuickAnnotate = (mode: "object" | "text" | "highlight", overrideQuery?: string) => {
+    if (!onQuickAnnotate || isAnnotating) return;
+    const raw = (overrideQuery ?? annotateQuery).trim();
+    const q = raw || (mode === "text" ? "весь читаемый текст в кадре" : "");
+    if (!q) {
+      annotateInputRef.current?.focus();
+      return;
+    }
+    onQuickAnnotate(q, mode);
+    if (mode !== "text") {
+      setAnnotateOpen(false);
+    }
+  };
+
   const isLive = state === "listening" || state === "speaking";
+  const topScrimActive = !immersionMode && !darkSurface && !isStereo;
+  const topDarkInk = darkSurface || topScrimActive;
+  const inkMain = darkSurface ? "text-white" : "text-zinc-950";
+  const inkSub = darkSurface ? "text-slate-300" : "text-zinc-900/85";
+  const inkDim = darkSurface ? "text-slate-400/80" : "text-zinc-900/50";
+  const topMain = topDarkInk ? "text-white" : "text-zinc-950";
+  const topSub = topDarkInk ? "text-slate-200/90" : "text-zinc-900/85";
+  const topDim = topDarkInk ? "text-white/40" : "text-zinc-900/50";
+  const topEmerald = topDarkInk ? "text-emerald-300" : "text-emerald-950";
+  const topSky = topDarkInk ? "text-sky-300" : "text-sky-950";
+  const topRose = topDarkInk ? "text-rose-300" : "text-rose-900";
+  const topAmber = topDarkInk ? "text-amber-300" : "text-amber-900";
+  const inkEmerald = darkSurface ? "text-emerald-300" : "text-emerald-950";
+  const inkRose = darkSurface ? "text-rose-300" : "text-rose-900";
+  const haloCls = darkSurface ? "" : "hud-label-ink";
+  const haloTextCls = topDarkInk ? "" : "hud-text";
+  const haloSubTopCls = topDarkInk ? "" : "hud-label-ink-sub";
+  const haloTopCls = topDarkInk ? "" : "hud-label-ink";
+  const haloTextStrongCls = darkSurface ? "" : "hud-text-strong";
+  const iconInkCls = darkSurface ? "" : "hud-icon-ink";
+  const reticleStroke = darkSurface ? "#f8fafc" : "#09090b";
+  const reticleDot = darkSurface
+    ? state === "speaking"
+      ? "#34d399"
+      : "rgba(248,250,252,0.85)"
+    : state === "speaking"
+      ? "#050507"
+      : "rgba(9,9,11,0.8)";
 
   const translateStyle = {
     transform: `translate3d(${eyeOffsetPx}px, 0, 0)`,
@@ -121,6 +204,9 @@ export function HudOverlay({
   if (showSpatialLabels && trackedCount > 0) {
     metricParts.push(`метки ${trackedCount}`);
   }
+  if (showSpatialLabels && aiAnnotationCount > 0) {
+    metricParts.push(`ИИ-рамки ${aiAnnotationCount}`);
+  }
   if (showSpatialLabels && detectMs !== null && !isStereo) {
     metricParts.push(`обзор ${detectMs}мс`);
   }
@@ -143,6 +229,9 @@ export function HudOverlay({
         : `BT ${bluetoothCount}`
     );
   }
+  if (ecoActive) {
+    metricParts.push("ЭКО");
+  }
 
   return (
     <div
@@ -153,37 +242,39 @@ export function HudOverlay({
       {!immersionMode ? (
         <div
           className={`flex flex-col gap-0.5 hud-safe-top ${
-            isStereo ? "px-4 pt-3" : "hud-safe-x pt-3"
-          }`}
+            topScrimActive ? "hud-top-scrim pb-5" : ""
+          } ${isStereo ? "px-4 pt-3" : "hud-safe-x pt-3"}`}
         >
         <div
-          className={`flex items-center gap-2 font-mono tracking-wider hud-text ${
+          className={`flex items-center gap-2 font-mono tracking-wider ${haloTextCls} ${
             isStereo ? "text-[9px]" : "text-[11px]"
           }`}
         >
-          <span className="font-bold text-zinc-950">ОКО</span>
-          <span aria-hidden="true" className="text-zinc-900/55">
+          <span className={`font-bold ${topMain}`}>ОКО</span>
+          <span aria-hidden="true" className={topDim}>
             ·
           </span>
           <span
             className={`inline-flex items-center gap-1.5 font-semibold ${
               state === "error"
-                ? "text-rose-900"
+                ? topRose
                 : state === "speaking"
-                  ? "text-zinc-950"
+                  ? topMain
                   : state === "listening"
-                    ? "text-emerald-950"
-                    : "text-zinc-900/85"
+                    ? topEmerald
+                    : topSub
             }`}
           >
             {isLive && (
               <span
                 className={`inline-block rounded-full ${
                   state === "speaking"
-                    ? "bg-zinc-950 hud-live-pulse"
+                    ? topDarkInk
+                      ? "bg-white hud-live-pulse"
+                      : "bg-zinc-950 hud-live-pulse"
                     : isMuted
-                      ? "bg-zinc-700/70"
-                      : "bg-emerald-700 hud-live-pulse"
+                      ? "bg-zinc-500/70"
+                      : "bg-emerald-400 hud-live-pulse"
                 }`}
                 style={{ width: 5, height: 5 }}
               />
@@ -194,17 +285,17 @@ export function HudOverlay({
           </span>
           {!isStereo && (
             <>
-              <span aria-hidden="true" className="text-zinc-900/50">
+              <span aria-hidden="true" className={topDim}>
                 ·
               </span>
-              <span className="text-zinc-900/80 font-medium">
+              <span className={`${topSub} font-medium`}>
                 {isSynced ? "облако" : "локально"}
               </span>
             </>
           )}
           {meshConnected && (
             <>
-              <span aria-hidden="true" className="text-zinc-900/50">
+              <span aria-hidden="true" className={topDim}>
                 ·
               </span>
               {onOpenMesh ? (
@@ -215,7 +306,7 @@ export function HudOverlay({
                     onOpenMesh();
                   }}
                   className={`pointer-events-auto font-semibold hover:opacity-75 transition-opacity cursor-pointer ${
-                    meshNodesCount > 0 ? "text-emerald-950" : "text-zinc-900/80"
+                    meshNodesCount > 0 ? topEmerald : topSub
                   }`}
                 >
                   {meshNodesCount > 0 ? `в сети ${meshNodesCount}` : "сеть онлайн"}
@@ -223,7 +314,7 @@ export function HudOverlay({
               ) : (
                 <span
                   className={`font-semibold ${
-                    meshNodesCount > 0 ? "text-emerald-950" : "text-zinc-900/80"
+                    meshNodesCount > 0 ? topEmerald : topSub
                   }`}
                 >
                   {meshNodesCount > 0 ? `в сети ${meshNodesCount}` : "сеть онлайн"}
@@ -233,7 +324,7 @@ export function HudOverlay({
           )}
           {bluetoothCount > 0 && (
             <>
-              <span aria-hidden="true" className="text-zinc-900/50">
+              <span aria-hidden="true" className={topDim}>
                 ·
               </span>
               {onOpenBluetooth ? (
@@ -244,7 +335,7 @@ export function HudOverlay({
                     onOpenBluetooth();
                   }}
                   className={`pointer-events-auto font-semibold hover:opacity-75 transition-opacity cursor-pointer ${
-                    bluetoothAlert ? "text-amber-900 hud-live-pulse" : "text-sky-950"
+                    bluetoothAlert ? `${topAmber} hud-live-pulse` : topSky
                   }`}
                 >
                   {bluetoothAlert ? "BT препятствие" : `BT ${bluetoothCount}`}
@@ -252,7 +343,7 @@ export function HudOverlay({
               ) : (
                 <span
                   className={`font-semibold ${
-                    bluetoothAlert ? "text-amber-900 hud-live-pulse" : "text-sky-950"
+                    bluetoothAlert ? `${topAmber} hud-live-pulse` : topSky
                   }`}
                 >
                   {bluetoothAlert ? "BT препятствие" : `BT ${bluetoothCount}`}
@@ -260,12 +351,20 @@ export function HudOverlay({
               )}
             </>
           )}
+          {(!isOnline || outboxCount > 0) && (
+            <>
+              <span aria-hidden="true" className={topDim}>
+                ·
+              </span>
+              <OfflineIndicator isOnline={isOnline} outboxCount={outboxCount} compact />
+            </>
+          )}
         </div>
 
         {/* Bare monospace real-time FPS & latency telemetry */}
         {showMetrics && metricParts.length > 0 && (
           <div
-            className={`font-mono font-medium tabular-nums text-zinc-900/85 hud-label-ink-sub leading-tight ${
+            className={`font-mono font-medium tabular-nums ${topSub} ${haloSubTopCls} leading-tight ${
               isStereo ? "text-[7.5px] max-w-[92%]" : "text-[9.5px]"
             }`}
           >
@@ -276,7 +375,7 @@ export function HudOverlay({
         {/* Crisp single-line bare mini-description of what is visible in frame */}
         {showSpatialLabels && sceneDescription && (
           <p
-            className={`font-sans font-semibold text-zinc-950 hud-label-ink leading-tight line-clamp-1 pt-0.5 ${
+            className={`font-sans font-semibold ${topMain} ${haloTopCls} leading-tight line-clamp-1 pt-0.5 ${
               isStereo ? "text-[8.5px] max-w-[90%]" : "text-[11px] max-w-md"
             }`}
           >
@@ -287,11 +386,11 @@ export function HudOverlay({
         {/* Live auto-discovered peer devices strip (works in both Mono & Cardboard Stereo) */}
         {meshNodes.length > 0 && (
           <div
-            className={`flex flex-wrap items-center gap-x-2 gap-y-0.5 pt-0.5 font-mono font-semibold text-emerald-950 hud-label-ink ${
+            className={`flex flex-wrap items-center gap-x-2 gap-y-0.5 pt-0.5 font-mono font-semibold ${topEmerald} ${haloTopCls} ${
               isStereo ? "text-[7.5px]" : "text-[10px]"
             }`}
           >
-            <span className="text-zinc-900/75">девайсы:</span>
+            <span className={topSub}>девайсы:</span>
             {meshNodes.slice(0, isStereo ? 4 : 6).map((node) => (
               <button
                 key={node.nodeId}
@@ -303,12 +402,12 @@ export function HudOverlay({
                 }}
                 className={`inline-flex items-center gap-1 ${
                   onSelectMeshNode
-                    ? "pointer-events-auto cursor-pointer hover:opacity-70 underline decoration-emerald-900/40"
+                    ? "pointer-events-auto cursor-pointer hover:opacity-70 underline decoration-emerald-400/40"
                     : ""
                 }`}
               >
                 <span
-                  className="inline-block w-1.5 h-1.5 rounded-full bg-emerald-700"
+                  className="inline-block w-1.5 h-1.5 rounded-full bg-emerald-400"
                   aria-hidden="true"
                 />
                 <span>{node.name}</span>
@@ -329,7 +428,7 @@ export function HudOverlay({
             height={isStereo ? 22 : 28}
             viewBox="0 0 28 28"
             fill="none"
-            className={`hud-icon-ink transition-transform duration-150 ${
+            className={`${iconInkCls} transition-transform duration-150 ${
               state === "speaking"
                 ? "hud-reticle-active"
                 : state === "listening"
@@ -345,7 +444,7 @@ export function HudOverlay({
           >
             <path
               d="M9 14H12.2M15.8 14H19M14 9V12.2M14 15.8V19"
-              stroke="#09090b"
+              stroke={reticleStroke}
               strokeWidth="1.15"
               strokeLinecap="round"
             />
@@ -353,14 +452,14 @@ export function HudOverlay({
               cx="14"
               cy="14"
               r="1.1"
-              fill={state === "speaking" ? "#050507" : "rgba(9,9,11,0.8)"}
+              fill={reticleDot}
             />
           </svg>
         )}
 
         {cameraError && (
           <p
-            className={`absolute top-1/2 translate-y-8 text-center font-mono font-semibold text-zinc-950 hud-text-strong px-4 ${
+            className={`absolute top-1/2 translate-y-8 text-center font-mono font-semibold ${inkMain} ${haloTextStrongCls} px-4 ${
               isStereo ? "text-[9px] max-w-[80%]" : "text-[11px] max-w-xs"
             }`}
           >
@@ -369,10 +468,14 @@ export function HudOverlay({
         )}
       </div>
 
-      {/* Bottom unobtrusive bare text zone in black ink */}
+      {/* Bottom unobtrusive bare text zone */}
       <div
-        className={`flex flex-col gap-1.5 hud-safe-bottom ${
-          isStereo ? "px-4 pb-3" : "hud-safe-x pb-3"
+        className={`flex flex-col gap-1.5 ${
+          isStereo
+            ? "hud-safe-bottom px-4 pb-3"
+            : hasMobileBottomDock
+              ? "hud-safe-x pb-24 md:hud-safe-bottom md:pb-3"
+              : "hud-safe-bottom hud-safe-x pb-3"
         }`}
       >
         {/* Fading memory/person notices — bare floating micro-text */}
@@ -381,26 +484,104 @@ export function HudOverlay({
             {notices.slice(-2).map((notice) => (
               <div
                 key={notice.id}
-                className={`hud-toast font-mono font-semibold hud-label-ink ${
+                className={`hud-toast font-mono font-semibold ${haloCls} ${
                   isStereo ? "text-[8.5px]" : "text-[10.5px]"
                 } ${
                   notice.kind === "error"
-                    ? "text-rose-950"
+                    ? inkRose
                     : notice.kind === "person"
-                      ? "text-emerald-950"
-                      : "text-zinc-950"
+                      ? inkEmerald
+                      : inkMain
                 }`}
               >
-                {notice.text}
+                <span>{notice.text}</span>
+                {notice.count && notice.count > 1 && (
+                  <span className="ml-1 opacity-75 tabular-nums">×{notice.count}</span>
+                )}
               </div>
             ))}
           </div>
         )}
 
+        {/* Opt-in new device / local camera join alert (thumb-friendly, compact) */}
+        {!immersionMode &&
+          !isStereo &&
+          pendingPrompts.length > 0 &&
+          onAcceptDevicePrompt &&
+          onDismissDevicePrompt &&
+          (() => {
+            const activePrompt = pendingPrompts[0];
+            const extraCount = pendingPrompts.length - 1;
+            const kindHint =
+              activePrompt.kind === "local-camera"
+                ? "USB / встроенная камера"
+                : activePrompt.capabilities?.tier === "high"
+                  ? "мощный узел роя"
+                  : activePrompt.capabilities?.tier === "low"
+                    ? "лёгкий узел роя"
+                    : "новое устройство в сети";
+            return (
+              <div
+                onClick={(e) => e.stopPropagation()}
+                className="pointer-events-auto hud-spatial-plate border border-emerald-400/35 px-3 py-2 w-full max-w-md ml-auto flex items-center gap-2.5"
+              >
+                {activePrompt.previewJpg && (
+                  <img
+                    src={activePrompt.previewJpg}
+                    alt={activePrompt.name}
+                    className="w-11 h-8 object-cover border border-white/15 shrink-0"
+                  />
+                )}
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center gap-1.5 text-[11px] font-semibold text-white truncate">
+                    <span className="truncate">{activePrompt.name}</span>
+                    {extraCount > 0 && (
+                      <span className="font-mono text-[10px] text-emerald-300 shrink-0 tabular-nums">
+                        +{extraCount}
+                      </span>
+                    )}
+                  </div>
+                  <div className="text-[10px] font-mono text-white/65 truncate">
+                    {activePrompt.scene || kindHint}
+                  </div>
+                </div>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  {extraCount > 0 && onAcceptAllDevicePrompts && (
+                    <button
+                      type="button"
+                      onClick={onAcceptAllDevicePrompts}
+                      className="min-h-[40px] px-2.5 border border-emerald-400/40 text-emerald-200 hover:bg-emerald-500/20 text-[10.5px] font-mono font-semibold whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      Все ({pendingPrompts.length})
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => onAcceptDevicePrompt(activePrompt.id)}
+                    className="min-h-[40px] px-3 bg-emerald-400 hover:bg-emerald-300 text-emerald-950 text-[11px] font-semibold whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    Добавить
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      extraCount > 0 && onDismissAllDevicePrompts
+                        ? onDismissAllDevicePrompts()
+                        : onDismissDevicePrompt(activePrompt.id)
+                    }
+                    className="min-h-[40px] px-2.5 border border-white/20 text-white/80 hover:text-white text-[11px] whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    Нет
+                  </button>
+                </div>
+              </div>
+            );
+          })()}
+
         {/* Quiet bare greeting while idle (hidden in Full Immersion) */}
         {!immersionMode && state === "idle" && (
           <p
-            className={`mx-auto text-center font-sans font-semibold text-zinc-950 hud-label-ink leading-snug ${
+            className={`mx-auto text-center font-sans font-semibold ${inkMain} ${haloCls} leading-snug ${
               isStereo ? "text-[9px] max-w-[90%] mb-5" : "text-[12px] max-w-md mb-9"
             }`}
           >
@@ -469,6 +650,103 @@ export function HudOverlay({
           </div>
         )}
 
+        {/* Compact thumb-friendly AI live Find / Highlight / OCR controls */}
+        {!immersionMode && !isStereo && !darkSurface && onQuickAnnotate && (
+          <div className="flex flex-col items-end gap-1.5 pointer-events-none">
+            {annotateOpen && (
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  submitQuickAnnotate("object");
+                }}
+                onClick={(e) => e.stopPropagation()}
+                className="pointer-events-auto hud-quick-chip w-full max-w-md px-2 py-1.5 flex items-center gap-1.5"
+              >
+                <Search className="w-3.5 h-3.5 text-sky-300 shrink-0" />
+                <input
+                  ref={annotateInputRef}
+                  type="text"
+                  value={annotateQuery}
+                  onChange={(e) => setAnnotateQuery(e.target.value)}
+                  placeholder="Напр: зелёная машина или текст"
+                  className="flex-1 min-w-0 bg-transparent text-[12px] text-white placeholder:text-slate-400 outline-none"
+                />
+                <button
+                  type="button"
+                  disabled={isAnnotating}
+                  onClick={() => submitQuickAnnotate("text")}
+                  className="px-2 py-1 rounded text-[10px] font-mono font-semibold text-sky-200 bg-sky-500/20 hover:bg-sky-500/35 border border-sky-400/30 transition-colors shrink-0 cursor-pointer disabled:opacity-50"
+                  title="Выделить весь читаемый текст в кадре"
+                >
+                  Текст
+                </button>
+                <button
+                  type="submit"
+                  disabled={isAnnotating}
+                  className="px-2.5 py-1 rounded text-[10px] font-mono font-semibold text-emerald-950 bg-emerald-400 hover:bg-emerald-300 transition-colors shrink-0 cursor-pointer disabled:opacity-50"
+                >
+                  {isAnnotating ? "…" : "Найти"}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setAnnotateOpen(false)}
+                  className="p-1 text-slate-300 hover:text-white cursor-pointer"
+                  aria-label="Закрыть поиск по кадру"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </form>
+            )}
+
+            <div className="flex items-center gap-1.5">
+              {aiAnnotationCount > 0 && onClearAnnotations && (
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onClearAnnotations();
+                  }}
+                  className="pointer-events-auto hud-quick-chip min-h-[40px] sm:min-h-0 px-2.5 py-1.5 flex items-center gap-1.5 text-[10.5px] font-mono font-semibold text-rose-200 cursor-pointer"
+                >
+                  <X className="w-3 h-3" />
+                  <span>Сбросить ({aiAnnotationCount})</span>
+                </button>
+              )}
+              <button
+                type="button"
+                disabled={isAnnotating}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  submitQuickAnnotate("text", "весь читаемый текст в кадре");
+                }}
+                className="pointer-events-auto hud-quick-chip min-h-[40px] sm:min-h-0 px-2.5 py-1.5 flex items-center gap-1.5 text-[10.5px] font-mono font-semibold text-sky-200 cursor-pointer disabled:opacity-60"
+                title="Быстро выделить текст в кадре"
+              >
+                {isAnnotating ? (
+                  <Loader2 className="w-3 h-3 animate-spin" />
+                ) : (
+                  <Type className="w-3 h-3" />
+                )}
+                <span>OCR</span>
+              </button>
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setAnnotateOpen((v) => !v);
+                }}
+                className={`pointer-events-auto hud-quick-chip min-h-[40px] sm:min-h-0 px-2.5 py-1.5 flex items-center gap-1.5 text-[10.5px] font-mono font-semibold cursor-pointer ${
+                  annotateOpen ? "text-emerald-300 border-emerald-400/60" : "text-white"
+                }`}
+              >
+                <ScanSearch className="w-3.5 h-3.5 text-emerald-300" />
+                <span>Найти / рамка</span>
+              </button>
+            </div>
+          </div>
+        )}
+
         {/* Bottom bare corner line: idle waveform visualizer + memory count */}
         {!immersionMode && (
           <div className="flex items-end justify-between pt-0.5 gap-2">
@@ -487,17 +765,17 @@ export function HudOverlay({
               <button
                 type="button"
                 onClick={onOpenMemory}
-                className="pointer-events-auto min-h-[36px] flex items-center gap-1.5 font-mono text-[10px] font-semibold tracking-wider text-zinc-950 hover:opacity-75 transition-opacity hud-label-ink whitespace-nowrap shrink-0 cursor-pointer"
+                className={`pointer-events-auto min-h-[36px] flex items-center gap-1.5 font-mono text-[10px] font-semibold tracking-wider ${inkMain} hover:opacity-75 transition-opacity ${haloCls} whitespace-nowrap shrink-0 cursor-pointer`}
               >
                 <span className="tabular-nums">люди {peopleCount}</span>
-                <span aria-hidden="true" className="text-zinc-900/50">
+                <span aria-hidden="true" className={inkDim}>
                   ·
                 </span>
                 <span className="tabular-nums">факты {memoriesCount}</span>
               </button>
             ) : (
               <div
-                className={`font-mono font-semibold tracking-wider text-zinc-950 hud-label-ink tabular-nums whitespace-nowrap ${
+                className={`font-mono font-semibold tracking-wider ${inkMain} ${haloCls} tabular-nums whitespace-nowrap ${
                   isStereo ? "text-[8px]" : "text-[10px]"
                 }`}
               >

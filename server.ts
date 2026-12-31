@@ -518,6 +518,351 @@ const controlAppSettingsTool: FunctionDeclaration = {
   },
 };
 
+const renameOrUpdateLabelTool: FunctionDeclaration = {
+  name: "rename_or_update_label",
+  description:
+    "Переименовывает, уточняет или меняет мини-описание (notes) метки объекта или человека в пространственном видеопотоке. Вызывай ВСЕГДА, когда пользователь просит переназвать/изменить метку или описание (напр. 'назови эту кружку кружкой шефа', 'пометь ноутбук как ThinkPad', 'подпиши описание синяя, с ручкой', 'это Алексей инженер'), либо когда ты сам точнее распознал реальное название/модель предмета.",
+  parameters: {
+    type: Type.OBJECT,
+    properties: {
+      originalLabel: {
+        type: Type.STRING,
+        description:
+          "Текущее имя метки на экране (бери из списка 'Видимые сейчас метки в кадре' или со слов пользователя).",
+      },
+      newLabel: {
+        type: Type.STRING,
+        description:
+          "Новое настоящее название/имя для метки (например: 'MacBook Pro шефа', 'Кружка кофе', 'Алексей').",
+      },
+      kind: {
+        type: Type.STRING,
+        enum: ["person", "object", "action", "device", "text", "hazard"],
+        description:
+          "Категория сущности: person (человек), object (предмет), device (устройство/гаджет), text (вывеска/надпись), hazard (опасность).",
+      },
+      notes: {
+        type: Type.STRING,
+        description:
+          "Короткое реальное мини-описание на карточке метки (2–5 слов: цвет, бренд, модель, назначение или заметка).",
+      },
+      color: {
+        type: Type.STRING,
+        enum: ["emerald", "cyan", "amber", "rose", "violet", "blue"],
+        description: "Цветовой акцент для метки и контура.",
+      },
+      saveToPersonMemory: {
+        type: Type.BOOLEAN,
+        description:
+          "Если это человек — сохранить ли его профиль в долговременную память базы людей.",
+      },
+    },
+    required: ["originalLabel", "newLabel"],
+  },
+};
+
+const highlightOrSegmentObjectTool: FunctionDeclaration = {
+  name: "highlight_or_segment_object",
+  description:
+    "Выделяет объект в видеопотоке или строит его сегментационный контур/силуэт в кадре. Используй, когда пользователь просит: 'выдели ноутбук', 'найди кружку', 'покажи контур двери', 'подсвети телефон', 'сними выделение'.",
+  parameters: {
+    type: Type.OBJECT,
+    properties: {
+      target: {
+        type: Type.STRING,
+        description:
+          "Имя или описание объекта для выделения/сегментации (например: 'ноутбук', 'кружка', 'человек', 'ключи', или 'all'/'none' для сброса).",
+      },
+      action: {
+        type: Type.STRING,
+        enum: ["select", "segment", "clear"],
+        description:
+          "Действие: 'select' — взять в рамку прицела, 'segment' — подсветить детальный контур/силуэт, 'clear' — снять выделение.",
+      },
+      color: {
+        type: Type.STRING,
+        enum: ["emerald", "cyan", "amber", "rose", "violet"],
+        description: "Цвет контура выделения.",
+      },
+    },
+    required: ["target"],
+  },
+};
+
+const annotateVideoFrameTool: FunctionDeclaration = {
+  name: "annotate_video_frame",
+  description:
+    "Работает напрямую с изображением и видеопотоком в реальном времени: находит на кадре объекты по описанию/цвету (например «зелёная машина», «красная кружка», «ключ») или читаемый текст/надписи, рисует пространственную рамку и выводит распознанный текст прямо поверх потока с привязкой к движущемуся объекту. Используй mode='clear', чтобы убрать рамки.",
+  parameters: {
+    type: Type.OBJECT,
+    properties: {
+      query: {
+        type: Type.STRING,
+        description:
+          "Что найти или выделить на изображении (например: 'зелёная машина', 'весь текст', 'надпись на коробке').",
+      },
+      mode: {
+        type: Type.STRING,
+        description:
+          "Режим: 'object' (найти и обвести объект), 'text' (найти и написать распознанный текст поверх объекта), 'highlight' (подсветить контур/область), 'clear' (очистить рамки).",
+      },
+      color: {
+        type: Type.STRING,
+        description:
+          "Предпочтительный цвет рамки: 'emerald', 'cyan', 'amber', 'rose' или 'violet'.",
+      },
+    },
+    required: ["query"],
+  },
+};
+
+function isRateLimitError(err: unknown): boolean {
+  if (!err || typeof err !== "object") {
+    return (
+      typeof err === "string" &&
+      /429|rate.?limit|resource_exhausted|too_many_requests/i.test(err)
+    );
+  }
+  const rec = err as {
+    status?: number;
+    code?: string | number;
+    message?: string;
+    body?: unknown;
+    name?: string;
+  };
+  if (rec.status === 429 || rec.code === 429 || rec.code === "too_many_requests") {
+    return true;
+  }
+  if (rec.name && /RateLimit/i.test(rec.name)) return true;
+  const hay = `${rec.message ?? ""} ${
+    typeof rec.body === "string" ? rec.body : JSON.stringify(rec.body ?? "")
+  }`;
+  return /429|rate limit|resource_exhausted|too_many_requests/i.test(hay);
+}
+
+function parseRetryAfterMs(err: unknown): number {
+  const hay =
+    err instanceof Error
+      ? `${err.message} ${JSON.stringify((err as { body?: unknown }).body ?? "")}`
+      : typeof err === "string"
+        ? err
+        : JSON.stringify(err ?? "");
+  const match = hay.match(
+    /retry in\s+(?:(\d+)h)?(?:(\d+)m)?(?:(\d+(?:\.\d+)?)s)?/i
+  );
+  if (match && (match[1] || match[2] || match[3])) {
+    const h = Number(match[1] || 0);
+    const m = Number(match[2] || 0);
+    const s = Number(match[3] || 0);
+    const ms = Math.round((h * 3600 + m * 60 + s) * 1000);
+    if (ms > 0) return Math.max(15_000, ms);
+  }
+  if (/requests per day|free tier/i.test(hay)) {
+    return 10 * 60_000;
+  }
+  return 60_000;
+}
+
+interface ServerAiAnnotation {
+  label: string;
+  kind: "object" | "person" | "action";
+  ocrText?: string;
+  style: "box" | "text" | "contour" | "marker";
+  color: "emerald" | "cyan" | "amber" | "rose" | "violet";
+  ymin: number;
+  xmin: number;
+  ymax: number;
+  xmax: number;
+  confidence: number;
+  notes?: string;
+}
+
+const ANNOTATION_COLORS = new Set(["emerald", "cyan", "amber", "rose", "violet"]);
+const ANNOTATION_STYLES = new Set(["box", "text", "contour", "marker"]);
+const ANNOTATION_KINDS = new Set(["object", "person", "action"]);
+
+async function runFrameAnnotation(
+  sessionCtx: SessionApiContext,
+  base64Image: string,
+  query: string,
+  mode: "object" | "text" | "highlight",
+  preferredColor?: string
+): Promise<{ summary: string; items: ServerAiAnnotation[] }> {
+  const safeQuery = query.trim().slice(0, 180) || (mode === "text" ? "весь читаемый текст" : "главный объект");
+  const defaultColor =
+    preferredColor && ANNOTATION_COLORS.has(preferredColor)
+      ? (preferredColor as ServerAiAnnotation["color"])
+      : mode === "text"
+        ? "amber"
+        : mode === "highlight"
+          ? "emerald"
+          : "cyan";
+
+  const schema = {
+    type: "object",
+    properties: {
+      summary: {
+        type: "string",
+        description: "Очень краткий итог на русском (до 12 слов).",
+      },
+      items: {
+        type: "array",
+        description: "Найденные объекты или блоки текста (до 6).",
+        items: {
+          type: "object",
+          properties: {
+            label: { type: "string", description: "Короткая подпись до 4 слов." },
+            kind: { type: "string", enum: ["object", "person", "action"] },
+            ocrText: { type: "string", description: "Точный распознанный текст, если найден." },
+            style: { type: "string", enum: ["box", "text", "contour", "marker"] },
+            color: { type: "string", enum: ["emerald", "cyan", "amber", "rose", "violet"] },
+            ymin: { type: "number", description: "Верх рамки 0..1000" },
+            xmin: { type: "number", description: "Левый край рамки 0..1000" },
+            ymax: { type: "number", description: "Низ рамки 0..1000" },
+            xmax: { type: "number", description: "Правый край рамки 0..1000" },
+            confidence: { type: "number", description: "Уверенность 0..1" },
+            notes: { type: "string", description: "Краткое пояснение (до 6 слов)." },
+          },
+          required: ["label", "ymin", "xmin", "ymax", "xmax"],
+        },
+      },
+    },
+    required: ["summary", "items"],
+  };
+
+  const modeHint =
+    mode === "text"
+      ? "Выдели ТОЛЬКО реально видимый читаемый текст (надписи, вывески, этикетки, документы, экраны). Обязательно заполни ocrText точным текстом и поставь style='text'."
+      : mode === "highlight"
+        ? "Найди нужную область или объект и поставь style='contour' для точного контура."
+        : "Найди точно соответствующий объект/предмет/человека/машину по описанию и цвету. Поставь style='box' (если внутри есть важный текст — заполни ocrText).";
+
+  const maxKeys = Math.max(1, getConfiguredApiKeys().length);
+  let lastErr: unknown = null;
+  for (let attempt = 0; attempt < maxKeys; attempt++) {
+    try {
+      const interaction = await sessionCtx.ai.interactions.create({
+        model: "gemini-3.5-flash-lite",
+        store: false,
+        generation_config: { thinking_level: "minimal" },
+        system_instruction:
+          "Ты сверхбыстрый модуль пространственного поиска и OCR поверх живого видеопотока AR-очков. Координаты рамок СТРОГО 0..1000 (ymin, xmin, ymax, xmax). Не выдумывай отсутствующие объекты или текст: если ничего не найдено, верни пустой массив items.",
+        input: [
+          { type: "image", mime_type: "image/jpeg", data: base64Image },
+          {
+            type: "text",
+            text: `Запрос пользователя: «${safeQuery}». ${modeHint} Верни summary и items (до 6).`,
+          },
+        ],
+        response_format: {
+          type: "text",
+          mime_type: "application/json",
+          schema,
+        },
+      });
+
+      const raw = interaction.output_text?.trim() || "";
+      if (!raw) {
+        return { summary: "В кадре ничего подходящего не найдено.", items: [] };
+      }
+      const parsed = JSON.parse(raw) as { summary?: unknown; items?: unknown };
+      const rawItems = Array.isArray(parsed.items) ? parsed.items.slice(0, 6) : [];
+      const items: ServerAiAnnotation[] = [];
+
+      for (const entry of rawItems) {
+        if (!entry || typeof entry !== "object") continue;
+        const r = entry as Record<string, unknown>;
+        const rawYmin = Number(r.ymin);
+        const rawXmin = Number(r.xmin);
+        const rawYmax = Number(r.ymax);
+        const rawXmax = Number(r.xmax);
+        if (
+          !Number.isFinite(rawYmin) ||
+          !Number.isFinite(rawXmin) ||
+          !Number.isFinite(rawYmax) ||
+          !Number.isFinite(rawXmax)
+        ) {
+          continue;
+        }
+        const scale =
+          Math.max(rawYmin, rawXmin, rawYmax, rawXmax) > 1.5 ? 1 / 1000 : 1;
+        const ymin = Math.max(0, Math.min(0.96, rawYmin * scale));
+        const xmin = Math.max(0, Math.min(0.96, rawXmin * scale));
+        const ymax = Math.max(ymin + 0.04, Math.min(1, rawYmax * scale));
+        const xmax = Math.max(xmin + 0.04, Math.min(1, rawXmax * scale));
+
+        const ocrText =
+          typeof r.ocrText === "string" && r.ocrText.trim()
+            ? r.ocrText.trim().slice(0, 120)
+            : undefined;
+        const label =
+          typeof r.label === "string" && r.label.trim()
+            ? r.label.trim().slice(0, 32)
+            : ocrText
+              ? ocrText.slice(0, 28)
+              : safeQuery.slice(0, 28);
+        const kind =
+          typeof r.kind === "string" && ANNOTATION_KINDS.has(r.kind)
+            ? (r.kind as ServerAiAnnotation["kind"])
+            : "object";
+        const style =
+          typeof r.style === "string" && ANNOTATION_STYLES.has(r.style)
+            ? (r.style as ServerAiAnnotation["style"])
+            : mode === "text" || ocrText
+              ? "text"
+              : mode === "highlight"
+                ? "contour"
+                : "box";
+        const color =
+          typeof r.color === "string" && ANNOTATION_COLORS.has(r.color)
+            ? (r.color as ServerAiAnnotation["color"])
+            : defaultColor;
+        const confRaw = Number(r.confidence);
+        const confidence = Number.isFinite(confRaw)
+          ? Math.max(0.5, Math.min(1, confRaw > 1 ? confRaw / 100 : confRaw))
+          : 0.92;
+        const notes =
+          typeof r.notes === "string" && r.notes.trim()
+            ? r.notes.trim().slice(0, 48)
+            : undefined;
+
+        items.push({
+          label,
+          kind,
+          ocrText,
+          style,
+          color,
+          ymin,
+          xmin,
+          ymax,
+          xmax,
+          confidence,
+          notes,
+        });
+      }
+
+      const summary =
+        typeof parsed.summary === "string" && parsed.summary.trim()
+          ? parsed.summary.trim().slice(0, 120)
+          : items.length > 0
+            ? `Отмечено на кадре: ${items.length}`
+            : "В кадре ничего подходящего не найдено.";
+
+      return { summary, items };
+    } catch (err) {
+      lastErr = err;
+      if (
+        isRateLimitError(err) &&
+        rotateSessionApiKey(sessionCtx, parseRetryAfterMs(err))
+      ) {
+        continue;
+      }
+      throw err;
+    }
+  }
+  throw lastErr instanceof Error ? lastErr : new Error("Annotate failed");
+}
+
 function buildSystemInstruction(memorySnapshot: string): string {
   const safeSnapshot =
     typeof memorySnapshot === "string" && memorySnapshot.trim().length > 0
@@ -530,7 +875,10 @@ function buildSystemInstruction(memorySnapshot: string): string {
     "Ты видишь живой видеопоток с основной камеры пользователя (верхняя часть кадра), а если снизу кадра есть тёмная полоса с подписями «ВНЕШ: ...» — это живые видеопотоки в реальном времени с других подключённых устройств и камер (позади, сбоку, в соседних комнатах)!",
     "Также в текстовом контексте ниже поступает телеметрия внешних камер. Используй и живые кадры «ВНЕШ: ...», и телеметрию, чтобы предупреждать о событиях даже за пределами видимости; при детальном вопросе про другую камеру можешь вызвать inspect_external_cameras.",
     "Если в кадре или на внешней камере есть человек, объект, текст, ценник, схема или важная деталь — точно описывай и подсказывай направление (спереди, справа, слева, сзади) без задержек.",
-    "У тебя есть инструменты долговременной памяти (remember_person, remember_fact, recall_memories, forget_memory), просмотра внешних камер (inspect_external_cameras), голосовой/удалённой настройки оптики Cardboard (adjust_cardboard_optics), управления любыми настройками и панелями приложения (control_app_settings) и отправки голосовых сообщений на другие устройства (send_device_message).",
+    "У тебя есть инструменты долговременной памяти (remember_person, remember_fact, recall_memories, forget_memory), просмотра внешних камер (inspect_external_cameras), голосовой/удалённой настройки оптики Cardboard (adjust_cardboard_optics), управления любыми настройками и панелями приложения (control_app_settings), отправки сообщений (send_device_message), переименования меток (rename_or_update_label), выделения/сегментации существующих меток (highlight_or_segment_object) и прямой работы с изображением и видеопотоком (annotate_video_frame).",
+    "Когда пользователь просит найти объект на видео по описанию или цвету («найди зелёную машину», «обведи красную кружку», «где пульт»), выделить/написать распознанный текст прямо поверх кадра («выдели текст», «подпиши надпись на экране», «убери рамки с экрана») — ВСЕГДА сразу вызывай annotate_video_frame (mode: 'object' | 'text' | 'highlight' | 'clear') и кратко подтверждай вслух.",
+    "Когда пользователь просит переименовать, переназвать или изменить название/мини-описание метки объекта («назови кружку кружкой шефа», «пометь ноутбук как рабочий макбук», «измени описание», «это человек Алексей», «исправь метку») или когда ты сам видишь более точное настоящее название/модель предмета — сразу вызывай rename_or_update_label (с originalLabel из списка видимых меток в контексте, newLabel и при необходимости notes для мини-описания) и кратко подтверждай.",
+    "Когда пользователь просит выделить уже существующую метку по имени («выдели ноутбук», «найди ключи», «покажи контур кружки», «подсвети телефон», «сними выделение») — вызывай highlight_or_segment_object (action: 'select' | 'segment' | 'clear').",
     "Когда пользователь просит изменить любую настройку приложения («включи мужской голос», «переключи на женский», «поставь голос Fenrir», «включи/выключи субтитры», «скрой пинг/FPS», «переключи камеру», «убери метки», «поставь разрешение 512», «включи полный экран», «включи фильтр скрытых камер / скрытых объектов / ЭМ излучений», «выключи фильтры», «открой настройки / память / поиск / блютуз», «закрой окно») — сразу вызывай control_app_settings и кратко подтверждай вслух.",
     "Когда пользователь просит передать сообщение или сказать что-нибудь на другом устройстве («передай айфону...», «скажи на втором телефоне...», «передай всем...») — сразу вызывай send_device_message с коротким понятным текстом для того устройства и кратко подтверждай отправку.",
     "Когда пользователь просит раздвинуть или сблизить глаза, настроить расстояние между глазами/линзами, усилить или ослабить эффект погружения, включить или выключить Cardboard (на этом телефоне или удалённо на другом девайсе) — сразу вызывай adjust_cardboard_optics и кратко подтверждай вслух.",
@@ -563,6 +911,47 @@ async function startServer() {
       keyPoolSize: keys.length,
       healthyKeyCount: getHealthyKeyCount(keys),
     });
+  });
+
+  // On-demand real-time AI framing & OCR overlay anchored directly on the live video stream.
+  app.post("/api/vision/annotate", async (req, res) => {
+    const image =
+      typeof req.body?.image === "string" ? req.body.image.trim() : "";
+    if (!image || image.length > 1_200_000) {
+      res.status(400).json({ ok: false, error: "Некорректный кадр для анализа." });
+      return;
+    }
+    const query =
+      typeof req.body?.query === "string" ? req.body.query.trim().slice(0, 180) : "";
+    const modeRaw = typeof req.body?.mode === "string" ? req.body.mode : "object";
+    const mode: "object" | "text" | "highlight" =
+      modeRaw === "text" || modeRaw === "highlight" ? modeRaw : "object";
+    const color =
+      typeof req.body?.color === "string" ? req.body.color.trim() : undefined;
+
+    const sessionId = sanitizeSessionId(
+      req.header("x-oko-session") ?? req.body?.sessionId,
+      `http_${req.ip || "anon"}`
+    );
+    const sessionCtx = getOrCreateSessionContext(sessionId);
+    if (!sessionCtx) {
+      res.status(503).json({ ok: false, error: "GEMINI_API_KEY не настроен на сервере." });
+      return;
+    }
+
+    try {
+      const result = await runFrameAnnotation(sessionCtx, image, query, mode, color);
+      res.json({ ok: true, summary: result.summary, items: result.items });
+    } catch (err) {
+      const status = isRateLimitError(err) ? 429 : 500;
+      res.status(status).json({
+        ok: false,
+        error:
+          status === 429
+            ? "Лимит запросов ИИ временно исчерпан."
+            : "Не удалось проанализировать кадр.",
+      });
+    }
   });
 
   app.get("/api/ping", (_req, res) => {
@@ -600,53 +989,6 @@ async function startServer() {
     "gemini-helium",
     "gemini-3.5-flash-lite",
   ] as const;
-
-  const isRateLimitError = (err: unknown): boolean => {
-    if (!err || typeof err !== "object") {
-      return (
-        typeof err === "string" &&
-        /429|rate.?limit|resource_exhausted|too_many_requests/i.test(err)
-      );
-    }
-    const rec = err as {
-      status?: number;
-      code?: string | number;
-      message?: string;
-      body?: unknown;
-      name?: string;
-    };
-    if (rec.status === 429 || rec.code === 429 || rec.code === "too_many_requests") {
-      return true;
-    }
-    if (rec.name && /RateLimit/i.test(rec.name)) return true;
-    const hay = `${rec.message ?? ""} ${
-      typeof rec.body === "string" ? rec.body : JSON.stringify(rec.body ?? "")
-    }`;
-    return /429|rate limit|resource_exhausted|too_many_requests/i.test(hay);
-  };
-
-  const parseRetryAfterMs = (err: unknown): number => {
-    const hay =
-      err instanceof Error
-        ? `${err.message} ${JSON.stringify((err as { body?: unknown }).body ?? "")}`
-        : typeof err === "string"
-          ? err
-          : JSON.stringify(err ?? "");
-    const match = hay.match(
-      /retry in\s+(?:(\d+)h)?(?:(\d+)m)?(?:(\d+(?:\.\d+)?)s)?/i
-    );
-    if (match && (match[1] || match[2] || match[3])) {
-      const h = Number(match[1] || 0);
-      const m = Number(match[2] || 0);
-      const s = Number(match[3] || 0);
-      const ms = Math.round((h * 3600 + m * 60 + s) * 1000);
-      if (ms > 0) return Math.max(15_000, ms);
-    }
-    if (/requests per day|free tier/i.test(hay)) {
-      return 10 * 60_000;
-    }
-    return 60_000;
-  };
 
   // Fast isolated per-session vision endpoint for scene mini-description & object anchor coordinates
   app.post("/api/vision/detect", async (req, res) => {
@@ -739,7 +1081,8 @@ async function startServer() {
             properties: {
               label: {
                 type: "string",
-                description: "Кратко: Лицо (или пол/возраст 1 словом).",
+                description:
+                  "Конкретное описание лица на русском (напр. 'Мужчина в очках', 'Девушка с каре'), не слово 'Объект'.",
               },
               matchedName: {
                 type: "string",
@@ -805,16 +1148,18 @@ async function startServer() {
               },
               label: {
                 type: "string",
-                description: "Название (1–2 слова на русском).",
+                description:
+                  "Точное настоящее распознанное название на русском (1–3 слова: напр. 'Зелёная машина', 'Ноутбук MacBook', 'Керамическая кружка', 'Флакон шампуня', 'Пачка чая'). ЗАПРЕЩЕНО писать 'Объект', 'Предмет', 'Вещь', 'Штука', 'Зона', 'Движение', 'Неизвестно'.",
               },
               action: {
                 type: "string",
                 description:
-                  "Текущее действие (1–3 слова: идёт, печатает, машет рукой) или пусто.",
+                  "Текущее действие (1–3 слова: идёт, печатает, машет рукой) или пустая строка.",
               },
               detail: {
                 type: "string",
-                description: "Краткий признак (0–2 слова) или пустая строка.",
+                description:
+                  "Конкретное мини-описание (2–5 слов: цвет, материал, бренд/модель, видимая надпись или состояние; напр. 'серебристый, открыт', 'чёрная с логотипом', 'красная, пустая').",
               },
               distance: {
                 type: "string",
@@ -902,7 +1247,7 @@ async function startServer() {
               model,
               store: false,
               system_instruction:
-                "Ты быстрый пространственный детектор, 3D-детектор лиц, поз скелета и плоскостей для AR-очков. Кратко опиши сцену на русском (до 10 слов). Выдели до 15 УНИКАЛЬНЫХ неперекрывающихся зон в objects (СТРОГО одна метка на один физический объект, без дубликатов! Приоритет: люди kind='person', активные действия kind='action', ключевые объекты kind='object') с рамкой 0..1000, глубиной depth (0=далеко, 100=вплотную), дистанцией distance, действием action, а также плоскостью поверхности: plane ('wall'|'floor'|'table'|'ceiling'|'front'|'angled'), tiltX (-60..60°, пол/стол +45..+58, потолок -45..-58, стена 0), tiltY (-60..60°), roll (-35..35°). Для каждого человека (kind='person') верни видимые суставы скелета pose ({p, x, y} в 0..1000; p: nose, le, re, ls, rs, lel, rel, lw, rw, lh, rh, lk, rk, la, ra). Отдельно в faces верни до 4 видимых лиц с ТОЧНОЙ рамкой овала лица (без макушки волос и шеи!), выражением expression, глубиной depth (0..100), углами поворота головы yaw (-60..60°, влево/вправо), pitch (-45..45°, вверх/вниз), roll (-45..45°), и МАКСИМАЛЬНО ТОЧНЫМИ точками лица lm ({p, x, y} в 0..1000; le=левый зрачок на кадре, re=правый зрачок на кадре, nose=кончик носа, ml=левый угол рта, mr=правый угол рта, chin=центр подбородка)." +
+                "Ты быстрый пространственный детектор, 3D-детектор лиц, поз скелета и плоскостей для AR-очков. Кратко опиши сцену на русском (до 10 слов). Выдели до 15 УНИКАЛЬНЫХ неперекрывающихся зон в objects (СТРОГО одна метка на один физический объект, без дубликатов! Приоритет: люди kind='person', активные действия kind='action', ключевые объекты kind='object'). ВАЖНО: каждая метка обязана иметь НАСТОЯЩЕЕ конкретное название (label, 1–3 слова на русском, с указанием типа/модели/бренда если читаемо) и полезное мини-описание (detail, 2–5 слов: цвет, материал, текст на упаковке, состояние). КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО использовать слова-заглушки 'Объект', 'Объект 1', 'Предмет', 'Вещь', 'Штука', 'Зона', 'Движение', 'Деталь', 'Неизвестно', 'Элемент' — если предмет невозможно распознать точно, лучше пропусти его. Рамки 0..1000, глубина depth (0=далеко, 100=вплотную), дистанция distance, действие action, плоскость: plane ('wall'|'floor'|'table'|'ceiling'|'front'|'angled'), tiltX (-60..60°, пол/стол +45..+58, потолок -45..-58, стена 0), tiltY (-60..60°), roll (-35..35°). Для каждого человека (kind='person') верни видимые суставы скелета pose ({p, x, y} в 0..1000; p: nose, le, re, ls, rs, lel, rel, lw, rw, lh, rh, lk, rk, la, ra). Отдельно в faces верни до 4 видимых лиц с ТОЧНОЙ рамкой овала лица (без макушки волос и шеи!), выражением expression, глубиной depth (0..100), углами поворота головы yaw (-60..60°), pitch (-45..45°), roll (-45..45°), и точками лица lm ({p, x, y} в 0..1000; le, re, nose, ml, mr, chin)." +
                 peopleHint,
               input: [
                 {
@@ -912,7 +1257,7 @@ async function startServer() {
                 },
                 {
                   type: "text",
-                  text: "Верни scene, objects (с plane, tiltX, tiltY, roll и pose для людей) и faces (точная рамка лица, expression, depth, yaw, pitch, roll, точные lm: le/re/nose/ml/mr/chin, и matchedName если совпал с известным человеком). Координаты 0..1000.",
+                  text: "Верни scene, objects (ТОЛЬКО реальные конкретные названия label и мини-описания detail без заглушек, с plane, tiltX, tiltY, roll и pose для людей) и faces (точная рамка лица, expression, depth, yaw, pitch, roll, lm, matchedName). Координаты 0..1000.",
                 },
               ],
               response_format: {
@@ -1134,6 +1479,9 @@ async function startServer() {
             .filter(
               (o) =>
                 o.label.length > 0 &&
+                !/^(?:объект|предмет|вещь|штука|зона|движение|деталь|элемент|неизвестно|без названия)(?:\s*\d+)?$/i.test(
+                  o.label.trim()
+                ) &&
                 o.xmax - o.xmin >= 0.02 &&
                 o.ymax - o.ymin >= 0.02
             )
@@ -1705,22 +2053,118 @@ async function startServer() {
     h?: number;
   }
 
+  type ServerMeshRole = "viewer" | "sensor" | "compute" | "beacon";
+
+  interface ServerMeshCapabilities {
+    camera: boolean;
+    mic: boolean;
+    ble: boolean;
+    ai: boolean;
+    tier?: "low" | "balanced" | "high";
+    cores?: number;
+    memoryGb?: number;
+    powerScore?: number;
+    activeTasks?: number;
+  }
+
   interface ServerMeshPeer {
     ws: WebSocket;
     nodeId: string;
     roomId: string;
     name: string;
-    role: "viewer" | "sensor";
+    role: ServerMeshRole;
     bearingDeg: number;
+    compassDeg: number | null;
     scene: string;
     entities: ServerMeshEntity[];
     facesCount: number;
     batteryPct: number | null;
     charging: boolean | null;
     hasSecondaryCam: boolean;
+    thermalThrottled: boolean;
+    capabilities: ServerMeshCapabilities;
+    bleSummary?: string;
     previewJpg?: string;
+    videoSubscribers: Set<string>;
     updatedAtMs: number;
   }
+
+  const computePeerScore = (peer: ServerMeshPeer): number => {
+    let score = 0;
+    if (peer.role === "compute") score += 65;
+    else if (peer.role === "viewer") score += 40;
+    else if (peer.role === "sensor") score += 20;
+    else score += 10;
+
+    if (peer.capabilities?.ai) score += 25;
+    if (typeof peer.capabilities?.powerScore === "number") {
+      score += Math.round(peer.capabilities.powerScore * 0.65);
+    } else if (peer.capabilities?.tier === "high") {
+      score += 55;
+    } else if (peer.capabilities?.tier === "balanced") {
+      score += 32;
+    } else if (peer.capabilities?.tier === "low") {
+      score += 10;
+    }
+    if (typeof peer.capabilities?.cores === "number") {
+      score += Math.min(20, peer.capabilities.cores * 2);
+    }
+    if (typeof peer.capabilities?.memoryGb === "number") {
+      score += Math.min(16, Math.round(peer.capabilities.memoryGb * 2));
+    }
+    if (peer.charging === true) score += 25;
+    if (typeof peer.batteryPct === "number") {
+      score += Math.round(peer.batteryPct * 0.22);
+    } else {
+      score += 12;
+    }
+    if (typeof peer.capabilities?.activeTasks === "number" && peer.capabilities.activeTasks > 0) {
+      score -= peer.capabilities.activeTasks * 16;
+    }
+    if (peer.thermalThrottled) score -= 50;
+    return Math.max(0, Math.min(350, score));
+  };
+
+  const parseMeshRole = (val: unknown): ServerMeshRole => {
+    if (val === "sensor" || val === "compute" || val === "beacon") return val;
+    return "viewer";
+  };
+
+  const parseMeshCapabilities = (val: unknown): ServerMeshCapabilities => {
+    if (!val || typeof val !== "object") {
+      return { camera: true, mic: true, ble: false, ai: true };
+    }
+    const r = val as Record<string, unknown>;
+    const tier =
+      r.tier === "low" || r.tier === "balanced" || r.tier === "high" ? r.tier : undefined;
+    const cores =
+      typeof r.cores === "number" && Number.isFinite(r.cores)
+        ? Math.max(1, Math.min(64, Math.round(r.cores)))
+        : undefined;
+    const memoryGb =
+      typeof r.memoryGb === "number" && Number.isFinite(r.memoryGb)
+        ? Math.max(0.5, Math.min(128, Math.round(r.memoryGb * 10) / 10))
+        : undefined;
+    const powerScore =
+      typeof r.powerScore === "number" && Number.isFinite(r.powerScore)
+        ? Math.max(0, Math.min(150, Math.round(r.powerScore)))
+        : undefined;
+    const activeTasks =
+      typeof r.activeTasks === "number" && Number.isFinite(r.activeTasks)
+        ? Math.max(0, Math.min(20, Math.round(r.activeTasks)))
+        : undefined;
+    return {
+      camera: r.camera !== false,
+      mic: r.mic !== false,
+      ble: Boolean(r.ble),
+      ai: r.ai !== false,
+      ...(tier ? { tier } : {}),
+      ...(cores !== undefined ? { cores } : {}),
+      ...(memoryGb !== undefined ? { memoryGb } : {}),
+      ...(powerScore !== undefined ? { powerScore } : {}),
+      ...(activeTasks !== undefined ? { activeTasks } : {}),
+    };
+  };
 
   const meshRooms = new Map<string, Map<string, ServerMeshPeer>>();
   const MAX_PEERS_PER_ROOM = 32;
@@ -1733,7 +2177,9 @@ async function startServer() {
       peerCount: number;
       cameraCount: number;
       hasVideo: boolean;
-      peersPreview: Array<{ name: string; role: string; scene: string; hasSecondaryCam: boolean }>;
+      leaderName?: string;
+      bestPowerScore?: number;
+      peersPreview: Array<{ name: string; role: string; scene: string; hasSecondaryCam: boolean; tier?: string }>;
       updatedAtMs: number;
     }> = [];
 
@@ -1742,22 +2188,31 @@ async function startServer() {
       let latest = 0;
       let hasVideo = false;
       let cameraCount = 0;
+      let bestScore = -1;
+      let leaderName: string | undefined;
       const peersPreview: Array<{
         name: string;
         role: string;
         scene: string;
         hasSecondaryCam: boolean;
+        tier?: string;
       }> = [];
       for (const peer of room.values()) {
         if (peer.updatedAtMs > latest) latest = peer.updatedAtMs;
         if (peer.previewJpg) hasVideo = true;
         cameraCount += peer.hasSecondaryCam ? 2 : 1;
+        const sc = computePeerScore(peer);
+        if (sc > bestScore) {
+          bestScore = sc;
+          leaderName = peer.name;
+        }
         if (peersPreview.length < 4) {
           peersPreview.push({
             name: peer.name,
             role: peer.role,
             scene: peer.scene.slice(0, 80),
             hasSecondaryCam: peer.hasSecondaryCam,
+            tier: peer.capabilities?.tier,
           });
         }
       }
@@ -1766,6 +2221,8 @@ async function startServer() {
         peerCount: room.size,
         cameraCount,
         hasVideo,
+        leaderName,
+        bestPowerScore: bestScore > 0 ? bestScore : undefined,
         peersPreview,
         updatedAtMs: latest || now,
       });
@@ -1788,10 +2245,12 @@ async function startServer() {
       // ignore network interface read errors in restricted containers
     }
 
+    const uniqueLan = Array.from(new Set(lanAddresses)).sort().slice(0, 6);
     res.setHeader("Cache-Control", "no-store");
     res.json({
       rooms: rooms.slice(0, 20),
-      lanAddresses: Array.from(new Set(lanAddresses)).slice(0, 6),
+      lanAddresses: uniqueLan,
+      lanSignature: uniqueLan.join(","),
       serverTimeMs: now,
     });
   });
@@ -1833,8 +2292,6 @@ async function startServer() {
       socket.destroy();
     }
   });
-
-
 
   const sanitizeMeshId = (val: unknown, fallback: string, upper = false): string => {
     if (typeof val !== "string") return fallback;
@@ -1882,9 +2339,9 @@ async function startServer() {
     return out;
   };
 
-  const sanitizePreviewJpg = (raw: unknown): string | undefined => {
+  const sanitizePreviewJpg = (raw: unknown, maxLen = 84_000): string | undefined => {
     if (typeof raw !== "string") return undefined;
-    if (raw.length > 56_000) return undefined;
+    if (raw.length > maxLen) return undefined;
     if (/^data:image\/jpeg;base64,[A-Za-z0-9+/=]+$/.test(raw)) {
       return raw;
     }
@@ -1895,12 +2352,22 @@ async function startServer() {
     const room = meshRooms.get(roomId);
     if (!room) return;
     const now = Date.now();
-    const nodes = Array.from(room.values()).map((p) => ({
+    const scored = Array.from(room.values()).map((p) => ({
+      peer: p,
+      score: computePeerScore(p),
+    }));
+    scored.sort((a, b) => {
+      if (b.score !== a.score) return b.score - a.score;
+      return a.peer.nodeId.localeCompare(b.peer.nodeId);
+    });
+    const leaderNodeId = scored[0]?.peer.nodeId ?? null;
+    const nodes = scored.map(({ peer: p, score }) => ({
       nodeId: p.nodeId,
       roomId: p.roomId,
       name: p.name,
       role: p.role,
       bearingDeg: p.bearingDeg,
+      compassDeg: p.compassDeg,
       scene: p.scene,
       entities: p.entities,
       facesCount: p.facesCount,
@@ -1908,18 +2375,46 @@ async function startServer() {
       charging: p.charging,
       online: true,
       hasSecondaryCam: p.hasSecondaryCam,
+      thermalThrottled: p.thermalThrottled,
+      capabilities: p.capabilities,
+      bleSummary: p.bleSummary,
+      computeScore: score,
+      isLeader: p.nodeId === leaderNodeId,
+      streamWatchersCount: p.videoSubscribers.size,
+      activeTasksCount: p.capabilities?.activeTasks ?? 0,
       previewJpg: p.previewJpg,
       updatedAtMs: p.updatedAtMs,
     }));
     const payload = JSON.stringify({
       type: "mesh:state",
       roomId,
+      leaderNodeId,
       serverTimeMs: now,
       nodes,
     });
     for (const peer of room.values()) {
       if (peer.ws.readyState === WebSocket.OPEN) {
         peer.ws.send(payload);
+      }
+    }
+  };
+
+  const relayToRoomOrTarget = (
+    room: Map<string, ServerMeshPeer>,
+    senderNodeId: string,
+    targetId: string,
+    payload: string
+  ) => {
+    if (targetId === "all") {
+      for (const other of room.values()) {
+        if (other.nodeId !== senderNodeId && other.ws.readyState === WebSocket.OPEN) {
+          other.ws.send(payload);
+        }
+      }
+    } else {
+      const targetPeer = room.get(targetId);
+      if (targetPeer && targetPeer.ws.readyState === WebSocket.OPEN) {
+        targetPeer.ws.send(payload);
       }
     }
   };
@@ -1950,6 +2445,9 @@ async function startServer() {
         if (peer.ws.readyState !== WebSocket.OPEN || peer.updatedAtMs < staleCutoff) {
           peer.previewJpg = undefined;
           room.delete(nodeId);
+          for (const remaining of room.values()) {
+            remaining.videoSubscribers.delete(nodeId);
+          }
           pruned = true;
         }
       }
@@ -1977,6 +2475,9 @@ async function startServer() {
         const existing = room.get(joinedNodeId);
         if (existing && existing.ws === ws) {
           room.delete(joinedNodeId);
+          for (const remaining of room.values()) {
+            remaining.videoSubscribers.delete(joinedNodeId);
+          }
           if (room.size === 0) {
             meshRooms.delete(joinedRoomId);
           } else {
@@ -1990,10 +2491,16 @@ async function startServer() {
 
     ws.on("message", (raw) => {
       meshAliveMap.set(ws, true);
-      if (raw.toString().length > 64_000) return;
+      const rawBytes = Buffer.isBuffer(raw)
+        ? raw.length
+        : Array.isArray(raw)
+          ? raw.reduce((acc, b) => acc + b.length, 0)
+          : raw.byteLength;
+      if (rawBytes > 120_000) return;
+      const rawStr = raw.toString();
       let msg: Record<string, unknown>;
       try {
-        msg = JSON.parse(raw.toString()) as Record<string, unknown>;
+        msg = JSON.parse(rawStr) as Record<string, unknown>;
       } catch {
         return;
       }
@@ -2033,11 +2540,15 @@ async function startServer() {
           typeof msg.name === "string" && msg.name.trim()
             ? msg.name.trim().slice(0, 32)
             : "Устройство";
-        const role = msg.role === "sensor" ? "sensor" : "viewer";
+        const role = parseMeshRole(msg.role);
         const bearingDeg =
           typeof msg.bearingDeg === "number" && Number.isFinite(msg.bearingDeg)
             ? Math.max(-180, Math.min(180, Math.round(msg.bearingDeg)))
             : 0;
+        const compassDeg =
+          typeof msg.compassDeg === "number" && Number.isFinite(msg.compassDeg)
+            ? ((Math.round(msg.compassDeg) % 360) + 360) % 360
+            : null;
 
         const existingSameId = room.get(nextNodeId);
         if (existingSameId && existingSameId.ws !== ws) {
@@ -2048,6 +2559,12 @@ async function startServer() {
           }
         }
 
+        const existingSubscribers = new Set<string>();
+        if (existingSameId) {
+          for (const subId of existingSameId.videoSubscribers) {
+            if (room.has(subId)) existingSubscribers.add(subId);
+          }
+        }
         room.set(nextNodeId, {
           ws,
           nodeId: nextNodeId,
@@ -2055,6 +2572,7 @@ async function startServer() {
           name,
           role,
           bearingDeg,
+          compassDeg,
           scene: "",
           entities: [],
           facesCount: 0,
@@ -2064,6 +2582,11 @@ async function startServer() {
               : null,
           charging: typeof msg.charging === "boolean" ? msg.charging : null,
           hasSecondaryCam: Boolean(msg.hasSecondaryCam),
+          thermalThrottled: Boolean(msg.thermalThrottled),
+          capabilities: parseMeshCapabilities(msg.capabilities),
+          bleSummary:
+            typeof msg.bleSummary === "string" ? msg.bleSummary.trim().slice(0, 80) : undefined,
+          videoSubscribers: existingSubscribers,
           updatedAtMs: Date.now(),
         });
         broadcastMeshRoom(nextRoomId);
@@ -2074,11 +2597,16 @@ async function startServer() {
         const room = meshRooms.get(joinedRoomId);
         const sender = room?.get(joinedNodeId);
         if (!room || !sender) return;
+        const targetId =
+          typeof msg.targetNodeId === "string" && msg.targetNodeId.trim()
+            ? msg.targetNodeId.trim()
+            : "all";
+
         if (msg.command === "spatial-ping" && msg.args && typeof msg.args === "object") {
           const rawArgs = msg.args as Record<string, unknown>;
-          const targetId = typeof msg.targetNodeId === "string" ? msg.targetNodeId : "all";
           const pingPayload = JSON.stringify({
             type: "mesh:spatial-ping",
+            id: sanitizeMeshId(msg.id, `ping_${Date.now()}`),
             fromNodeId: joinedNodeId,
             fromName: sender.name,
             x: typeof rawArgs.x === "number" ? Math.max(0, Math.min(1, rawArgs.x)) : 0.5,
@@ -2086,18 +2614,19 @@ async function startServer() {
             label: typeof rawArgs.label === "string" ? rawArgs.label.slice(0, 48) : "Метка",
             ts: Date.now(),
           });
-          if (targetId === "all") {
-            for (const other of room.values()) {
-              if (other.nodeId !== joinedNodeId && other.ws.readyState === WebSocket.OPEN) {
-                other.ws.send(pingPayload);
-              }
-            }
-          } else {
-            const targetPeer = room.get(targetId);
-            if (targetPeer && targetPeer.ws.readyState === WebSocket.OPEN) {
-              targetPeer.ws.send(pingPayload);
-            }
-          }
+          relayToRoomOrTarget(room, joinedNodeId, targetId, pingPayload);
+          return;
+        }
+
+        if (msg.command === "locate") {
+          const locatePayload = JSON.stringify({
+            type: "mesh:locate",
+            id: sanitizeMeshId(msg.id, `loc_${Date.now()}`),
+            fromNodeId: joinedNodeId,
+            fromName: sender.name,
+            ts: Date.now(),
+          });
+          relayToRoomOrTarget(room, joinedNodeId, targetId, locatePayload);
           return;
         }
 
@@ -2183,8 +2712,6 @@ async function startServer() {
         }
         if (Object.keys(safePatch).length === 0) return;
 
-        const targetId =
-          typeof msg.targetNodeId === "string" ? msg.targetNodeId : "all";
         const cmdPayload = JSON.stringify({
           type: "mesh:command",
           fromNodeId: joinedNodeId,
@@ -2192,17 +2719,266 @@ async function startServer() {
           command: "optics:set",
           patch: safePatch,
         });
-        if (targetId === "all") {
-          for (const other of room.values()) {
-            if (other.nodeId !== joinedNodeId && other.ws.readyState === WebSocket.OPEN) {
-              other.ws.send(cmdPayload);
-            }
-          }
+        relayToRoomOrTarget(room, joinedNodeId, targetId, cmdPayload);
+        return;
+      }
+
+      if (msg.type === "mesh:drop" && joinedRoomId && joinedNodeId) {
+        const room = meshRooms.get(joinedRoomId);
+        const sender = room?.get(joinedNodeId);
+        if (!room || !sender) return;
+        const kind =
+          msg.kind === "ocr" || msg.kind === "frame" || msg.kind === "link"
+            ? msg.kind
+            : "text";
+        const text = typeof msg.text === "string" ? msg.text.trim().slice(0, 600) : undefined;
+        const rawUrl = typeof msg.url === "string" ? msg.url.trim().slice(0, 400) : "";
+        const safeUrl = /^https?:\/\/\S+/i.test(rawUrl) ? rawUrl : undefined;
+        const imageJpg = sanitizePreviewJpg(msg.imageJpg, 84_000);
+        if (!text && !safeUrl && !imageJpg) return;
+
+        const targetId =
+          typeof msg.targetNodeId === "string" && msg.targetNodeId.trim()
+            ? msg.targetNodeId.trim()
+            : "all";
+        const dropPayload = JSON.stringify({
+          type: "mesh:drop",
+          id: sanitizeMeshId(msg.id, `drop_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`),
+          seq: typeof msg.seq === "number" ? msg.seq : undefined,
+          fromNodeId: joinedNodeId,
+          fromName: sender.name,
+          targetNodeId: targetId,
+          kind,
+          text,
+          url: safeUrl,
+          imageJpg,
+          ts: Date.now(),
+        });
+        relayToRoomOrTarget(room, joinedNodeId, targetId, dropPayload);
+        return;
+      }
+
+      if (msg.type === "mesh:task" && joinedRoomId && joinedNodeId) {
+        const room = meshRooms.get(joinedRoomId);
+        const sender = room?.get(joinedNodeId);
+        if (!room || !sender) return;
+        const kind =
+          msg.kind === "watch" ||
+          msg.kind === "hd-snap" ||
+          msg.kind === "ai-detect" ||
+          msg.kind === "locate" ||
+          msg.kind === "cross-search"
+            ? msg.kind
+            : "ai-detect";
+        const targetId =
+          typeof msg.targetNodeId === "string" && msg.targetNodeId.trim()
+            ? msg.targetNodeId.trim()
+            : "all";
+        const taskPayload = JSON.stringify({
+          type: "mesh:task",
+          id: sanitizeMeshId(msg.id, `task_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`),
+          fromNodeId: joinedNodeId,
+          fromName: sender.name,
+          targetNodeId: targetId,
+          kind,
+          query: typeof msg.query === "string" ? msg.query.trim().slice(0, 240) : undefined,
+          imageJpg: sanitizePreviewJpg(msg.imageJpg, 84_000),
+          ts: Date.now(),
+        });
+        relayToRoomOrTarget(room, joinedNodeId, targetId, taskPayload);
+        return;
+      }
+
+      if (msg.type === "mesh:task-result" && joinedRoomId && joinedNodeId) {
+        const room = meshRooms.get(joinedRoomId);
+        const sender = room?.get(joinedNodeId);
+        if (!room || !sender) return;
+        const taskId = sanitizeMeshId(msg.taskId, "");
+        if (!taskId) return;
+        const targetId =
+          typeof msg.targetNodeId === "string" && msg.targetNodeId.trim()
+            ? msg.targetNodeId.trim()
+            : "all";
+        const resultPayload = JSON.stringify({
+          type: "mesh:task-result",
+          taskId,
+          fromNodeId: joinedNodeId,
+          fromName: sender.name,
+          status: msg.status === "error" ? "error" : "done",
+          resultText:
+            typeof msg.resultText === "string"
+              ? msg.resultText.trim().slice(0, 4096)
+              : undefined,
+          resultImageJpg: sanitizePreviewJpg(msg.resultImageJpg, 84_000),
+          ts: Date.now(),
+        });
+        relayToRoomOrTarget(room, joinedNodeId, targetId, resultPayload);
+        return;
+      }
+
+      if (msg.type === "mesh:cross-search" && joinedRoomId && joinedNodeId) {
+        const room = meshRooms.get(joinedRoomId);
+        const sender = room?.get(joinedNodeId);
+        if (!room || !sender) return;
+        const query = typeof msg.query === "string" ? msg.query.trim().slice(0, 160) : "";
+        if (!query) return;
+        const searchId = sanitizeMeshId(msg.searchId, `cs_${Date.now()}`);
+        const searchPayload = JSON.stringify({
+          type: "mesh:cross-search",
+          searchId,
+          fromNodeId: joinedNodeId,
+          fromName: sender.name,
+          query,
+          ts: Date.now(),
+        });
+        relayToRoomOrTarget(room, joinedNodeId, "all", searchPayload);
+        return;
+      }
+
+      if (msg.type === "mesh:cross-search-result" && joinedRoomId && joinedNodeId) {
+        const room = meshRooms.get(joinedRoomId);
+        const sender = room?.get(joinedNodeId);
+        if (!room || !sender) return;
+        const targetId = typeof msg.targetNodeId === "string" ? msg.targetNodeId.trim() : "";
+        const searchId = sanitizeMeshId(msg.searchId, "");
+        if (!targetId || !searchId) return;
+        const hitPayload = JSON.stringify({
+          type: "mesh:cross-search-result",
+          searchId,
+          nodeId: joinedNodeId,
+          nodeName: sender.name,
+          matchText:
+            typeof msg.matchText === "string" ? msg.matchText.trim().slice(0, 280) : "",
+          imageJpg: sanitizePreviewJpg(msg.imageJpg, 64_000),
+          entities: sanitizeMeshEntities(msg.entities),
+          ts: Date.now(),
+        });
+        relayToRoomOrTarget(room, joinedNodeId, targetId, hitPayload);
+        return;
+      }
+
+      if (msg.type === "mesh:memory-sync" && joinedRoomId && joinedNodeId) {
+        const room = meshRooms.get(joinedRoomId);
+        const sender = room?.get(joinedNodeId);
+        if (!room || !sender || !msg.bundle || typeof msg.bundle !== "object") return;
+        const rawB = msg.bundle as Record<string, unknown>;
+        const safeBundle: Record<string, unknown> = {
+          msgId: sanitizeMeshId(rawB.msgId, `ms_${Date.now()}`),
+          ts: Date.now(),
+        };
+
+        if (Array.isArray(rawB.people)) {
+          safeBundle.people = rawB.people
+            .slice(0, 24)
+            .filter((p): p is Record<string, unknown> => Boolean(p && typeof p === "object"))
+            .map((p) => ({
+              id: sanitizeMeshId(p.id, `p_${Date.now()}`),
+              ownerId: typeof p.ownerId === "string" ? p.ownerId.slice(0, 64) : "swarm",
+              name: typeof p.name === "string" ? p.name.trim().slice(0, 64) : "",
+              role: typeof p.role === "string" ? p.role.trim().slice(0, 80) : "",
+              appearance: typeof p.appearance === "string" ? p.appearance.trim().slice(0, 220) : "",
+              notes: typeof p.notes === "string" ? p.notes.trim().slice(0, 300) : "",
+              tags: Array.isArray(p.tags)
+                ? p.tags.filter((t): t is string => typeof t === "string").slice(0, 10)
+                : [],
+              createdAtMs: typeof p.createdAtMs === "number" ? p.createdAtMs : Date.now(),
+              updatedAtMs: typeof p.updatedAtMs === "number" ? p.updatedAtMs : Date.now(),
+            }))
+            .filter((p) => Boolean(p.name));
+        }
+
+        if (Array.isArray(rawB.memories)) {
+          const ALLOWED_CATS = new Set(["fact", "note", "location", "task"]);
+          safeBundle.memories = rawB.memories
+            .slice(0, 32)
+            .filter((m): m is Record<string, unknown> => Boolean(m && typeof m === "object"))
+            .map((m) => ({
+              id: sanitizeMeshId(m.id, `m_${Date.now()}`),
+              ownerId: typeof m.ownerId === "string" ? m.ownerId.slice(0, 64) : "swarm",
+              title: typeof m.title === "string" ? m.title.trim().slice(0, 80) : "",
+              content: typeof m.content === "string" ? m.content.trim().slice(0, 320) : "",
+              category:
+                typeof m.category === "string" && ALLOWED_CATS.has(m.category)
+                  ? m.category
+                  : "note",
+              createdAtMs: typeof m.createdAtMs === "number" ? m.createdAtMs : Date.now(),
+              updatedAtMs: typeof m.updatedAtMs === "number" ? m.updatedAtMs : Date.now(),
+            }))
+            .filter((m) => Boolean(m.title || m.content));
+        }
+
+        if (Array.isArray(rawB.aliases)) {
+          safeBundle.aliases = rawB.aliases
+            .slice(0, 32)
+            .filter((a): a is Record<string, unknown> => Boolean(a && typeof a === "object"))
+            .map((a) => ({
+              rawKey: typeof a.rawKey === "string" ? a.rawKey.trim().slice(0, 48) : "",
+              rawLabel: typeof a.rawLabel === "string" ? a.rawLabel.trim().slice(0, 48) : "",
+              customLabel:
+                typeof a.customLabel === "string" ? a.customLabel.trim().slice(0, 48) : "",
+              kind: typeof a.kind === "string" ? a.kind.slice(0, 16) : undefined,
+              notes: typeof a.notes === "string" ? a.notes.trim().slice(0, 160) : undefined,
+              color: typeof a.color === "string" ? a.color.trim().slice(0, 20) : undefined,
+              segmented: typeof a.segmented === "boolean" ? a.segmented : undefined,
+              updatedAtMs: typeof a.updatedAtMs === "number" ? a.updatedAtMs : Date.now(),
+            }))
+            .filter((a) => Boolean(a.rawLabel && a.customLabel));
+        }
+
+        if (Array.isArray(rawB.tombstones)) {
+          safeBundle.tombstones = rawB.tombstones
+            .slice(0, 32)
+            .filter((t): t is Record<string, unknown> => Boolean(t && typeof t === "object"))
+            .map((t) => ({
+              id: typeof t.id === "string" ? t.id.trim().slice(0, 64) : "",
+              kind:
+                t.kind === "person" || t.kind === "memory" || t.kind === "alias"
+                  ? t.kind
+                  : "memory",
+              deletedAtMs: typeof t.deletedAtMs === "number" ? t.deletedAtMs : Date.now(),
+            }))
+            .filter((t) => Boolean(t.id));
+        }
+
+        const syncPayload = JSON.stringify({
+          type: "mesh:memory-sync",
+          fromNodeId: joinedNodeId,
+          fromName: sender.name,
+          bundle: safeBundle,
+          ts: Date.now(),
+        });
+        relayToRoomOrTarget(room, joinedNodeId, "all", syncPayload);
+        return;
+      }
+
+      if (msg.type === "mesh:stream-sub" && joinedRoomId && joinedNodeId) {
+        const room = meshRooms.get(joinedRoomId);
+        const sender = room?.get(joinedNodeId);
+        const targetId =
+          typeof msg.targetNodeId === "string" ? msg.targetNodeId.trim() : "";
+        if (!room || !sender || !targetId || targetId === joinedNodeId) return;
+        const targetPeer = room.get(targetId);
+        if (!targetPeer) return;
+        const subscribed = msg.subscribed !== false;
+        const hadSub = targetPeer.videoSubscribers.has(joinedNodeId);
+        if (subscribed) {
+          targetPeer.videoSubscribers.add(joinedNodeId);
         } else {
-          const targetPeer = room.get(targetId);
-          if (targetPeer && targetPeer.ws.readyState === WebSocket.OPEN) {
-            targetPeer.ws.send(cmdPayload);
-          }
+          targetPeer.videoSubscribers.delete(joinedNodeId);
+        }
+        if (targetPeer.ws.readyState === WebSocket.OPEN) {
+          targetPeer.ws.send(
+            JSON.stringify({
+              type: "mesh:stream-sub",
+              fromNodeId: joinedNodeId,
+              fromName: sender.name,
+              subscribed,
+              watchersCount: targetPeer.videoSubscribers.size,
+            })
+          );
+        }
+        if (hadSub !== subscribed) {
+          broadcastMeshRoom(joinedRoomId);
         }
         return;
       }
@@ -2258,18 +3034,107 @@ async function startServer() {
           speakAloud,
           ts: Date.now(),
         });
-        if (targetId === "all") {
-          for (const other of room.values()) {
-            if (other.nodeId !== joinedNodeId && other.ws.readyState === WebSocket.OPEN) {
-              other.ws.send(msgPayload);
-            }
+        relayToRoomOrTarget(room, joinedNodeId, targetId, msgPayload);
+        return;
+      }
+
+      if (msg.type === "mesh:knowledge" && joinedRoomId && joinedNodeId) {
+        const room = meshRooms.get(joinedRoomId);
+        const sender = room?.get(joinedNodeId);
+        if (!room || !sender || !msg.knowledge || typeof msg.knowledge !== "object") {
+          return;
+        }
+        const rawK = msg.knowledge as Record<string, unknown>;
+        const safeKnowledge: {
+          aliases?: Array<{
+            rawKey?: string;
+            rawLabel: string;
+            customLabel: string;
+            customKind?: string;
+            notes?: string;
+            color?: string;
+            segmented?: boolean;
+          }>;
+          person?: {
+            name: string;
+            role?: string;
+            appearance?: string;
+          };
+        } = {};
+        const ALLOWED_KINDS = new Set([
+          "person",
+          "object",
+          "action",
+          "device",
+          "text",
+          "hazard",
+        ]);
+        const ALLOWED_COLORS = new Set([
+          "emerald",
+          "cyan",
+          "amber",
+          "rose",
+          "violet",
+        ]);
+        if (Array.isArray(rawK.aliases)) {
+          const safeAliases = [];
+          for (const item of rawK.aliases.slice(0, 16)) {
+            if (!item || typeof item !== "object") continue;
+            const a = item as Record<string, unknown>;
+            const rawLabel =
+              typeof a.rawLabel === "string" ? a.rawLabel.trim().slice(0, 48) : "";
+            const customLabel =
+              typeof a.customLabel === "string"
+                ? a.customLabel.trim().slice(0, 48)
+                : "";
+            if (!rawLabel || !customLabel) continue;
+            safeAliases.push({
+              rawKey:
+                typeof a.rawKey === "string" ? a.rawKey.trim().slice(0, 48) : undefined,
+              rawLabel,
+              customLabel,
+              customKind:
+                typeof a.customKind === "string" && ALLOWED_KINDS.has(a.customKind)
+                  ? a.customKind
+                  : undefined,
+              notes:
+                typeof a.notes === "string" ? a.notes.trim().slice(0, 160) : undefined,
+              color:
+                typeof a.color === "string" && ALLOWED_COLORS.has(a.color)
+                  ? a.color
+                  : undefined,
+              segmented:
+                typeof a.segmented === "boolean" ? a.segmented : undefined,
+            });
           }
-        } else {
-          const targetPeer = room.get(targetId);
-          if (targetPeer && targetPeer.ws.readyState === WebSocket.OPEN) {
-            targetPeer.ws.send(msgPayload);
+          if (safeAliases.length > 0) {
+            safeKnowledge.aliases = safeAliases;
           }
         }
+        if (rawK.person && typeof rawK.person === "object") {
+          const p = rawK.person as Record<string, unknown>;
+          const name = typeof p.name === "string" ? p.name.trim().slice(0, 64) : "";
+          if (name) {
+            safeKnowledge.person = {
+              name,
+              role:
+                typeof p.role === "string" ? p.role.trim().slice(0, 80) : undefined,
+              appearance:
+                typeof p.appearance === "string"
+                  ? p.appearance.trim().slice(0, 180)
+                  : undefined,
+            };
+          }
+        }
+        if (!safeKnowledge.aliases && !safeKnowledge.person) return;
+        const kPayload = JSON.stringify({
+          type: "mesh:knowledge",
+          fromNodeId: joinedNodeId,
+          fromName: sender.name,
+          knowledge: safeKnowledge,
+          ts: Date.now(),
+        });
+        relayToRoomOrTarget(room, joinedNodeId, "all", kPayload);
         return;
       }
 
@@ -2277,20 +3142,25 @@ async function startServer() {
         const room = meshRooms.get(joinedRoomId);
         const peer = room?.get(joinedNodeId);
         if (!peer) return;
-        const safePreview = sanitizePreviewJpg(msg.previewJpg);
+        const safePreview = sanitizePreviewJpg(msg.previewJpg, 64_000);
         if (!safePreview) return;
         const now = Date.now();
         peer.previewJpg = safePreview;
         peer.updatedAtMs = now;
+        if (peer.videoSubscribers.size === 0) {
+          return;
+        }
         const framePayload = JSON.stringify({
           type: "mesh:frame",
           nodeId: joinedNodeId,
           previewJpg: safePreview,
           updatedAtMs: now,
         });
-        for (const other of room!.values()) {
-          if (other.nodeId !== joinedNodeId && other.ws.readyState === WebSocket.OPEN) {
-            other.ws.send(framePayload);
+        for (const subId of peer.videoSubscribers) {
+          if (subId === joinedNodeId) continue;
+          const target = room!.get(subId);
+          if (target && target.ws.readyState === WebSocket.OPEN) {
+            target.ws.send(framePayload);
           }
         }
         return;
@@ -2304,11 +3174,21 @@ async function startServer() {
         if (typeof msg.name === "string" && msg.name.trim()) {
           peer.name = msg.name.trim().slice(0, 32);
         }
-        if (msg.role === "sensor" || msg.role === "viewer") {
+        if (
+          msg.role === "sensor" ||
+          msg.role === "viewer" ||
+          msg.role === "compute" ||
+          msg.role === "beacon"
+        ) {
           peer.role = msg.role;
         }
         if (typeof msg.bearingDeg === "number" && Number.isFinite(msg.bearingDeg)) {
           peer.bearingDeg = Math.max(-180, Math.min(180, Math.round(msg.bearingDeg)));
+        }
+        if (typeof msg.compassDeg === "number" && Number.isFinite(msg.compassDeg)) {
+          peer.compassDeg = ((Math.round(msg.compassDeg) % 360) + 360) % 360;
+        } else if (msg.compassDeg === null) {
+          peer.compassDeg = null;
         }
         if (typeof msg.scene === "string") {
           peer.scene = msg.scene.trim().slice(0, 140);
@@ -2328,10 +3208,19 @@ async function startServer() {
         if (typeof msg.hasSecondaryCam === "boolean") {
           peer.hasSecondaryCam = msg.hasSecondaryCam;
         }
+        if (typeof msg.thermalThrottled === "boolean") {
+          peer.thermalThrottled = msg.thermalThrottled;
+        }
+        if (msg.capabilities && typeof msg.capabilities === "object") {
+          peer.capabilities = parseMeshCapabilities(msg.capabilities);
+        }
+        if (typeof msg.bleSummary === "string") {
+          peer.bleSummary = msg.bleSummary.trim().slice(0, 80);
+        }
         if (msg.previewJpg === "") {
           peer.previewJpg = undefined;
         } else {
-          const safePreview = sanitizePreviewJpg(msg.previewJpg);
+          const safePreview = sanitizePreviewJpg(msg.previewJpg, 64_000);
           if (safePreview) {
             peer.previewJpg = safePreview;
           }
@@ -2471,6 +3360,9 @@ async function startServer() {
                   adjustCardboardOpticsTool,
                   controlAppSettingsTool,
                   sendDeviceMessageTool,
+                  renameOrUpdateLabelTool,
+                  highlightOrSegmentObjectTool,
+                  annotateVideoFrameTool,
                 ],
               },
             ],
@@ -2556,7 +3448,113 @@ async function startServer() {
               const calls = message.toolCall?.functionCalls;
               if (calls && calls.length > 0) {
                 const cameraCalls = calls.filter((c) => c.name === "inspect_main_camera");
-                const clientCalls = calls.filter((c) => c.name !== "inspect_main_camera");
+                const annotateCalls = calls.filter((c) => c.name === "annotate_video_frame");
+                const clientCalls = calls.filter(
+                  (c) => c.name !== "inspect_main_camera" && c.name !== "annotate_video_frame"
+                );
+
+                if (annotateCalls.length > 0) {
+                  void (async () => {
+                    const cached = isolatedVisionCache.get(effectiveSessionId);
+                    const responses: Array<{
+                      id?: string;
+                      name?: string;
+                      response: Record<string, unknown>;
+                    }> = [];
+
+                    for (const call of annotateCalls) {
+                      const query =
+                        typeof call.args?.query === "string"
+                          ? call.args.query.trim().slice(0, 180)
+                          : "";
+                      const modeRaw =
+                        typeof call.args?.mode === "string" ? call.args.mode : "object";
+                      if (modeRaw === "clear") {
+                        sendJson(clientWs, {
+                          type: "spatial_annotations",
+                          action: "clear",
+                          items: [],
+                          summary: "Рамки и текст очищены",
+                        });
+                        responses.push({
+                          id: call.id,
+                          name: call.name,
+                          response: { ok: true, cleared: true },
+                        });
+                        continue;
+                      }
+                      const mode: "object" | "text" | "highlight" =
+                        modeRaw === "text" || modeRaw === "highlight"
+                          ? modeRaw
+                          : "object";
+                      const color =
+                        typeof call.args?.color === "string"
+                          ? call.args.color.trim()
+                          : undefined;
+
+                      if (cached?.data && Date.now() - cached.updatedAtMs < 30_000) {
+                        try {
+                          const result = await runFrameAnnotation(
+                            sessionCtx,
+                            cached.data,
+                            query,
+                            mode,
+                            color
+                          );
+                          sendJson(clientWs, {
+                            type: "spatial_annotations",
+                            action: "set",
+                            summary: result.summary,
+                            items: result.items,
+                          });
+                          responses.push({
+                            id: call.id,
+                            name: call.name,
+                            response: {
+                              ok: true,
+                              count: result.items.length,
+                              summary: result.summary,
+                              items: result.items.map((it) => ({
+                                label: it.label,
+                                ocrText: it.ocrText,
+                                style: it.style,
+                              })),
+                            },
+                          });
+                        } catch (annErr) {
+                          responses.push({
+                            id: call.id,
+                            name: call.name,
+                            response: {
+                              ok: false,
+                              error:
+                                annErr instanceof Error
+                                  ? annErr.message
+                                  : "Не удалось выделить объект в потоке.",
+                            },
+                          });
+                        }
+                      } else {
+                        responses.push({
+                          id: call.id,
+                          name: call.name,
+                          response: {
+                            ok: false,
+                            error: "Нет свежего кадра камеры для выделения.",
+                          },
+                        });
+                      }
+                    }
+
+                    if (!isClosing && liveSession) {
+                      try {
+                        liveSession.sendToolResponse({ functionResponses: responses });
+                      } catch {
+                        // ignore closed session
+                      }
+                    }
+                  })();
+                }
 
                 if (cameraCalls.length > 0) {
                   void (async () => {
@@ -2861,6 +3859,12 @@ async function startServer() {
         return;
       }
 
+      const rawByteLen = Buffer.isBuffer(raw)
+        ? raw.length
+        : Array.isArray(raw)
+          ? raw.reduce((acc, b) => acc + b.length, 0)
+          : raw.byteLength;
+      if (rawByteLen === 0 || rawByteLen > 200_000) return;
       const rawStr = raw.toString();
       // Ultra-fast 8-byte text ping/pong path ("p:<ts>" -> "q:<ts>") — zero JSON parsing
       if (

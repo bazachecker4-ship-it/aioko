@@ -1,15 +1,22 @@
 import { Trash2, X } from "lucide-react";
 import type { LabelAliasEntry } from "../lib/localDataCache";
+import type { DeviceAdaptationState } from "../hooks/useDeviceAdaptation";
+import type { PWAInstallState } from "../hooks/usePWAInstall";
 import type {
   AssistantSettings,
+  EcoModeSetting,
   StreamFilterId,
   VisionResolution,
   VoiceName,
 } from "../types";
+import { MobileBottomSheet } from "./MobileBottomSheet";
+import { PWAInstallButton } from "./PWAInstallButton";
 
 interface OpticsPanelProps {
   isOpen: boolean;
   settings: AssistantSettings;
+  pwa?: PWAInstallState;
+  deviceAdaptation?: DeviceAdaptationState;
   labelAliases?: LabelAliasEntry[];
   localCacheStats?: {
     peopleCount: number;
@@ -51,6 +58,8 @@ const RES_PRESETS: Array<{ value: VisionResolution; label: string; hint: string 
 export function OpticsPanel({
   isOpen,
   settings,
+  pwa,
+  deviceAdaptation,
   labelAliases = [],
   localCacheStats,
   onRemoveAlias,
@@ -58,8 +67,6 @@ export function OpticsPanel({
   onChange,
   onClose,
 }: OpticsPanelProps) {
-  if (!isOpen) return null;
-
   const toggleStreamFilter = (id: StreamFilterId) => {
     const exists = settings.activeStreamFilters.includes(id);
     const next = exists
@@ -69,16 +76,14 @@ export function OpticsPanel({
   };
 
   return (
-    <div
-      className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/45 backdrop-blur-[2px]"
-      onClick={onClose}
+    <MobileBottomSheet
+      open={isOpen}
+      onClose={onClose}
+      variant="modal"
+      maxWidthClass="sm:max-w-sm"
+      ariaLabel="Настройки оптики и голоса"
     >
-      <div
-        className="w-full max-w-sm bg-neutral-950/92 text-white border border-white/12 p-5 flex flex-col gap-4 hud-safe-bottom max-h-[90dvh] overflow-y-auto"
-        onClick={(e) => e.stopPropagation()}
-        role="dialog"
-        aria-label="Настройки оптики и голоса"
-      >
+      <div className="px-5 pb-5 pt-1 flex flex-col gap-4 max-h-[82dvh] overflow-y-auto">
         <div className="flex items-center justify-between border-b border-white/10 pb-2.5">
           <h2 className="text-sm font-semibold tracking-tight">
             Оптика, видео и голос
@@ -86,11 +91,99 @@ export function OpticsPanel({
           <button
             type="button"
             onClick={onClose}
-            className="min-w-[40px] min-h-[40px] -mr-2 flex items-center justify-center text-white/60 hover:text-white cursor-pointer"
+            className="min-w-[44px] min-h-[44px] -mr-2 flex items-center justify-center text-white/60 hover:text-white cursor-pointer"
             aria-label="Закрыть настройки"
           >
             <X className="w-4 h-4" />
           </button>
+        </div>
+
+        {/* Mobile hardware adaptation, PWA & Swarm preferences */}
+        <div className="flex flex-col gap-2 text-xs pb-2 border-b border-white/10">
+          {pwa && <PWAInstallButton pwa={pwa} />}
+
+          <label className="flex items-center justify-between py-1 cursor-pointer">
+            <span className="text-white/85">Тактильный отклик (вибрация)</span>
+            <input
+              type="checkbox"
+              checked={settings.hapticsEnabled}
+              onChange={(e) => onChange({ hapticsEnabled: e.target.checked })}
+              className="accent-white w-4 h-4"
+            />
+          </label>
+
+          <label className="flex items-center justify-between py-1 cursor-pointer">
+            <span className="text-white/85">Не гасить экран в эфире (Wake Lock)</span>
+            <input
+              type="checkbox"
+              checked={settings.wakeLockEnabled}
+              onChange={(e) => onChange({ wakeLockEnabled: e.target.checked })}
+              className="accent-white w-4 h-4"
+            />
+          </label>
+
+          <label className="flex items-center justify-between py-1 cursor-pointer">
+            <span className="text-white/85">Синхронизация памяти по рою</span>
+            <input
+              type="checkbox"
+              checked={settings.swarmSyncMemory}
+              onChange={(e) => onChange({ swarmSyncMemory: e.target.checked })}
+              className="accent-white w-4 h-4"
+            />
+          </label>
+
+          <label className="flex items-center justify-between py-1 cursor-pointer">
+            <span className="text-white/85">Принимать ИИ-разгрузку от роя</span>
+            <input
+              type="checkbox"
+              checked={settings.swarmAutoOffload}
+              onChange={(e) => onChange({ swarmAutoOffload: e.target.checked })}
+              className="accent-white w-4 h-4"
+            />
+          </label>
+
+          <div className="flex items-center justify-between gap-2 pt-1">
+            <span className="text-white/75">Энергосбережение</span>
+            <div className="inline-flex border border-white/15 bg-white/[0.03] p-0.5 rounded-lg">
+              {(
+                [
+                  { id: "auto", label: "Авто" },
+                  { id: "off", label: "Макс" },
+                  { id: "force", label: "Эко" },
+                ] as const
+              ).map((m) => (
+                <button
+                  key={m.id}
+                  type="button"
+                  onClick={() => onChange({ ecoMode: m.id as EcoModeSetting })}
+                  className={`px-2 py-1 text-[10.5px] font-mono rounded-md cursor-pointer ${
+                    settings.ecoMode === m.id
+                      ? "bg-white/18 text-white"
+                      : "text-white/55 hover:text-white"
+                  }`}
+                >
+                  {m.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {deviceAdaptation && (
+            <div className="text-[10.5px] font-mono text-white/55 flex flex-wrap gap-2">
+              {deviceAdaptation.batteryPct !== null && (
+                <span>
+                  Батарея {deviceAdaptation.batteryPct}%
+                  {deviceAdaptation.charging ? " ⚡" : ""}
+                </span>
+              )}
+              {deviceAdaptation.networkEffectiveType && (
+                <span>· Сеть {deviceAdaptation.networkEffectiveType}</span>
+              )}
+              {deviceAdaptation.ecoActive && (
+                <span className="text-amber-300">· ЭКО АКТИВНО</span>
+              )}
+            </div>
+          )}
         </div>
 
         {/* Display toggles */}
@@ -681,6 +774,6 @@ export function OpticsPanel({
           </div>
         )}
       </div>
-    </div>
+    </MobileBottomSheet>
   );
 }

@@ -1,15 +1,21 @@
 import type { DiscoveredMeshRoom } from "../hooks/useMultiDeviceMesh";
+import type { MemoryTombstone } from "../types";
 import type { DetectedFaceInput, DetectedObjectInput } from "./fastObjectTracker";
 
 const LABEL_ALIASES_KEY = "oko_label_aliases_v1";
 const SPATIAL_CACHE_KEY = "oko_spatial_cache_v1";
 const MESH_ROOMS_CACHE_KEY = "oko_mesh_rooms_cache_v1";
+const TOMBSTONES_KEY = "oko_memory_tombstones_v1";
+const TOMBSTONE_TTL_MS = 14 * 24 * 60 * 60 * 1000;
 
 export interface LabelAliasEntry {
   rawKey: string;
   rawLabel: string;
   customLabel: string;
-  kind?: "person" | "object" | "action";
+  kind?: "person" | "object" | "action" | "device" | "text" | "hazard";
+  notes?: string;
+  color?: string;
+  segmented?: boolean;
   updatedAtMs: number;
 }
 
@@ -54,7 +60,9 @@ export function loadLocalLabelAliases(): LabelAliasEntry[] {
 export function saveLocalLabelAlias(
   rawLabel: string,
   customLabel: string,
-  kind?: "person" | "object" | "action"
+  kind?: "person" | "object" | "action" | "device" | "text" | "hazard",
+  notes?: string,
+  color?: string
 ): LabelAliasEntry[] {
   const cleanRaw = rawLabel.trim().slice(0, 48);
   const cleanCustom = customLabel.trim().slice(0, 48);
@@ -68,6 +76,8 @@ export function saveLocalLabelAlias(
       rawLabel: cleanRaw,
       customLabel: cleanCustom,
       kind,
+      notes: notes ? notes.trim().slice(0, 160) : undefined,
+      color: color ? color.trim() : undefined,
       updatedAtMs: Date.now(),
     },
     ...existing,
@@ -216,4 +226,128 @@ export function clearVolatileLocalCaches(): void {
   } catch {
     // ignore
   }
+}
+
+export function loadMemoryTombstones(): MemoryTombstone[] {
+  try {
+    const raw = localStorage.getItem(TOMBSTONES_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    const cutoff = Date.now() - TOMBSTONE_TTL_MS;
+    return parsed
+      .filter(
+        (t): t is MemoryTombstone =>
+          Boolean(
+            t &&
+              typeof t.id === "string" &&
+              (t.kind === "person" || t.kind === "memory" || t.kind === "alias") &&
+              typeof t.deletedAtMs === "number" &&
+              t.deletedAtMs >= cutoff
+          )
+      )
+      .slice(-200);
+  } catch {
+    return [];
+  }
+}
+
+export function recordMemoryTombstone(
+  id: string,
+  kind: "person" | "memory" | "alias",
+  deletedAtMs = Date.now()
+): MemoryTombstone[] {
+  const existing = loadMemoryTombstones().filter((t) => !(t.id === id && t.kind === kind));
+  const next = [...existing, { id, kind, deletedAtMs }].slice(-200);
+  try {
+    localStorage.setItem(TOMBSTONES_KEY, JSON.stringify(next));
+  } catch {
+    // ignore
+  }
+  return next;
+}
+
+export function mergeMemoryTombstones(incoming: MemoryTombstone[]): MemoryTombstone[] {
+  if (!Array.isArray(incoming) || incoming.length === 0) return loadMemoryTombstones();
+  const cutoff = Date.now() - TOMBSTONE_TTL_MS;
+  const map = new Map<string, MemoryTombstone>();
+  for (const t of [...loadMemoryTombstones(), ...incoming]) {
+    if (!t || typeof t.id !== "string" || typeof t.deletedAtMs !== "number" || t.deletedAtMs < cutoff) {
+      continue;
+    }
+    const key = `${t.kind}:${t.id}`;
+    const prev = map.get(key);
+    if (!prev || t.deletedAtMs > prev.deletedAtMs) {
+      map.set(key, t);
+    }
+  }
+  const next = Array.from(map.values()).slice(-200);
+  try {
+    localStorage.setItem(TOMBSTONES_KEY, JSON.stringify(next));
+  } catch {
+    // ignore
+  }
+  return next;
+}
+
+export function mergeRemoteLabelAliases(
+  incoming: Array<Omit<LabelAliasEntry, "rawKey"> & { rawKey?: string }>,
+  tombstones: MemoryTombstone[]
+): LabelAliasEntry[] {
+  const current = loadLocalLabelAliases();
+  const map = new Map<string, LabelAliasEntry>();
+  for (const entry of current) {
+    map.set(entry.rawKey, entry);
+  }
+  const deletedMap = new Map<string, number>();
+  for (const t of tombstones) {
+    if (t.kind === "alias") deletedMap.set(t.id, t.deletedAtMs);
+  }
+
+  let changed = false;
+  for (const raw of incoming) {
+    const rawLabel = typeof raw.rawLabel === "string" ? raw.rawLabel.trim().slice(0, 48) : "";
+    const customLabel =
+      typeof raw.customLabel === "string" ? raw.customLabel.trim().slice(0, 48) : "";
+    if (!rawLabel || !customLabel) continue;
+    const rawKey = raw.rawKey?.trim() || normalizeAliasKey(rawLabel);
+    if (!rawKey) continue;
+    const deletedAt = deletedMap.get(rawKey) || 0;
+    const incomingTs = typeof raw.updatedAtMs === "number" ? raw.updatedAtMs : Date.now();
+    if (deletedAt >= incomingTs) continue;
+    const prev = map.get(rawKey);
+    if (!prev || incomingTs > prev.updatedAtMs) {
+      map.set(rawKey, {
+        rawKey,
+        rawLabel,
+        customLabel,
+        kind: raw.kind,
+        notes: raw.notes?.trim().slice(0, 160),
+        color: raw.color?.trim(),
+        segmented: raw.segmented,
+        updatedAtMs: incomingTs,
+      });
+      changed = true;
+    }
+  }
+
+  for (const [rawKey, delTs] of deletedMap.entries()) {
+    const prev = map.get(rawKey);
+    if (prev && delTs > prev.updatedAtMs) {
+      map.delete(rawKey);
+      changed = true;
+    }
+  }
+
+  const next = Array.from(map.values())
+    .sort((a, b) => b.updatedAtMs - a.updatedAtMs)
+    .slice(0, 120);
+  if (changed) {
+    try {
+      localStorage.setItem(LABEL_ALIASES_KEY, JSON.stringify(next));
+    } catch {
+      // ignore
+    }
+  }
+  return next;
 }

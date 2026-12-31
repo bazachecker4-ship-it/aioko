@@ -7,6 +7,7 @@ import {
   releaseAudioScratchBuffers,
 } from "../lib/audioUtils";
 import { getTabSessionId } from "../lib/sessionIdentity";
+import type { AiAnnotationInput } from "../lib/fastObjectTracker";
 import type {
   LiveConnectionState,
   LiveMetrics,
@@ -20,6 +21,12 @@ export interface LiveToolCall {
   args?: Record<string, unknown>;
 }
 
+export interface SpatialAnnotationPayload {
+  action: "set" | "clear";
+  summary?: string;
+  items?: AiAnnotationInput[];
+}
+
 interface UseLiveAssistantOptions {
   voiceName: VoiceName;
   autoGreeting: boolean;
@@ -28,6 +35,7 @@ interface UseLiveAssistantOptions {
   onToolCalls: (
     calls: LiveToolCall[]
   ) => Promise<Array<{ id?: string; name?: string; response: Record<string, unknown> }>>;
+  onSpatialAnnotations?: (payload: SpatialAnnotationPayload) => void;
   audioInputDeviceId?: string;
   audioOutputDeviceId?: string;
   onSaveResetContext?: (summary: string) => void;
@@ -130,6 +138,7 @@ export function useLiveAssistant({
   cameraFps,
   getMemorySnapshot,
   onToolCalls,
+  onSpatialAnnotations,
   audioInputDeviceId,
   audioOutputDeviceId,
   onSaveResetContext,
@@ -196,6 +205,7 @@ export function useLiveAssistant({
   // Latest callbacks in refs to avoid stale closures
   const getMemorySnapshotRef = useRef(getMemorySnapshot);
   const onToolCallsRef = useRef(onToolCalls);
+  const onSpatialAnnotationsRef = useRef(onSpatialAnnotations);
   const onSaveResetContextRef = useRef(onSaveResetContext);
   const onErrorNoticeRef = useRef(onErrorNotice);
   const voiceNameRef = useRef(voiceName);
@@ -231,6 +241,9 @@ export function useLiveAssistant({
   useEffect(() => {
     onToolCallsRef.current = onToolCalls;
   }, [onToolCalls]);
+  useEffect(() => {
+    onSpatialAnnotationsRef.current = onSpatialAnnotations;
+  }, [onSpatialAnnotations]);
   useEffect(() => {
     onErrorNoticeRef.current = onErrorNotice;
   }, [onErrorNotice]);
@@ -936,6 +949,15 @@ export function useLiveAssistant({
           case "turn_complete": {
             interimInputActiveRef.current = false;
             finalizeAssistantLine();
+            break;
+          }
+          case "spatial_annotations": {
+            const action = msg.action === "clear" ? "clear" : "set";
+            const items = Array.isArray(msg.items)
+              ? (msg.items as AiAnnotationInput[])
+              : [];
+            const summary = typeof msg.summary === "string" ? msg.summary : undefined;
+            onSpatialAnnotationsRef.current?.({ action, summary, items });
             break;
           }
           case "tool_call": {

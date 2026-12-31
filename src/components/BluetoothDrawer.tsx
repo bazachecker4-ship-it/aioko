@@ -20,6 +20,7 @@ import type {
   AudioDeviceOption,
   ConnectedBluetoothDevice,
 } from "../types";
+import { MobileBottomSheet } from "./MobileBottomSheet";
 
 interface BluetoothDrawerProps {
   isOpen: boolean;
@@ -87,8 +88,6 @@ export function BluetoothDrawer({
     }
   }, [isOpen]);
 
-  if (!isOpen) return null;
-
   const connectedCount = devices.filter((d) => d.status === "connected").length;
 
   const handleSendCommand = async (deviceId: string) => {
@@ -101,16 +100,14 @@ export function BluetoothDrawer({
   };
 
   return (
-    <div
-      className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/50 backdrop-blur-[2px]"
-      onClick={onClose}
+    <MobileBottomSheet
+      open={isOpen}
+      onClose={onClose}
+      variant="modal"
+      maxWidthClass="sm:max-w-md"
+      ariaLabel="Bluetooth-устройства и сенсоры"
     >
-      <div
-        className="w-full max-w-md bg-neutral-950/94 text-white border border-white/12 p-5 flex flex-col gap-4 hud-safe-bottom max-h-[90dvh] overflow-y-auto"
-        onClick={(e) => e.stopPropagation()}
-        role="dialog"
-        aria-label="Bluetooth-устройства и сенсоры"
-      >
+      <div className="w-full p-5 pt-2 flex flex-col gap-4 max-h-[82dvh] overflow-y-auto">
         {/* Header */}
         <div className="flex items-center justify-between border-b border-white/10 pb-2.5">
           <div className="flex items-center gap-2">
@@ -432,6 +429,6 @@ export function BluetoothDrawer({
           </div>
         )}
       </div>
-    </div>
+    </MobileBottomSheet>
   );
 }

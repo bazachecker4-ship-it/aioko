@@ -13,6 +13,7 @@ import {
   type DetectedFaceInput,
   type DetectedObjectInput,
 } from "../lib/fastObjectTracker";
+import type { DeviceCapabilityProfile } from "../types";
 
 export interface PeopleRosterHint {
   name: string;
@@ -26,6 +27,10 @@ interface UseSpatialVisionOptions {
   captureFrame: () => CapturedFrame | null;
   peopleRoster?: PeopleRosterHint[];
   labelAliases?: LabelAliasEntry[];
+  deviceProfile?: DeviceCapabilityProfile;
+  offloadDetect?: (
+    base64Image: string
+  ) => Promise<{ scene?: string; objects?: unknown[]; faces?: unknown[] } | null>;
 }
 
 interface VisionApiResponse {
@@ -46,6 +51,8 @@ export function useSpatialVision({
   captureFrame,
   peopleRoster = [],
   labelAliases = [],
+  deviceProfile,
+  offloadDetect,
 }: UseSpatialVisionOptions) {
   const [sceneDescription, setSceneDescription] = useState("");
   const [trackedCount, setTrackedCount] = useState(0);
@@ -99,6 +106,19 @@ export function useSpatialVision({
     prevRosterSignatureRef.current = sig;
   }, [peopleRoster]);
 
+  const deviceProfileRef = useRef<DeviceCapabilityProfile | undefined>(deviceProfile);
+  deviceProfileRef.current = deviceProfile;
+  const offloadDetectRef = useRef(offloadDetect);
+  offloadDetectRef.current = offloadDetect;
+
+  useEffect(() => {
+    if (!deviceProfile) return;
+    trackerRef.current?.setPerformanceBudget({
+      maxWorkers: deviceProfile.maxWorkers,
+      frameSkip: deviceProfile.workerFrameSkip,
+    });
+  }, [deviceProfile]);
+
   const forceRescan = useCallback(() => {
     forceScanTriggerRef.current?.();
   }, []);
@@ -117,7 +137,7 @@ export function useSpatialVision({
     if (!trackerRef.current) {
       trackerRef.current = new FastObjectTracker();
     }
-    trackerRef.current.setLocalFallbackMode(true);
+    trackerRef.current.setLocalFallbackMode(false);
 
     // Hydrate from local offline spatial cache immediately before waiting on network
     const cached = loadLocalSpatialCache();
@@ -127,10 +147,15 @@ export function useSpatialVision({
       }
       if (cached.objects.length > 0 || cached.faces.length > 0) {
         const aliasMap = aliasMapRef.current;
-        const aliasedObjs = cached.objects.map((o) => ({
-          ...o,
-          label: resolveLabelWithAliases(o.label, aliasMap),
-        }));
+        const aliasedObjs = cached.objects.map((o) => {
+          const hit = aliasMap.get(o.label.trim().toLowerCase().replace(/ё/g, "е"));
+          return {
+            ...o,
+            label: hit ? hit.customLabel : resolveLabelWithAliases(o.label, aliasMap),
+            detail: hit?.notes ? hit.notes : o.detail,
+            notes: hit?.notes ? hit.notes : o.notes,
+          };
+        });
         const aliasedFaces = cached.faces.map((f) => ({
           ...f,
           matchedName: f.matchedName
@@ -178,7 +203,7 @@ export function useSpatialVision({
 
       if (rateLimitedUntil > Date.now()) {
         const remainingMs = rateLimitedUntil - Date.now();
-        trackerRef.current?.setLocalFallbackMode(true);
+        trackerRef.current?.setLocalFallbackMode(false);
         scheduleNext(Math.min(180_000, remainingMs));
         return;
       }
@@ -198,9 +223,9 @@ export function useSpatialVision({
           navConn?.effectiveType === "slow-2g" ||
           (typeof navConn?.rtt === "number" && navConn.rtt > 650)
       );
-      const effectiveHeartbeatMs = constrainedNet
-        ? STATIC_HEARTBEAT_MS * 2
-        : STATIC_HEARTBEAT_MS;
+      const effectiveHeartbeatMs =
+        (constrainedNet ? STATIC_HEARTBEAT_MS * 2 : STATIC_HEARTBEAT_MS) *
+        Math.max(0.85, deviceProfileRef.current?.visionIntervalScale ?? 1);
 
       // Always sample fresh cheap fingerprint before deciding to hit AI
       const change = tracker
@@ -245,54 +270,76 @@ export function useSpatialVision({
       const timeoutId = window.setTimeout(() => controller.abort(), 10_000);
 
       try {
-        const roster = peopleRosterRef.current;
-        const payload =
-          roster.length > 0
-            ? { image: frame.data, people: roster.slice(0, 15) }
-            : { image: frame.data };
-        const res = await fetch("/api/vision/detect", {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            "X-Oko-Session": getTabSessionId(),
-          },
-          body: JSON.stringify(payload),
-          signal: controller.signal,
-        });
+        let data: (VisionApiResponse & { code?: string; retryAfterMs?: number }) | null = null;
+        let usedOffload = false;
 
-        const data = (await res.json().catch(() => ({}))) as VisionApiResponse & {
-          code?: string;
-          retryAfterMs?: number;
-        };
-
-        if (res.status === 429 || data.code === "RATE_LIMIT") {
-          tracker?.abortScan();
-          tracker?.setLocalFallbackMode(true);
-          const retryAfterMs =
-            typeof data.retryAfterMs === "number" && Number.isFinite(data.retryAfterMs)
-              ? Math.max(30_000, data.retryAfterMs)
-              : 120_000;
-          rateLimitedUntil = Date.now() + retryAfterMs;
-          setIsRateLimited(true);
-          setTrackedCount(tracker?.getTrackCount() ?? 0);
-          setVisionError(
-            data.error ||
-              "Дневной лимит распознавания ИИ исчерпан. Включён локальный трекер."
-          );
-          if (!cancelled) {
-            scheduleNext(Math.min(180_000, retryAfterMs));
+        if (deviceProfileRef.current?.tier === "low" && offloadDetectRef.current) {
+          const offloaded = await offloadDetectRef.current(frame.data).catch(() => null);
+          if (offloaded && (Array.isArray(offloaded.objects) || Array.isArray(offloaded.faces))) {
+            data = {
+              scene: typeof offloaded.scene === "string" ? offloaded.scene : "",
+              objects: Array.isArray(offloaded.objects)
+                ? (offloaded.objects as DetectedObjectInput[])
+                : [],
+              faces: Array.isArray(offloaded.faces)
+                ? (offloaded.faces as DetectedFaceInput[])
+                : [],
+            };
+            usedOffload = true;
           }
-          return;
         }
 
-        if (!res.ok) {
-          if (res.status === 403 && data.error) {
-            setVisionError(data.error);
+        if (!usedOffload) {
+          const roster = peopleRosterRef.current;
+          const payload =
+            roster.length > 0
+              ? { image: frame.data, people: roster.slice(0, 15) }
+              : { image: frame.data };
+          const res = await fetch("/api/vision/detect", {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              "X-Oko-Session": getTabSessionId(),
+            },
+            body: JSON.stringify(payload),
+            signal: controller.signal,
+          });
+
+          const parsed = (await res.json().catch(() => ({}))) as VisionApiResponse & {
+            code?: string;
+            retryAfterMs?: number;
+          };
+
+          if (res.status === 429 || parsed.code === "RATE_LIMIT") {
+            tracker?.abortScan();
+            tracker?.setLocalFallbackMode(false);
+            const retryAfterMs =
+              typeof parsed.retryAfterMs === "number" && Number.isFinite(parsed.retryAfterMs)
+                ? Math.max(30_000, parsed.retryAfterMs)
+                : 120_000;
+            rateLimitedUntil = Date.now() + retryAfterMs;
+            setIsRateLimited(true);
+            setTrackedCount(tracker?.getTrackCount() ?? 0);
+            setVisionError(
+              parsed.error ||
+                "Лимит распознавания ИИ временно исчерпан. Показ текущих меток продолжается."
+            );
+            if (!cancelled) {
+              scheduleNext(Math.min(180_000, retryAfterMs));
+            }
+            return;
           }
-          throw new Error(data.error || `HTTP ${res.status}`);
+
+          if (!res.ok) {
+            if (res.status === 403 && parsed.error) {
+              setVisionError(parsed.error);
+            }
+            throw new Error(parsed.error || `HTTP ${res.status}`);
+          }
+          data = parsed;
         }
 
-        if (cancelled) {
+        if (!data || cancelled) {
           tracker?.abortScan();
           return;
         }
@@ -316,10 +363,16 @@ export function useSpatialVision({
 
         const aliasMap = aliasMapRef.current;
         const objects = (Array.isArray(data.objects) ? data.objects : []).map(
-          (o) => ({
-            ...o,
-            label: resolveLabelWithAliases(o.label, aliasMap),
-          })
+          (o) => {
+            const normKey = o.label.trim().toLowerCase().replace(/ё/g, "е");
+            const hit = aliasMap.get(normKey);
+            return {
+              ...o,
+              label: hit ? hit.customLabel : resolveLabelWithAliases(o.label, aliasMap),
+              detail: hit?.notes ? hit.notes : o.detail,
+              notes: hit?.notes ? hit.notes : o.notes,
+            };
+          }
         );
         const faces = (Array.isArray(data.faces) ? data.faces : []).map((f) => ({
           ...f,
@@ -328,9 +381,7 @@ export function useSpatialVision({
             : f.matchedName,
         }));
 
-        if (objects.length > 0 || faces.length > 0) {
-          tracker?.setLocalFallbackMode(false);
-        }
+        tracker?.setLocalFallbackMode(false);
         tracker?.applyDetections(objects, performance.now(), faces);
         setTrackedCount(tracker?.getTrackCount() ?? objects.length);
 
@@ -345,18 +396,20 @@ export function useSpatialVision({
           });
         }
 
-        // Fast adaptive AI refresh cadence bridged seamlessly by 60 FPS Web Worker tracking
+        // Fast adaptive AI refresh cadence bridged seamlessly by Web Worker tracking & scaled by device profile
         const shakeLevel = tracker?.getMotionTelemetry().shakeLevel ?? 0;
         const dynamicScene = fastObjectMotion || shakeLevel > 0.16;
-        const minCooldown = constrainedNet ? 2800 : dynamicScene ? 950 : 1800;
+        const tierScale = deviceProfileRef.current?.visionIntervalScale ?? 1;
+        const baseMin = constrainedNet ? 2800 : dynamicScene ? 950 : 1800;
+        const minCooldown = Math.round(baseMin * tierScale);
         const nextDelay = Math.max(
           minCooldown,
-          Math.min(4800, elapsed * (dynamicScene ? 1.3 : 1.85))
+          Math.min(Math.round(5600 * Math.max(1, tierScale)), elapsed * (dynamicScene ? 1.3 : 1.85))
         );
         scheduleNext(nextDelay);
       } catch {
         tracker?.abortScan();
-        tracker?.setLocalFallbackMode(true);
+        tracker?.setLocalFallbackMode(false);
         if (!cancelled) {
           consecutiveErrors += 1;
           setTrackedCount(tracker?.getTrackCount() ?? 0);

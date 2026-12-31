@@ -6,19 +6,38 @@ import {
   useRef,
   useState,
 } from "react";
+import { scoreMeshComputePeer } from "../lib/deviceProfile";
 import type { FastObjectTracker } from "../lib/fastObjectTracker";
 import { getTabSessionId } from "../lib/sessionIdentity";
+import {
+  enqueueOutbox,
+  getOutboxCount,
+  markOutboxAttempts,
+  peekOutbox,
+  removeOutboxItems,
+} from "../lib/offlineOutbox";
 import type { CapturedFrame } from "./useCameraStream";
 import type { PeopleRosterHint } from "./useSpatialVision";
 import type {
   CameraDeviceOption,
+  DeviceCapabilityProfile,
   IncomingMeshMessage,
+  MemorySyncBundle,
+  MeshCapabilities,
   MeshNodeRole,
   MeshNodeTelemetry,
   P2pPeerStatus,
+  PeerAcceptanceState,
+  PendingDevicePrompt,
   RemoteOpticsPatch,
   RemoteTrackedEntity,
   SpatialPingEvent,
+  SwarmActivityEntry,
+  SwarmCrossSearchHit,
+  SwarmDrop,
+  SwarmDropKind,
+  SwarmTask,
+  SwarmTaskKind,
 } from "../types";
 
 export interface DiscoveredMeshRoom {
@@ -26,9 +45,35 @@ export interface DiscoveredMeshRoom {
   peerCount: number;
   cameraCount: number;
   hasVideo: boolean;
-  peersPreview: Array<{ name: string; role: MeshNodeRole; hasVideo: boolean }>;
+  leaderName?: string;
+  bestPowerScore?: number;
+  peersPreview: Array<{ name: string; role: MeshNodeRole; hasVideo: boolean; tier?: string }>;
   updatedAtMs: number;
   source?: "network" | "local-tab";
+}
+
+export interface CustomStreamSource {
+  id: string;
+  name: string;
+  url: string;
+  kind?: string;
+}
+
+export interface RemoteKnowledgePayload {
+  aliases?: Array<{
+    rawKey?: string;
+    rawLabel: string;
+    customLabel: string;
+    customKind?: string;
+    notes?: string;
+    color?: string;
+    segmented?: boolean;
+  }>;
+  person?: {
+    name: string;
+    role?: string;
+    appearance?: string;
+  };
 }
 
 interface UseMultiDeviceMeshOptions {
@@ -47,9 +92,22 @@ interface UseMultiDeviceMeshOptions {
     quality?: number;
   }) => CapturedFrame | null;
   peopleRoster: PeopleRosterHint[];
+  ecoActive?: boolean;
+  networkConstrained?: boolean;
+  deviceProfile?: DeviceCapabilityProfile;
+  networkSignature?: string;
+  bleSummary?: string;
+  hasBleConnected?: boolean;
+  swarmAutoOffload?: boolean;
+  swarmSyncMemory?: boolean;
   onNotice?: (text: string, kind?: "system" | "person" | "error") => void;
   onRemoteOpticsCommand?: (patch: RemoteOpticsPatch, fromName: string) => void;
   onIncomingMessage?: (msg: IncomingMeshMessage) => void;
+  onRemoteKnowledge?: (knowledge: RemoteKnowledgePayload) => void;
+  onRemoteMemorySync?: (bundle: MemorySyncBundle, fromName: string) => void;
+  onLocatePing?: (fromName: string) => void;
+  onAcceptLocalCamera?: (deviceId: string, label: string) => void;
+  onNewDevicePrompt?: (prompt: PendingDevicePrompt) => void;
 }
 
 function normalizeDeg(deg: number): number {
@@ -91,15 +149,33 @@ export function useMultiDeviceMesh({
   trackerRef,
   capturePrimaryFrame,
   peopleRoster,
+  ecoActive = false,
+  networkConstrained = false,
+  deviceProfile,
+  networkSignature,
+  bleSummary = "",
+  hasBleConnected = false,
+  swarmAutoOffload = true,
+  swarmSyncMemory = true,
   onNotice,
   onRemoteOpticsCommand,
   onIncomingMessage,
+  onRemoteKnowledge,
+  onRemoteMemorySync,
+  onLocatePing,
+  onAcceptLocalCamera,
+  onNewDevicePrompt,
 }: UseMultiDeviceMeshOptions) {
   const nodeIdRef = useRef<string>(getTabNodeId());
   const [connected, setConnected] = useState(false);
   const [meshPingMs, setMeshPingMs] = useState<number | null>(null);
   const [meshError, setMeshError] = useState<string | null>(null);
   const [remoteNodes, setRemoteNodes] = useState<MeshNodeTelemetry[]>([]);
+  const [peerAcceptance, setPeerAcceptance] = useState<Record<string, PeerAcceptanceState>>({});
+  const peerAcceptanceRef = useRef<Record<string, PeerAcceptanceState>>({});
+  peerAcceptanceRef.current = peerAcceptance;
+  const outboundWatchersRef = useRef<Set<string>>(new Set());
+  const [pendingPrompts, setPendingPrompts] = useState<PendingDevicePrompt[]>([]);
   const [remoteStreams, setRemoteStreams] = useState<Map<string, MediaStream>>(
     () => new Map()
   );
@@ -113,6 +189,14 @@ export function useMultiDeviceMesh({
   const [discoveredRooms, setDiscoveredRooms] = useState<DiscoveredMeshRoom[]>([]);
   const [lanAddresses, setLanAddresses] = useState<string[]>([]);
   const [isDiscoveringStreams, setIsDiscoveringStreams] = useState(false);
+  const [customStreams] = useState<CustomStreamSource[]>([]);
+  const [leaderNodeId, setLeaderNodeId] = useState<string | null>(null);
+  const [drops, setDrops] = useState<SwarmDrop[]>([]);
+  const [tasks, setTasks] = useState<SwarmTask[]>([]);
+  const [activityLog, setActivityLog] = useState<SwarmActivityEntry[]>([]);
+  const [crossSearchHits, setCrossSearchHits] = useState<SwarmCrossSearchHit[]>([]);
+  const [crossSearchPending, setCrossSearchPending] = useState(false);
+  const [outboxCount, setOutboxCount] = useState<number>(() => getOutboxCount());
 
   const knownCamIdsRef = useRef<Set<string> | null>(null);
   const localTabsMapRef = useRef<
@@ -170,7 +254,7 @@ export function useMultiDeviceMesh({
       }
     >
   >(new Map());
-  const forceWsReconnectRef = useRef<(() => void) | null>(null);
+  const forceWsReconnectRef = useRef<((forceRestart?: boolean) => void) | null>(null);
   const seenMessageIdsRef = useRef<Set<string>>(new Set());
   const pushNowRef = useRef<((force?: boolean) => void) | null>(null);
   const hasRemotePeersRef = useRef(false);
@@ -199,9 +283,117 @@ export function useMultiDeviceMesh({
   onRemoteOpticsRef.current = onRemoteOpticsCommand;
   const onIncomingMessageRef = useRef(onIncomingMessage);
   onIncomingMessageRef.current = onIncomingMessage;
-  const prevAlertKeysRef = useRef<Set<string>>(new Set());
+  const onRemoteKnowledgeRef = useRef(onRemoteKnowledge);
+  onRemoteKnowledgeRef.current = onRemoteKnowledge;
+  const onRemoteMemorySyncRef = useRef(onRemoteMemorySync);
+  onRemoteMemorySyncRef.current = onRemoteMemorySync;
+  const onLocatePingRef = useRef(onLocatePing);
+  onLocatePingRef.current = onLocatePing;
+  const onAcceptLocalCameraRef = useRef(onAcceptLocalCamera);
+  onAcceptLocalCameraRef.current = onAcceptLocalCamera;
+  const onNewDevicePromptRef = useRef(onNewDevicePrompt);
+  onNewDevicePromptRef.current = onNewDevicePrompt;
+  const ecoActiveRef = useRef(ecoActive);
+  ecoActiveRef.current = ecoActive;
+  const networkConstrainedRef = useRef(networkConstrained);
+  networkConstrainedRef.current = networkConstrained;
+  const deviceProfileRef = useRef<DeviceCapabilityProfile | undefined>(deviceProfile);
+  deviceProfileRef.current = deviceProfile;
+  const bleSummaryRef = useRef(bleSummary);
+  bleSummaryRef.current = bleSummary;
+  const hasBleConnectedRef = useRef(hasBleConnected);
+  hasBleConnectedRef.current = hasBleConnected;
+  const swarmAutoOffloadRef = useRef(swarmAutoOffload);
+  swarmAutoOffloadRef.current = swarmAutoOffload;
+  const swarmSyncMemoryRef = useRef(swarmSyncMemory);
+  swarmSyncMemoryRef.current = swarmSyncMemory;
+  const seqCounterRef = useRef(1);
+  const activeSearchIdRef = useRef<string | null>(null);
+  const personAlertCooldownRef = useRef<Map<string, number>>(new Map());
   const prevPeersRef = useRef<Map<string, string>>(new Map());
   const hasInitialMeshSyncRef = useRef(false);
+  const activeTasksCountRef = useRef(0);
+  const lastLanSignatureRef = useRef<string | null>(null);
+  const subscribedVideoOrderRef = useRef<string[]>([]);
+  const offloadedVisionWaitersRef = useRef<
+    Map<string, (resultText: string | undefined, status: "done" | "error") => void>
+  >(new Map());
+
+  const pushActivity = useCallback(
+    (kind: SwarmActivityEntry["kind"], title: string, detail?: string) => {
+      const entry: SwarmActivityEntry = {
+        id: `act_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        kind,
+        title: title.slice(0, 80),
+        detail: detail ? detail.slice(0, 120) : undefined,
+        ts: Date.now(),
+      };
+      setActivityLog((prev) => [entry, ...prev].slice(0, 40));
+    },
+    []
+  );
+
+  const markEventSeen = useCallback((id: string): boolean => {
+    if (!id) return false;
+    if (seenMessageIdsRef.current.has(id)) return true;
+    seenMessageIdsRef.current.add(id);
+    if (seenMessageIdsRef.current.size > 300) {
+      const arr = Array.from(seenMessageIdsRef.current);
+      seenMessageIdsRef.current = new Set(arr.slice(-150));
+    }
+    return false;
+  }, []);
+
+  const sendDataChannelSafe = useCallback(
+    (targetNodeId: string | "all", payload: string): boolean => {
+      let sent = false;
+      if (targetNodeId === "all") {
+        for (const [, dc] of rtcDataChannelsRef.current.entries()) {
+          if (dc.readyState === "open" && dc.bufferedAmount < 65_536) {
+            try {
+              dc.send(payload);
+              sent = true;
+            } catch {
+              // ignore
+            }
+          }
+        }
+      } else {
+        const dc = rtcDataChannelsRef.current.get(targetNodeId);
+        if (dc && dc.readyState === "open" && dc.bufferedAmount < 65_536) {
+          try {
+            dc.send(payload);
+            sent = true;
+          } catch {
+            // ignore
+          }
+        }
+      }
+      return sent;
+    },
+    []
+  );
+
+  const getLocalCapabilities = useCallback((): MeshCapabilities => {
+    const prof = deviceProfileRef.current;
+    return {
+      camera: Boolean(primaryStreamRef.current),
+      mic: true,
+      ble: Boolean(hasBleConnectedRef.current),
+      ai: !ecoActiveRef.current && (typeof navigator === "undefined" || navigator.onLine),
+      tier: prof?.tier,
+      cores: prof?.cpuCores,
+      memoryGb: prof?.memoryGb ?? undefined,
+      powerScore: prof?.powerScore,
+      activeTasks: activeTasksCountRef.current,
+    };
+  }, []);
+
+  const getCompassDeg = useCallback((): number | null => {
+    const raw = latestCompassAlphaRef.current;
+    if (typeof raw !== "number" || !Number.isFinite(raw)) return null;
+    return ((Math.round(raw) % 360) + 360) % 360;
+  }, []);
 
   // Enumerate all connected video input devices (USB webcams, dual phone cams, etc.)
   const refreshCameras = useCallback(async () => {
@@ -217,8 +409,20 @@ export function useMultiDeviceMesh({
       const prevSet = knownCamIdsRef.current;
       if (prevSet !== null) {
         for (const cam of vids) {
-          if (!prevSet.has(cam.deviceId)) {
-            onNoticeRef.current?.(`найдена камера: ${cam.label}`, "system");
+          if (!prevSet.has(cam.deviceId) && cam.deviceId !== secondaryDeviceIdRef.current) {
+            const prompt: PendingDevicePrompt = {
+              id: `cam:${cam.deviceId}`,
+              kind: "local-camera",
+              cameraDeviceId: cam.deviceId,
+              name: cam.label,
+              role: "sensor",
+              createdAtMs: Date.now(),
+            };
+            setPendingPrompts((prev) => {
+              if (prev.some((p) => p.id === prompt.id)) return prev;
+              return [prompt, ...prev].slice(0, 8);
+            });
+            onNewDevicePromptRef.current?.(prompt);
           }
         }
       }
@@ -248,10 +452,30 @@ export function useMultiDeviceMesh({
         const json = (await res.json()) as {
           rooms?: DiscoveredMeshRoom[];
           lanAddresses?: string[];
+          lanSignature?: string;
         };
         if (Array.isArray(json.lanAddresses)) {
           setLanAddresses(json.lanAddresses);
         }
+        const nextLanSig =
+          typeof json.lanSignature === "string"
+            ? json.lanSignature
+            : Array.isArray(json.lanAddresses)
+              ? json.lanAddresses.join(",")
+              : "";
+        if (
+          lastLanSignatureRef.current !== null &&
+          nextLanSig &&
+          nextLanSig !== lastLanSignatureRef.current
+        ) {
+          lastLanSignatureRef.current = nextLanSig;
+          pushActivity("p2p", "Обнаружена смена подсети / LAN", nextLanSig);
+          forceWsReconnectRef.current?.(false);
+          pushNowRef.current?.(true);
+        } else if (lastLanSignatureRef.current === null && nextLanSig) {
+          lastLanSignatureRef.current = nextLanSig;
+        }
+
         const serverRooms: DiscoveredMeshRoom[] = Array.isArray(json.rooms)
           ? json.rooms.map((r) => ({ ...r, source: "network" }))
           : [];
@@ -288,14 +512,14 @@ export function useMultiDeviceMesh({
         if (!silent) setIsDiscoveringStreams(false);
       }
     },
-    []
+    [pushActivity]
   );
 
   useEffect(() => {
     void discoverNetworkStreams(true);
     const onOnline = () => void discoverNetworkStreams(true);
     window.addEventListener("online", onOnline);
-    const scanMs = enabled && remoteNodesRef.current.length === 0 ? 7500 : 14_000;
+    const scanMs = enabled && remoteNodesRef.current.length === 0 ? 6000 : 12_000;
     const timer = window.setInterval(() => {
       if (!document.hidden) {
         void discoverNetworkStreams(true);
@@ -349,7 +573,10 @@ export function useMultiDeviceMesh({
         nodeId: msg.nodeId,
         roomId: (msg.roomId || "OKO-1").toUpperCase(),
         deviceName: msg.deviceName || "Соседняя вкладка",
-        role: msg.role === "sensor" ? "sensor" : "viewer",
+        role:
+          msg.role === "sensor" || msg.role === "compute" || msg.role === "beacon"
+            ? msg.role
+            : "viewer",
         hasVideo: Boolean(msg.hasVideo),
         updatedAtMs: Date.now(),
       });
@@ -852,17 +1079,26 @@ export function useMultiDeviceMesh({
       if (!params.encodings || params.encodings.length === 0) {
         params.encodings = [{}];
       }
+      const throttled = ecoActiveRef.current || networkConstrainedRef.current;
+      const watcherCount = Math.max(1, outboundWatchersRef.current.size);
+      const targetBitrate = throttled
+        ? 420_000
+        : watcherCount <= 1
+          ? 1_800_000
+          : Math.max(550_000, Math.round(2_000_000 / watcherCount));
+      const targetFps = throttled ? 20 : watcherCount <= 1 ? 60 : 30;
       params.degradationPreference = "maintain-framerate";
-      params.encodings[0].maxBitrate = 1_800_000;
-      params.encodings[0].maxFramerate = 60;
+      params.encodings[0].maxBitrate = targetBitrate;
+      params.encodings[0].maxFramerate = targetFps;
+      params.encodings[0].scaleResolutionDownBy = throttled ? 2 : 1;
       void sender.setParameters(params).catch(() => {
         try {
           const fallbackParams = sender.getParameters();
           if (!fallbackParams.encodings || fallbackParams.encodings.length === 0) {
             fallbackParams.encodings = [{}];
           }
-          fallbackParams.encodings[0].maxBitrate = 1_500_000;
-          fallbackParams.encodings[0].maxFramerate = 60;
+          fallbackParams.encodings[0].maxBitrate = Math.min(targetBitrate, 1_400_000);
+          fallbackParams.encodings[0].maxFramerate = Math.min(targetFps, 30);
           void sender.setParameters(fallbackParams).catch(() => {});
         } catch {
           // ignore
@@ -1180,8 +1416,137 @@ export function useMultiDeviceMesh({
             return;
           }
 
+          if (data.type === "p2p:knowledge" && data.knowledge && typeof data.knowledge === "object") {
+            onRemoteKnowledgeRef.current?.(data.knowledge as RemoteKnowledgePayload);
+            return;
+          }
+
+          if (data.type === "p2p:drop") {
+            const dropId = typeof data.id === "string" ? data.id : `drop_${Date.now()}`;
+            if (markEventSeen(dropId)) return;
+            const drop: SwarmDrop = {
+              id: dropId,
+              seq: typeof data.seq === "number" ? data.seq : undefined,
+              fromNodeId: peerId,
+              fromName:
+                typeof data.fromName === "string" ? data.fromName : "Узел роя (P2P)",
+              targetNodeId:
+                typeof data.targetNodeId === "string" ? data.targetNodeId : "all",
+              kind:
+                data.kind === "ocr" || data.kind === "frame" || data.kind === "link"
+                  ? data.kind
+                  : "text",
+              text: typeof data.text === "string" ? data.text : undefined,
+              url: typeof data.url === "string" ? data.url : undefined,
+              imageJpg: typeof data.imageJpg === "string" ? data.imageJpg : undefined,
+              ts: typeof data.ts === "number" ? data.ts : Date.now(),
+            };
+            setDrops((prev) => [drop, ...prev.filter((d) => d.id !== drop.id)].slice(0, 40));
+            pushActivity("drop", `Дроп от ${drop.fromName}`, drop.text || drop.url || "Снимок");
+            onNoticeRef.current?.(
+              `📥 ${drop.fromName}: ${drop.text ? drop.text.slice(0, 42) : drop.kind === "frame" ? "снимок кадра" : drop.url || "элемент"}`,
+              "system"
+            );
+            return;
+          }
+
+          if (data.type === "p2p:memory-sync" && data.bundle && typeof data.bundle === "object") {
+            const bundle = data.bundle as MemorySyncBundle;
+            if (bundle.msgId && markEventSeen(bundle.msgId)) return;
+            if (swarmSyncMemoryRef.current) {
+              const senderName = typeof data.fromName === "string" ? data.fromName : "Рой (P2P)";
+              onRemoteMemorySyncRef.current?.(bundle, senderName);
+              pushActivity("memory", `Память от ${senderName}`);
+            }
+            return;
+          }
+
+          if (data.type === "p2p:locate") {
+            const locId = typeof data.id === "string" ? data.id : `loc_${Date.now()}`;
+            if (markEventSeen(locId)) return;
+            const fromName = typeof data.fromName === "string" ? data.fromName : "Рой";
+            onLocatePingRef.current?.(fromName);
+            pushActivity("locate", `Сигнал поиска от ${fromName}`);
+            return;
+          }
+
+          if (data.type === "p2p:task" && typeof data.id === "string") {
+            const taskId = data.id;
+            if (markEventSeen(`task_${taskId}`)) return;
+            void handleIncomingTaskRef.current?.({
+              id: taskId,
+              fromNodeId: peerId,
+              fromName: typeof data.fromName === "string" ? data.fromName : "Узел роя",
+              targetNodeId:
+                typeof data.targetNodeId === "string" ? data.targetNodeId : "all",
+              kind:
+                data.kind === "watch" ||
+                data.kind === "hd-snap" ||
+                data.kind === "ai-detect" ||
+                data.kind === "locate" ||
+                data.kind === "cross-search"
+                  ? data.kind
+                  : "ai-detect",
+              query: typeof data.query === "string" ? data.query : undefined,
+              imageJpg: typeof data.imageJpg === "string" ? data.imageJpg : undefined,
+              status: "queued",
+              createdAtMs: typeof data.ts === "number" ? data.ts : Date.now(),
+              updatedAtMs: Date.now(),
+            });
+            return;
+          }
+
+          if (data.type === "p2p:task-result" && typeof data.taskId === "string") {
+            const resKey = `tres_${data.taskId}_${data.status || "done"}`;
+            if (markEventSeen(resKey)) return;
+            handleTaskResultRef.current?.({
+              taskId: data.taskId,
+              fromName: typeof data.fromName === "string" ? data.fromName : "Узел роя",
+              status: data.status === "error" ? "error" : "done",
+              resultText: typeof data.resultText === "string" ? data.resultText : undefined,
+              resultImageJpg:
+                typeof data.resultImageJpg === "string" ? data.resultImageJpg : undefined,
+            });
+            return;
+          }
+
+          if (data.type === "p2p:cross-search" && typeof data.searchId === "string") {
+            if (markEventSeen(`cs_${data.searchId}`)) return;
+            respondCrossSearchRef.current?.(
+              data.searchId,
+              peerId,
+              typeof data.query === "string" ? data.query : ""
+            );
+            return;
+          }
+
+          if (data.type === "p2p:cross-search-result" && typeof data.searchId === "string") {
+            if (data.searchId === activeSearchIdRef.current) {
+              const hit: SwarmCrossSearchHit = {
+                nodeId: peerId,
+                nodeName:
+                  typeof data.nodeName === "string" ? data.nodeName : "Камера (P2P)",
+                matchText: typeof data.matchText === "string" ? data.matchText : "",
+                imageJpg: typeof data.imageJpg === "string" ? data.imageJpg : undefined,
+                entities: Array.isArray(data.entities) ? data.entities : [],
+                ts: Date.now(),
+              };
+              if (hit.matchText || hit.imageJpg) {
+                setCrossSearchHits((prev) => [
+                  hit,
+                  ...prev.filter((x) => x.nodeId !== hit.nodeId),
+                ]);
+              }
+            }
+            return;
+          }
+
           if (data.type === "p2p:spatial-ping") {
-            const pingId = `ping_${Math.random().toString(36).slice(2, 9)}`;
+            const pingId =
+              typeof data.id === "string"
+                ? data.id
+                : `ping_${Math.random().toString(36).slice(2, 9)}`;
+            if (markEventSeen(pingId)) return;
             const newPing: SpatialPingEvent = {
               id: pingId,
               peerId,
@@ -1195,6 +1560,7 @@ export function useMultiDeviceMesh({
               createdAt: Date.now(),
             };
             setSpatialPings((prev) => [...prev.slice(-12), newPing]);
+            pushActivity("ping", `Пинг от ${newPing.peerName}`, newPing.label);
             onNoticeRef.current?.(
               `📍 ${newPing.peerName}: точка [${Math.round(
                 newPing.x * 100
@@ -1208,8 +1574,253 @@ export function useMultiDeviceMesh({
         }
       };
     },
-    [buildLocalEntities, clearRtcMetaTimers, flushPendingMessages, getRtcMeta]
+    [
+      buildLocalEntities,
+      clearRtcMetaTimers,
+      flushPendingMessages,
+      getRtcMeta,
+      markEventSeen,
+      pushActivity,
+    ]
   );
+
+  const handleTaskResultRef = useRef<
+    ((res: {
+      taskId: string;
+      fromName: string;
+      status: "done" | "error";
+      resultText?: string;
+      resultImageJpg?: string;
+    }) => void) | null
+  >(null);
+
+  handleTaskResultRef.current = ({ taskId, fromName, status, resultText, resultImageJpg }) => {
+    const waiter = offloadedVisionWaitersRef.current.get(taskId);
+    if (waiter) {
+      offloadedVisionWaitersRef.current.delete(taskId);
+      waiter(resultText, status);
+      return;
+    }
+    setTasks((prev) =>
+      prev.map((t) =>
+        t.id === taskId
+          ? {
+              ...t,
+              status,
+              resultText: resultText ?? t.resultText,
+              resultImageJpg: resultImageJpg ?? t.resultImageJpg,
+              updatedAtMs: Date.now(),
+            }
+          : t
+      )
+    );
+    pushActivity(
+      "task",
+      status === "done" ? `Задача выполнена (${fromName})` : `Ошибка задачи (${fromName})`,
+      resultText
+    );
+    if (resultText) {
+      onNoticeRef.current?.(`✅ ${fromName}: ${resultText.slice(0, 60)}`, "system");
+    }
+  };
+
+  const respondCrossSearchRef = useRef<
+    ((searchId: string, requesterNodeId: string, query: string) => void) | null
+  >(null);
+
+  respondCrossSearchRef.current = (searchId, requesterNodeId, query) => {
+    const q = query.trim().toLowerCase();
+    if (!q) return;
+    const { entities } = buildLocalEntities();
+    const matchedEntities = entities.filter((e) => {
+      const hay = `${e.label} ${e.matchedName || ""} ${e.action || ""}`.toLowerCase();
+      return q.split(/\s+/).some((w) => w.length >= 2 && hay.includes(w));
+    });
+    const sceneMatch = sceneRef.current.toLowerCase().includes(q);
+    if (matchedEntities.length === 0 && !sceneMatch) return;
+
+    const matchText =
+      matchedEntities.length > 0
+        ? matchedEntities
+            .slice(0, 4)
+            .map((e) => `${e.matchedName || e.label}${e.distance ? ` (${e.distance})` : ""}`)
+            .join(", ")
+        : sceneRef.current.slice(0, 140);
+    const snap = capturePrimaryRef.current({ maxDim: 288, quality: 0.45 });
+    const imageJpg =
+      snap && snap.data.length <= 48_000 ? `data:image/jpeg;base64,${snap.data}` : undefined;
+
+    const p2pPayload = JSON.stringify({
+      type: "p2p:cross-search-result",
+      searchId,
+      nodeId: nodeIdRef.current,
+      nodeName: deviceNameRef.current,
+      matchText,
+      imageJpg,
+      entities: matchedEntities.slice(0, 4),
+      ts: Date.now(),
+    });
+    sendDataChannelSafe(requesterNodeId, p2pPayload);
+    const ws = wsRef.current;
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      try {
+        ws.send(
+          JSON.stringify({
+            type: "mesh:cross-search-result",
+            searchId,
+            targetNodeId: requesterNodeId,
+            matchText,
+            imageJpg,
+            entities: matchedEntities.slice(0, 4),
+          })
+        );
+      } catch {
+        // ignore
+      }
+    }
+  };
+
+  const handleIncomingTaskRef = useRef<((task: SwarmTask) => Promise<void>) | null>(null);
+  handleIncomingTaskRef.current = async (task) => {
+    const isOffloadFrame = task.kind === "ai-detect" && task.query === "__VISION_OFFLOAD__";
+    if (!isOffloadFrame) {
+      setTasks((prev) => [task, ...prev.filter((x) => x.id !== task.id)].slice(0, 30));
+      pushActivity("task", `Задача: ${task.kind} от ${task.fromName}`, task.query);
+    }
+
+    activeTasksCountRef.current += 1;
+
+    const sendResult = (
+      status: "done" | "error",
+      resultText?: string,
+      resultImageJpg?: string
+    ) => {
+      activeTasksCountRef.current = Math.max(0, activeTasksCountRef.current - 1);
+      const p2pRes = JSON.stringify({
+        type: "p2p:task-result",
+        taskId: task.id,
+        fromNodeId: nodeIdRef.current,
+        fromName: deviceNameRef.current,
+        status,
+        resultText,
+        resultImageJpg,
+        ts: Date.now(),
+      });
+      sendDataChannelSafe(task.fromNodeId, p2pRes);
+      const ws = wsRef.current;
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        try {
+          ws.send(
+            JSON.stringify({
+              type: "mesh:task-result",
+              taskId: task.id,
+              targetNodeId: task.fromNodeId,
+              status,
+              resultText,
+              resultImageJpg,
+            })
+          );
+        } catch {
+          // ignore
+        }
+      }
+      if (!isOffloadFrame) {
+        setTasks((prev) =>
+          prev.map((t) =>
+            t.id === task.id
+              ? { ...t, status, resultText, resultImageJpg, updatedAtMs: Date.now() }
+              : t
+          )
+        );
+      }
+    };
+
+    if (task.kind === "locate") {
+      onLocatePingRef.current?.(task.fromName);
+      sendResult("done", "Сигнал воспроизведён");
+      return;
+    }
+
+    if (task.kind === "hd-snap" || task.kind === "watch") {
+      const snap = capturePrimaryRef.current({ maxDim: 480, quality: 0.62 });
+      const { entities } = buildLocalEntities();
+      const summary =
+        entities.length > 0
+          ? entities
+              .slice(0, 5)
+              .map((e) => e.matchedName || e.label)
+              .join(", ")
+          : sceneRef.current || "Кадр снят";
+      const jpg =
+        snap && snap.data.length <= 62_000 ? `data:image/jpeg;base64,${snap.data}` : undefined;
+      sendResult("done", summary, jpg);
+      return;
+    }
+
+    if (task.kind === "ai-detect") {
+      if (!swarmAutoOffloadRef.current || !navigator.onLine) {
+        sendResult("error", "Узел не принимает ИИ-разгрузку");
+        return;
+      }
+      try {
+        let base64 = "";
+        if (task.imageJpg && task.imageJpg.includes(",")) {
+          base64 = task.imageJpg.split(",")[1] || "";
+        } else {
+          const snap = capturePrimaryRef.current({ maxDim: 384, quality: 0.56 });
+          base64 = snap?.data || "";
+        }
+        if (!base64) {
+          sendResult("error", "Нет кадра для анализа");
+          return;
+        }
+        const res = await fetch("/api/vision/detect", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-Oko-Session": getTabSessionId(),
+          },
+          body: JSON.stringify({
+            image: base64,
+            people: rosterRef.current.slice(0, 15),
+          }),
+        });
+        if (!res.ok) {
+          sendResult("error", `ИИ ответ HTTP ${res.status}`);
+          return;
+        }
+        const json = (await res.json()) as {
+          scene?: string;
+          objects?: Array<{ label?: string; kind?: string; xmin?: number; ymin?: number; xmax?: number; ymax?: number; detail?: string; distance?: string }>;
+          faces?: Array<{ matchedName?: string; label?: string; xmin?: number; ymin?: number; xmax?: number; ymax?: number; expression?: string; matchConfidence?: number }>;
+        };
+        if (isOffloadFrame) {
+          const compact = {
+            scene: typeof json.scene === "string" ? json.scene.slice(0, 180) : "",
+            objects: Array.isArray(json.objects) ? json.objects.slice(0, 10) : [],
+            faces: Array.isArray(json.faces) ? json.faces.slice(0, 4) : [],
+          };
+          sendResult("done", JSON.stringify(compact).slice(0, 3900));
+          return;
+        }
+        const labels = [
+          ...(Array.isArray(json.faces)
+            ? json.faces.map((f) => f.matchedName || f.label || "Лицо")
+            : []),
+          ...(Array.isArray(json.objects)
+            ? json.objects.slice(0, 6).map((o) => o.label || "")
+            : []),
+        ].filter(Boolean);
+        const summary = [json.scene, labels.join(", ")].filter(Boolean).join(" · ") || "Проанализировано";
+        sendResult("done", summary);
+      } catch {
+        sendResult("error", "Сбой анализа кадра");
+      }
+      return;
+    }
+
+    activeTasksCountRef.current = Math.max(0, activeTasksCountRef.current - 1);
+  };
 
   const setupDataChannelRef = useRef(setupDataChannel);
   setupDataChannelRef.current = setupDataChannel;
@@ -1310,6 +1921,11 @@ export function useMultiDeviceMesh({
       pc.ontrack = (ev) => {
         const incoming = ev.streams?.[0] ?? new MediaStream([ev.track]);
         meta.lastActivityAt = Date.now();
+        const isAccepted = peerAcceptanceRef.current[peerId] === "accepted";
+        ev.track.enabled = isAccepted;
+        if (!isAccepted) {
+          return;
+        }
         setRemoteStreams((prev) => {
           const next = new Map(prev);
           next.set(peerId, incoming);
@@ -1416,11 +2032,23 @@ export function useMultiDeviceMesh({
   );
 
   const attachLocalStreamToPeer = useCallback(
-    (pc: RTCPeerConnection) => {
+    (pc: RTCPeerConnection, peerId?: string) => {
+      const hasOutboundDemand = peerId ? outboundWatchersRef.current.has(peerId) : true;
+      const wantRecv = peerId ? peerAcceptanceRef.current[peerId] === "accepted" : true;
       const vTrack =
-        sharePreviewRef.current && primaryStreamRef.current
+        sharePreviewRef.current && primaryStreamRef.current && hasOutboundDemand
           ? primaryStreamRef.current.getVideoTracks()[0] ?? null
           : null;
+      const wantSend = Boolean(vTrack);
+      const desiredDirection: RTCRtpTransceiverDirection =
+        wantSend && wantRecv
+          ? "sendrecv"
+          : wantSend
+            ? "sendonly"
+            : wantRecv
+              ? "recvonly"
+              : "inactive";
+
       const transceivers = pc.getTransceivers();
       const videoTr = transceivers.find(
         (t) =>
@@ -1429,18 +2057,22 @@ export function useMultiDeviceMesh({
 
       if (vTrack && primaryStreamRef.current) {
         if (videoTr?.sender) {
-          videoTr.direction = "sendrecv";
+          videoTr.direction = desiredDirection;
           void videoTr.sender.replaceTrack(vTrack).catch(() => {});
           applyVideoSenderLimits(videoTr.sender);
         } else {
           const sender = pc.addTrack(vTrack, primaryStreamRef.current);
           applyVideoSenderLimits(sender);
+          const createdTr = pc
+            .getTransceivers()
+            .find((t) => t.sender === sender);
+          if (createdTr) createdTr.direction = desiredDirection;
         }
       } else if (videoTr?.sender) {
-        videoTr.direction = "sendrecv";
+        videoTr.direction = desiredDirection;
         void videoTr.sender.replaceTrack(null).catch(() => {});
-      } else if (transceivers.length === 0) {
-        pc.addTransceiver("video", { direction: "sendrecv" });
+      } else if (transceivers.length === 0 && wantRecv) {
+        pc.addTransceiver("video", { direction: "recvonly" });
       }
     },
     [applyVideoSenderLimits]
@@ -1475,7 +2107,7 @@ export function useMultiDeviceMesh({
         }
       }
 
-      attachLocalStreamToPeer(pc);
+      attachLocalStreamToPeer(pc, peerId);
       meta.makingOffer = true;
       try {
         const offer = await pc.createOffer(iceRestart ? { iceRestart: true } : undefined);
@@ -1520,6 +2152,10 @@ export function useMultiDeviceMesh({
       setMeshPingMs(null);
       setMeshError(null);
       setRemoteNodes([]);
+      setPendingPrompts((prev) => prev.filter((p) => p.kind === "local-camera"));
+      setPeerAcceptance({});
+      peerAcceptanceRef.current = {};
+      outboundWatchersRef.current.clear();
       closeAllRtcPeersRef.current();
       prevPeersRef.current = new Map();
       hasInitialMeshSyncRef.current = false;
@@ -1557,32 +2193,54 @@ export function useMultiDeviceMesh({
             name: deviceNameRef.current || "Узел",
             role: roleRef.current,
             bearingDeg: bearingDegRef.current,
+            compassDeg: getCompassDeg(),
             batteryPct: batteryRef.current.pct,
             charging: batteryRef.current.charging,
             hasSecondaryCam: Boolean(secondaryDeviceIdRef.current),
+            thermalThrottled: ecoActiveRef.current,
+            capabilities: getLocalCapabilities(),
+            bleSummary: bleSummaryRef.current || undefined,
           })
         );
+        for (const [peerId, choice] of Object.entries(peerAcceptanceRef.current)) {
+          if (choice === "accepted") {
+            ws.send(
+              JSON.stringify({
+                type: "mesh:stream-sub",
+                targetNodeId: peerId,
+                subscribed: true,
+              })
+            );
+          }
+        }
       };
 
       const pushFastFrame = (force = false) => {
         if (ws.readyState !== WebSocket.OPEN) return;
         if (!sharePreviewRef.current || document.hidden) return;
-        // Skip JPEG uploads when nobody else is in the room to avoid competing with /live voice bandwidth
-        if (!force && !hasRemotePeersRef.current) return;
-        // Skip fast frame push if WebSocket outbound buffer is congested
-        if (ws.bufferedAmount > 24_000) return;
-        const now = Date.now();
-        const hasUnconnectedPeer = remoteNodesRef.current.some((n) => {
-          if (n.nodeId.endsWith("_cam2")) return false;
-          const pc = rtcPeersRef.current.get(n.nodeId);
+        // Only send high-rate JPEG fallback frames when at least one subscriber doesn't have an active P2P WebRTC stream yet
+        if (!force && outboundWatchersRef.current.size === 0) return;
+        const hasWatcherNeedingFallback = Array.from(
+          outboundWatchersRef.current
+        ).some((watcherId) => {
+          const pc = rtcPeersRef.current.get(watcherId);
           return !pc || pc.connectionState !== "connected";
         });
-        const minInterval = hasRemotePeersRef.current && hasUnconnectedPeer ? 250 : 2500;
+        if (!force && !hasWatcherNeedingFallback) return;
+        if (ws.bufferedAmount > 24_000) return;
+        const now = Date.now();
+        const throttled = ecoActiveRef.current || networkConstrainedRef.current;
+        const minInterval = throttled ? 1600 : hasWatcherNeedingFallback ? 260 : 3500;
         if (!force && now - lastPreviewAt < minInterval) {
           return;
         }
-        const frame = capturePrimaryRef.current({ maxDim: 384, quality: 0.58 });
-        if (!frame || frame.data.length > 120_000) return;
+        const frame = capturePrimaryRef.current({
+          maxDim: throttled ? 240 : 320,
+          quality: throttled ? 0.42 : 0.5,
+        });
+        if (!frame) return;
+        const fullUrl = `data:image/jpeg;base64,${frame.data}`;
+        if (fullUrl.length > 62_000) return;
         const fSig = `${frame.data.length}:${frame.data.slice(48, 88)}`;
         if (!force && fSig === lastFrameSig && now - lastPreviewAt < 2500) return;
         lastFrameSig = fSig;
@@ -1590,7 +2248,7 @@ export function useMultiDeviceMesh({
         ws.send(
           JSON.stringify({
             type: "mesh:frame",
-            previewJpg: `data:image/jpeg;base64,${frame.data}`,
+            previewJpg: fullUrl,
           })
         );
       };
@@ -1599,19 +2257,33 @@ export function useMultiDeviceMesh({
         if (ws.readyState !== WebSocket.OPEN) return;
         const { entities, facesCount } = buildLocalEntities();
         const now = Date.now();
+        const throttled = ecoActiveRef.current || networkConstrainedRef.current;
+        const hasWatchers = outboundWatchersRef.current.size > 0;
+        const previewCadenceMs = hasWatchers ? 3500 : 8500;
         let previewJpg: string | undefined;
-        if (sharePreviewRef.current && (lastPreviewAt === 0 || now - lastPreviewAt >= 3000)) {
-          const frame = capturePrimaryRef.current({ maxDim: 384, quality: 0.58 });
-          if (frame && frame.data.length <= 120_000) {
-            previewJpg = `data:image/jpeg;base64,${frame.data}`;
-            lastPreviewAt = now;
+        if (
+          sharePreviewRef.current &&
+          (lastPreviewAt === 0 || now - lastPreviewAt >= previewCadenceMs)
+        ) {
+          const frame = capturePrimaryRef.current({
+            maxDim: hasWatchers ? (throttled ? 240 : 300) : 192,
+            quality: hasWatchers ? (throttled ? 0.4 : 0.46) : 0.34,
+          });
+          if (frame) {
+            const candidate = `data:image/jpeg;base64,${frame.data}`;
+            if (candidate.length <= 62_000) {
+              previewJpg = candidate;
+              lastPreviewAt = now;
+            }
           }
         }
         const curName = deviceNameRef.current || "Узел";
         const curRole = roleRef.current;
         const curBearing = bearingDegRef.current;
+        const curCompass = getCompassDeg();
         const curShare = sharePreviewRef.current;
         const curSec = Boolean(secondaryDeviceIdRef.current);
+        const curBle = bleSummaryRef.current || "";
         const sig = `${sceneRef.current}|${facesCount}|${entities
           .map(
             (e) =>
@@ -1619,7 +2291,7 @@ export function useMultiDeviceMesh({
                 (e.cy ?? 0) * 16
               )}`
           )
-          .join(",")}|${curBearing}|${curName}|${curRole}|${curShare}|${curSec}`;
+          .join(",")}|${curBearing}|${curCompass ?? ""}|${curName}|${curRole}|${curShare}|${curSec}|${throttled}|${curBle}`;
         if (!force && sig === lastSentSig && !previewJpg) return;
         lastSentSig = sig;
 
@@ -1629,12 +2301,16 @@ export function useMultiDeviceMesh({
             name: curName,
             role: curRole,
             bearingDeg: curBearing,
+            compassDeg: curCompass,
             scene: sceneRef.current,
             entities,
             facesCount,
             batteryPct: batteryRef.current.pct,
             charging: batteryRef.current.charging,
             hasSecondaryCam: curSec,
+            thermalThrottled: throttled,
+            capabilities: getLocalCapabilities(),
+            bleSummary: curBle || undefined,
             previewJpg: curShare ? previewJpg : "",
           })
         );
@@ -1651,6 +2327,7 @@ export function useMultiDeviceMesh({
         pushTelemetry(true);
         ws.send(JSON.stringify({ type: "mesh:ping", ts: performance.now() }));
         flushPendingMessagesRef.current?.();
+        drainOfflineOutboxRef.current?.();
         pingTimer = window.setInterval(() => {
           if (ws.readyState === WebSocket.OPEN) {
             ws.send(JSON.stringify({ type: "mesh:ping", ts: performance.now() }));
@@ -1659,10 +2336,10 @@ export function useMultiDeviceMesh({
         pushTimer = window.setInterval(() => {
           pushTelemetry(false);
         }, 900);
-        // Fast ~5 FPS (200ms) fallback JPEG relay + AI multi-camera snapshots
+        // Fast ~4-5 FPS fallback JPEG relay + AI multi-camera snapshots
         frameTimer = window.setInterval(() => {
           pushFastFrame(false);
-        }, 200);
+        }, 220);
       };
 
       ws.onmessage = async (ev) => {
@@ -1705,15 +2382,150 @@ export function useMultiDeviceMesh({
             );
             return;
           }
+          if (msg.type === "mesh:knowledge") {
+            const kMsg = msg as { knowledge?: RemoteKnowledgePayload };
+            if (kMsg.knowledge && typeof kMsg.knowledge === "object") {
+              onRemoteKnowledgeRef.current?.(kMsg.knowledge);
+            }
+            return;
+          }
+          if (msg.type === "mesh:drop") {
+            const dMsg = msg as Record<string, unknown>;
+            const dropId = typeof dMsg.id === "string" ? dMsg.id : `drop_${Date.now()}`;
+            if (markEventSeen(dropId)) return;
+            const drop: SwarmDrop = {
+              id: dropId,
+              seq: typeof dMsg.seq === "number" ? dMsg.seq : undefined,
+              fromNodeId: typeof dMsg.fromNodeId === "string" ? dMsg.fromNodeId : "remote",
+              fromName: typeof dMsg.fromName === "string" ? dMsg.fromName : "Узел роя",
+              targetNodeId: typeof dMsg.targetNodeId === "string" ? dMsg.targetNodeId : "all",
+              kind:
+                dMsg.kind === "ocr" || dMsg.kind === "frame" || dMsg.kind === "link"
+                  ? dMsg.kind
+                  : "text",
+              text: typeof dMsg.text === "string" ? dMsg.text : undefined,
+              url: typeof dMsg.url === "string" ? dMsg.url : undefined,
+              imageJpg: typeof dMsg.imageJpg === "string" ? dMsg.imageJpg : undefined,
+              ts: typeof dMsg.ts === "number" ? dMsg.ts : Date.now(),
+            };
+            setDrops((prev) => [drop, ...prev.filter((d) => d.id !== drop.id)].slice(0, 40));
+            pushActivity("drop", `Дроп от ${drop.fromName}`, drop.text || drop.url || "Снимок");
+            onNoticeRef.current?.(
+              `📥 ${drop.fromName}: ${drop.text ? drop.text.slice(0, 42) : drop.kind === "frame" ? "снимок кадра" : drop.url || "элемент"}`,
+              "system"
+            );
+            return;
+          }
+          if (msg.type === "mesh:memory-sync") {
+            const mMsg = msg as { bundle?: MemorySyncBundle; fromName?: string };
+            if (mMsg.bundle && typeof mMsg.bundle === "object") {
+              if (mMsg.bundle.msgId && markEventSeen(mMsg.bundle.msgId)) return;
+              if (swarmSyncMemoryRef.current) {
+                const senderName = typeof mMsg.fromName === "string" ? mMsg.fromName : "Рой";
+                onRemoteMemorySyncRef.current?.(mMsg.bundle, senderName);
+                pushActivity("memory", `Память от ${senderName}`);
+              }
+            }
+            return;
+          }
+          if (msg.type === "mesh:locate") {
+            const locId = typeof msg.id === "string" ? msg.id : `loc_${Date.now()}`;
+            if (markEventSeen(locId)) return;
+            const fromName = typeof msg.fromName === "string" ? msg.fromName : "Рой";
+            onLocatePingRef.current?.(fromName);
+            pushActivity("locate", `Сигнал поиска от ${fromName}`);
+            return;
+          }
+          if (msg.type === "mesh:task") {
+            const tMsg = msg as Record<string, unknown>;
+            const taskId = typeof tMsg.id === "string" ? tMsg.id : `task_${Date.now()}`;
+            if (markEventSeen(`task_${taskId}`)) return;
+            void handleIncomingTaskRef.current?.({
+              id: taskId,
+              fromNodeId: typeof tMsg.fromNodeId === "string" ? tMsg.fromNodeId : "remote",
+              fromName: typeof tMsg.fromName === "string" ? tMsg.fromName : "Узел роя",
+              targetNodeId: typeof tMsg.targetNodeId === "string" ? tMsg.targetNodeId : "all",
+              kind:
+                tMsg.kind === "watch" ||
+                tMsg.kind === "hd-snap" ||
+                tMsg.kind === "ai-detect" ||
+                tMsg.kind === "locate" ||
+                tMsg.kind === "cross-search"
+                  ? tMsg.kind
+                  : "ai-detect",
+              query: typeof tMsg.query === "string" ? tMsg.query : undefined,
+              imageJpg: typeof tMsg.imageJpg === "string" ? tMsg.imageJpg : undefined,
+              status: "queued",
+              createdAtMs: typeof tMsg.ts === "number" ? tMsg.ts : Date.now(),
+              updatedAtMs: Date.now(),
+            });
+            return;
+          }
+          if (msg.type === "mesh:task-result") {
+            const rMsg = msg as Record<string, unknown>;
+            const taskId = typeof rMsg.taskId === "string" ? rMsg.taskId : "";
+            if (!taskId) return;
+            const resKey = `tres_${taskId}_${String(rMsg.status || "done")}`;
+            if (markEventSeen(resKey)) return;
+            handleTaskResultRef.current?.({
+              taskId,
+              fromName: typeof rMsg.fromName === "string" ? rMsg.fromName : "Узел роя",
+              status: rMsg.status === "error" ? "error" : "done",
+              resultText: typeof rMsg.resultText === "string" ? rMsg.resultText : undefined,
+              resultImageJpg:
+                typeof rMsg.resultImageJpg === "string" ? rMsg.resultImageJpg : undefined,
+            });
+            return;
+          }
+          if (msg.type === "mesh:cross-search") {
+            const csMsg = msg as { searchId?: string; fromNodeId?: string; query?: string };
+            if (csMsg.searchId && csMsg.fromNodeId && csMsg.query) {
+              if (markEventSeen(`cs_${csMsg.searchId}`)) return;
+              respondCrossSearchRef.current?.(csMsg.searchId, csMsg.fromNodeId, csMsg.query);
+            }
+            return;
+          }
+          if (msg.type === "mesh:cross-search-result") {
+            const csrMsg = msg as {
+              searchId?: string;
+              nodeId?: string;
+              nodeName?: string;
+              matchText?: string;
+              imageJpg?: string;
+              entities?: RemoteTrackedEntity[];
+            };
+            if (csrMsg.searchId && csrMsg.searchId === activeSearchIdRef.current && csrMsg.nodeId) {
+              const hit: SwarmCrossSearchHit = {
+                nodeId: csrMsg.nodeId,
+                nodeName: csrMsg.nodeName || "Камера роя",
+                matchText: csrMsg.matchText || "",
+                imageJpg: csrMsg.imageJpg,
+                entities: Array.isArray(csrMsg.entities) ? csrMsg.entities : [],
+                ts: Date.now(),
+              };
+              if (hit.matchText || hit.imageJpg) {
+                setCrossSearchHits((prev) => [
+                  hit,
+                  ...prev.filter((x) => x.nodeId !== hit.nodeId),
+                ]);
+              }
+            }
+            return;
+          }
           if (msg.type === "mesh:spatial-ping") {
             const pingMsg = msg as {
+              id?: string;
               fromNodeId?: string;
               fromName?: string;
               x?: number;
               y?: number;
               label?: string;
             };
-            const pingId = `ping_${Math.random().toString(36).slice(2, 9)}`;
+            const pingId =
+              typeof pingMsg.id === "string"
+                ? pingMsg.id
+                : `ping_${Math.random().toString(36).slice(2, 9)}`;
+            if (markEventSeen(pingId)) return;
             const newPing: SpatialPingEvent = {
               id: pingId,
               peerId:
@@ -1733,6 +2545,7 @@ export function useMultiDeviceMesh({
               createdAt: Date.now(),
             };
             setSpatialPings((prev) => [...prev.slice(-12), newPing]);
+            pushActivity("ping", `Пинг от ${newPing.peerName}`, newPing.label);
             onNoticeRef.current?.(
               `📍 ${newPing.peerName}: точка [${Math.round(
                 newPing.x * 100
@@ -1763,14 +2576,64 @@ export function useMultiDeviceMesh({
             return;
           }
 
+          if (msg.type === "mesh:stream-sub" && typeof msg.fromNodeId === "string") {
+            const subMsg = msg as {
+              fromNodeId: string;
+              fromName?: string;
+              subscribed?: boolean;
+            };
+            const watcherId = subMsg.fromNodeId;
+            const subscribed = subMsg.subscribed !== false;
+            if (subscribed) {
+              outboundWatchersRef.current.add(watcherId);
+              pushFastFrame(true);
+            } else {
+              outboundWatchersRef.current.delete(watcherId);
+            }
+            const existingPc = rtcPeersRef.current.get(watcherId);
+            if (existingPc) {
+              attachLocalStreamToPeerRef.current(existingPc, watcherId);
+              if (
+                subscribed &&
+                sharePreviewRef.current &&
+                primaryStreamRef.current &&
+                ws.readyState === WebSocket.OPEN
+              ) {
+                void initiateRtcOfferRef.current(watcherId, false);
+              }
+            } else if (
+              subscribed &&
+              sharePreviewRef.current &&
+              primaryStreamRef.current &&
+              ws.readyState === WebSocket.OPEN
+            ) {
+              if (nodeIdRef.current < watcherId) {
+                void initiateRtcOfferRef.current(watcherId, false);
+              } else {
+                ws.send(
+                  JSON.stringify({
+                    type: "mesh:rtc-request",
+                    targetNodeId: watcherId,
+                  })
+                );
+              }
+            }
+            if (!subscribed && peerAcceptanceRef.current[watcherId] !== "accepted") {
+              closeRtcPeerRef.current(watcherId, false);
+            }
+            return;
+          }
+
           // WebRTC Signaling: Polite-Peer Offer / Answer / ICE / Stream Request
           if (msg.type === "mesh:rtc-request" && typeof msg.fromNodeId === "string") {
-            const existingPc = rtcPeersRef.current.get(msg.fromNodeId);
+            const requesterId = msg.fromNodeId;
+            outboundWatchersRef.current.add(requesterId);
+            const existingPc = rtcPeersRef.current.get(requesterId);
             const needForce =
               !existingPc ||
               existingPc.connectionState === "failed" ||
               existingPc.connectionState === "closed";
-            void initiateRtcOfferRef.current(msg.fromNodeId, {
+            void initiateRtcOfferRef.current(requesterId, {
               forceRecreate: needForce,
               iceRestart: !needForce,
             });
@@ -1803,7 +2666,7 @@ export function useMultiDeviceMesh({
               for (const cand of queued) {
                 await pc.addIceCandidate(cand).catch(() => {});
               }
-              attachLocalStreamToPeerRef.current(pc);
+              attachLocalStreamToPeerRef.current(pc, peerId);
               const answer = await pc.createAnswer();
               await pc.setLocalDescription(answer);
               if (ws.readyState === WebSocket.OPEN && pc.localDescription) {
@@ -1891,6 +2754,22 @@ export function useMultiDeviceMesh({
             return;
           }
           if (msg.type === "mesh:state" && Array.isArray(msg.nodes)) {
+            const nextLeaderId =
+              typeof (msg as { leaderNodeId?: string | null }).leaderNodeId === "string"
+                ? (msg as { leaderNodeId?: string | null }).leaderNodeId || null
+                : msg.nodes.find((n) => n.isLeader)?.nodeId ?? null;
+            setLeaderNodeId((prev) => {
+              if (prev !== nextLeaderId && nextLeaderId) {
+                const leaderObj = msg.nodes!.find((n) => n.nodeId === nextLeaderId);
+                pushActivity(
+                  "leader",
+                  nextLeaderId === nodeIdRef.current
+                    ? "Это устройство избрано лидером роя"
+                    : `Лидер роя: ${leaderObj?.name || "Узел"}`
+                );
+              }
+              return nextLeaderId;
+            });
             const others = msg.nodes.filter(
               (n) => n.nodeId !== nodeIdRef.current && n.nodeId !== `${nodeIdRef.current}_cam2`
             );
@@ -1944,13 +2823,67 @@ export function useMultiDeviceMesh({
               nextPeers.set(n.nodeId, n.name);
             }
 
-            // Close stale WebRTC peers and initiate live WebRTC stream with new peers
+            // Drop watchers & pending prompts for peers that left the room
+            for (const watcherId of Array.from(outboundWatchersRef.current)) {
+              if (!nextPeers.has(watcherId)) {
+                outboundWatchersRef.current.delete(watcherId);
+              }
+            }
+            setPendingPrompts((prev) =>
+              prev.filter((p) => p.kind !== "mesh-peer" || !p.nodeId || nextPeers.has(p.nodeId))
+            );
+
+            // Track newly discovered peers as opt-in ("pending") unless previously accepted/dismissed
+            const newPrompts: PendingDevicePrompt[] = [];
+            const choiceUpdates: Record<string, PeerAcceptanceState> = {};
+            for (const n of others) {
+              const existingChoice = peerAcceptanceRef.current[n.nodeId];
+              if (!existingChoice) {
+                choiceUpdates[n.nodeId] = "pending";
+                const prompt: PendingDevicePrompt = {
+                  id: n.nodeId,
+                  kind: "mesh-peer",
+                  nodeId: n.nodeId,
+                  name: n.name,
+                  role: n.role,
+                  bearingDeg: n.bearingDeg,
+                  scene: n.scene,
+                  previewJpg: n.previewJpg,
+                  capabilities: n.capabilities,
+                  createdAtMs: Date.now(),
+                };
+                newPrompts.push(prompt);
+              }
+            }
+            if (Object.keys(choiceUpdates).length > 0) {
+              const merged = { ...peerAcceptanceRef.current, ...choiceUpdates };
+              peerAcceptanceRef.current = merged;
+              setPeerAcceptance(merged);
+            }
+            if (newPrompts.length > 0) {
+              setPendingPrompts((prev) => {
+                const existingIds = new Set(prev.map((x) => x.id));
+                const fresh = newPrompts.filter((p) => !existingIds.has(p.id));
+                return fresh.length > 0 ? [...fresh, ...prev].slice(0, 12) : prev;
+              });
+              onNewDevicePromptRef.current?.(newPrompts[0]);
+            }
+
+            // Close stale WebRTC peers and ONLY initiate live WebRTC stream for accepted or actively watching peers
             for (const existingPeerId of Array.from(rtcPeersRef.current.keys())) {
-              if (!nextPeers.has(existingPeerId)) {
+              const isStillInRoom = nextPeers.has(existingPeerId);
+              const needed =
+                peerAcceptanceRef.current[existingPeerId] === "accepted" ||
+                outboundWatchersRef.current.has(existingPeerId);
+              if (!isStillInRoom || !needed) {
                 closeRtcPeerRef.current(existingPeerId, false);
               }
             }
             for (const n of others) {
+              const needed =
+                peerAcceptanceRef.current[n.nodeId] === "accepted" ||
+                outboundWatchersRef.current.has(n.nodeId);
+              if (!needed) continue;
               if (!rtcPeersRef.current.has(n.nodeId)) {
                 if (nodeIdRef.current < n.nodeId) {
                   void initiateRtcOfferRef.current(n.nodeId, false);
@@ -1971,38 +2904,27 @@ export function useMultiDeviceMesh({
 
             if (!hasInitialMeshSyncRef.current) {
               hasInitialMeshSyncRef.current = true;
-              if (others.length > 0) {
-                onNoticeRef.current?.(
-                  `в сети (${others.length}): ${others
-                    .slice(0, 3)
-                    .map((n) => n.name)
-                    .join(", ")}`,
-                  "system"
-                );
-              }
             } else {
-              for (const n of others) {
-                if (!prevPeersRef.current.has(n.nodeId)) {
-                  onNoticeRef.current?.(`+ в сети: ${n.name}`, "system");
-                }
-              }
               for (const [oldId, oldName] of prevPeersRef.current.entries()) {
-                if (!nextPeers.has(oldId)) {
+                if (!nextPeers.has(oldId) && peerAcceptanceRef.current[oldId] === "accepted") {
                   onNoticeRef.current?.(`− вышел: ${oldName}`, "system");
                 }
               }
             }
             prevPeersRef.current = nextPeers;
 
-            // Surface subtle proactive awareness notices when an outside camera detects someone
+            // Surface subtle proactive awareness notices with 30s cooldown ONLY for accepted cameras
+            const nowAlertMs = Date.now();
             for (const node of others) {
+              if (peerAcceptanceRef.current[node.nodeId] !== "accepted") continue;
               const personEnt = node.entities.find(
                 (e) => e.kind === "person" || Boolean(e.matchedName)
               );
               if (personEnt) {
                 const key = `${node.nodeId}:${personEnt.matchedName || personEnt.label}`;
-                if (!prevAlertKeysRef.current.has(key)) {
-                  prevAlertKeysRef.current.add(key);
+                const lastShown = personAlertCooldownRef.current.get(key) ?? 0;
+                if (nowAlertMs - lastShown > 30_000) {
+                  personAlertCooldownRef.current.set(key, nowAlertMs);
                   const dir = describeRelativeDirection(
                     node.bearingDeg - bearingDegRef.current
                   );
@@ -2048,10 +2970,19 @@ export function useMultiDeviceMesh({
       };
     };
 
-    forceWsReconnectRef.current = () => {
+    forceWsReconnectRef.current = (forceRestart = false) => {
       if (cancelled) return;
       const cur = wsRef.current;
-      if (!cur || cur.readyState === WebSocket.CLOSED || cur.readyState === WebSocket.CLOSING) {
+      if (forceRestart && cur && (cur.readyState === WebSocket.OPEN || cur.readyState === WebSocket.CONNECTING)) {
+        try {
+          cur.close();
+        } catch {
+          // ignore
+        }
+        wsRef.current = null;
+      }
+      const nextCur = wsRef.current;
+      if (!nextCur || nextCur.readyState === WebSocket.CLOSED || nextCur.readyState === WebSocket.CLOSING) {
         if (reconnectTimer !== null) {
           window.clearTimeout(reconnectTimer);
           reconnectTimer = null;
@@ -2081,31 +3012,45 @@ export function useMultiDeviceMesh({
     };
   }, [enabled, roomCode, buildLocalEntities]);
 
-  // Keep outgoing WebRTC video track synced if local camera switches or preview toggle changes
+  // Keep outgoing WebRTC video track synced only for peers that actually subscribed to our stream
   useEffect(() => {
-    const vTrack = sharePreview && primaryStream ? primaryStream.getVideoTracks()[0] ?? null : null;
+    const baseTrack =
+      sharePreview && primaryStream ? primaryStream.getVideoTracks()[0] ?? null : null;
     for (const [peerId, pc] of rtcPeersRef.current.entries()) {
+      const hasWatcher = outboundWatchersRef.current.has(peerId);
+      const wantSend = Boolean(baseTrack && hasWatcher);
+      const wantRecv = peerAcceptanceRef.current[peerId] === "accepted";
+      const targetTrack = wantSend ? baseTrack : null;
+      const desiredDir: RTCRtpTransceiverDirection =
+        wantSend && wantRecv
+          ? "sendrecv"
+          : wantSend
+            ? "sendonly"
+            : wantRecv
+              ? "recvonly"
+              : "inactive";
+
       const videoTr = pc
         .getTransceivers()
         .find((t) => t.sender?.track?.kind === "video" || t.receiver?.track?.kind === "video");
       if (videoTr?.sender) {
         const hadSenderTrack = Boolean(videoTr.sender.track);
-        const dirWasRecv = videoTr.direction !== "sendrecv";
-        videoTr.direction = "sendrecv";
-        void videoTr.sender.replaceTrack(vTrack).catch(() => {});
-        if (vTrack) {
+        const dirChanged = videoTr.direction !== desiredDir;
+        videoTr.direction = desiredDir;
+        void videoTr.sender.replaceTrack(targetTrack).catch(() => {});
+        if (targetTrack) {
           applyVideoSenderLimits(videoTr.sender);
-          if ((!hadSenderTrack || dirWasRecv) && wsRef.current?.readyState === WebSocket.OPEN) {
+          if ((!hadSenderTrack || dirChanged) && wsRef.current?.readyState === WebSocket.OPEN) {
             void initiateRtcOfferRef.current(peerId, false);
           }
         }
-      } else if (vTrack && primaryStream && wsRef.current?.readyState === WebSocket.OPEN) {
+      } else if (targetTrack && primaryStream && wsRef.current?.readyState === WebSocket.OPEN) {
         void initiateRtcOfferRef.current(peerId, false);
       }
     }
-  }, [primaryStream, sharePreview, applyVideoSenderLimits]);
+  }, [primaryStream, sharePreview, ecoActive, networkConstrained, applyVideoSenderLimits]);
 
-  // WebRTC & message delivery watchdog: auto-heals stalled connections, DataChannels, and asymmetric peer setups
+  // WebRTC & message delivery watchdog: auto-heals ONLY subscribed / active peer connections
   useEffect(() => {
     if (!enabled) return;
     const watchdog = window.setInterval(() => {
@@ -2116,6 +3061,10 @@ export function useMultiDeviceMesh({
       for (const node of remoteNodesRef.current) {
         if (node.nodeId.endsWith("_cam2")) continue;
         const peerId = node.nodeId;
+        const isNeeded =
+          peerAcceptanceRef.current[peerId] === "accepted" ||
+          outboundWatchersRef.current.has(peerId);
+        if (!isNeeded) continue;
         const pc = rtcPeersRef.current.get(peerId);
         const dc = rtcDataChannelsRef.current.get(peerId);
         const meta = getRtcMeta(peerId);
@@ -2158,12 +3107,17 @@ export function useMultiDeviceMesh({
     return () => window.clearInterval(watchdog);
   }, [enabled, flushPendingMessages, getRtcMeta]);
 
-  // Network online & tab visibility recovery: immediately rebuild WebSocket + WebRTC links
+  // Network switch & online recovery: burst discovery (0ms, 1500ms, 4000ms), clean WS reconnect & WebRTC iceRestart
+  const prevNetworkSigRef = useRef<string | undefined>(networkSignature);
   useEffect(() => {
-    if (!enabled) return;
-    const recoverConnections = () => {
+    if (!enabled) {
+      prevNetworkSigRef.current = networkSignature;
+      return;
+    }
+
+    const rebuildAllConnections = (forceWsRestart: boolean) => {
       if (document.hidden) return;
-      forceWsReconnectRef.current?.();
+      forceWsReconnectRef.current?.(forceWsRestart);
       flushPendingMessages();
 
       const ws = wsRef.current;
@@ -2172,9 +3126,13 @@ export function useMultiDeviceMesh({
       for (const node of remoteNodesRef.current) {
         if (node.nodeId.endsWith("_cam2")) continue;
         const peerId = node.nodeId;
+        const isNeeded =
+          peerAcceptanceRef.current[peerId] === "accepted" ||
+          outboundWatchersRef.current.has(peerId);
+        if (!isNeeded) continue;
         const pc = rtcPeersRef.current.get(peerId);
         const dc = rtcDataChannelsRef.current.get(peerId);
-        if (!pc || pc.connectionState !== "connected" || dc?.readyState !== "open") {
+        if (!pc || forceWsRestart || pc.connectionState !== "connected" || dc?.readyState !== "open") {
           const meta = getRtcMeta(peerId);
           meta.reconnectAttempts = 0;
           if (pc && (pc.connectionState === "connected" || pc.connectionState === "disconnected")) {
@@ -2186,24 +3144,53 @@ export function useMultiDeviceMesh({
       }
     };
 
-    window.addEventListener("online", recoverConnections);
-    document.addEventListener("visibilitychange", recoverConnections);
-    return () => {
-      window.removeEventListener("online", recoverConnections);
-      document.removeEventListener("visibilitychange", recoverConnections);
+    const burstTimers: number[] = [];
+    const runNetworkSwitchBurst = (sigChanged: boolean) => {
+      void discoverNetworkStreams(true);
+      void refreshCameras();
+      rebuildAllConnections(sigChanged);
+      burstTimers.forEach((t) => window.clearTimeout(t));
+      burstTimers.length = 0;
+      burstTimers.push(
+        window.setTimeout(() => {
+          if (!document.hidden) {
+            void discoverNetworkStreams(true);
+            void refreshCameras();
+          }
+        }, 1500),
+        window.setTimeout(() => {
+          if (!document.hidden) {
+            void discoverNetworkStreams(true);
+          }
+        }, 4000)
+      );
     };
-  }, [enabled, flushPendingMessages, getRtcMeta]);
+
+    if (networkSignature && networkSignature !== prevNetworkSigRef.current) {
+      prevNetworkSigRef.current = networkSignature;
+      pushActivity("p2p", "Смена сети: перепоиск устройств и пересборка потоков");
+      runNetworkSwitchBurst(true);
+    }
+
+    const onOnlineOrResume = () => runNetworkSwitchBurst(false);
+    window.addEventListener("online", onOnlineOrResume);
+    document.addEventListener("visibilitychange", onOnlineOrResume);
+    return () => {
+      burstTimers.forEach((t) => window.clearTimeout(t));
+      window.removeEventListener("online", onOnlineOrResume);
+      document.removeEventListener("visibilitychange", onOnlineOrResume);
+    };
+  }, [enabled, networkSignature, discoverNetworkStreams, refreshCameras, flushPendingMessages, getRtcMeta, pushActivity]);
 
   // Push immediate delta updates when local identity/orientation/camera-share settings change
   useEffect(() => {
     pushNowRef.current?.(true);
   }, [deviceName, role, bearingDeg, sharePreview, secondaryDeviceId]);
 
-  // High-frequency P2P WebRTC DataChannel synchronization (~15 Hz)
-  // Streams bounding boxes, object labels, faces, and gyro compass bearing directly
-  // between devices without touching the server!
+  // High-frequency P2P WebRTC DataChannel synchronization (~15 Hz, throttled in Eco/SaveData)
   useEffect(() => {
     if (!enabled) return;
+    const intervalMs = ecoActive || networkConstrained ? 180 : 66;
     const interval = window.setInterval(() => {
       if (document.hidden) return;
       const channels = Array.from(rtcDataChannelsRef.current.entries());
@@ -2224,7 +3211,7 @@ export function useMultiDeviceMesh({
       });
 
       for (const [, dc] of channels) {
-        if (dc.readyState === "open" && dc.bufferedAmount < 65536) {
+        if (dc.readyState === "open" && dc.bufferedAmount < 48_000) {
           try {
             dc.send(payload);
           } catch {
@@ -2232,10 +3219,10 @@ export function useMultiDeviceMesh({
           }
         }
       }
-    }, 66); // ~15 Hz ultra-low latency updates
+    }, intervalMs);
 
     return () => window.clearInterval(interval);
-  }, [enabled, buildLocalEntities]);
+  }, [enabled, buildLocalEntities, ecoActive, networkConstrained]);
 
   // Periodic P2P ping to calculate direct peer-to-peer latency over DataChannel
   useEffect(() => {
@@ -2267,14 +3254,16 @@ export function useMultiDeviceMesh({
     return () => window.clearInterval(timer);
   }, []);
 
-  // Combine all remote nodes + local secondary hardware camera into unified external nodes
+  // Combine accepted remote nodes + local secondary hardware camera into unified active nodes
   const externalNodes = useMemo(() => {
-    const combined: MeshNodeTelemetry[] = [...remoteNodes];
+    const combined: MeshNodeTelemetry[] = remoteNodes.filter(
+      (n) => peerAcceptance[n.nodeId] === "accepted"
+    );
     if (secondaryNode) {
       combined.unshift(secondaryNode);
     }
     return combined;
-  }, [remoteNodes, secondaryNode]);
+  }, [remoteNodes, peerAcceptance, secondaryNode]);
 
   // Build concise Russian multi-camera situational awareness block for Gemini Live
   const fusedContextSummary = useMemo(() => {
@@ -2494,13 +3483,76 @@ export function useMultiDeviceMesh({
 
   const requestPeerStream = useCallback((targetNodeId: string) => {
     if (!targetNodeId || targetNodeId.endsWith("_cam2")) return;
+    if (peerAcceptanceRef.current[targetNodeId] !== "accepted") {
+      const nextMap = { ...peerAcceptanceRef.current, [targetNodeId]: "accepted" as const };
+      peerAcceptanceRef.current = nextMap;
+      setPeerAcceptance(nextMap);
+    }
+
+    // Enforce device video-decoder budget (keep accepted telemetry, pause excess remote video subscriptions)
+    const maxStreams = deviceProfileRef.current?.maxRemoteVideoStreams ?? 4;
+    const prevOrder = subscribedVideoOrderRef.current.filter((id) => id !== targetNodeId);
+    prevOrder.push(targetNodeId);
+    while (prevOrder.length > maxStreams) {
+      const oldestId = prevOrder.shift();
+      if (!oldestId || oldestId === targetNodeId) continue;
+      if (wsRef.current?.readyState === WebSocket.OPEN) {
+        try {
+          wsRef.current.send(
+            JSON.stringify({
+              type: "mesh:stream-sub",
+              targetNodeId: oldestId,
+              subscribed: false,
+            })
+          );
+        } catch {
+          // ignore
+        }
+      }
+      setRemoteStreams((prev) => {
+        if (!prev.has(oldestId)) return prev;
+        const next = new Map(prev);
+        next.delete(oldestId);
+        return next;
+      });
+    }
+    subscribedVideoOrderRef.current = prevOrder;
+
     const ws = wsRef.current;
     if (!ws || ws.readyState !== WebSocket.OPEN) return;
+    try {
+      ws.send(
+        JSON.stringify({
+          type: "mesh:stream-sub",
+          targetNodeId,
+          subscribed: true,
+        })
+      );
+    } catch {
+      // ignore
+    }
     const existingPc = rtcPeersRef.current.get(targetNodeId);
     if (!existingPc || existingPc.connectionState === "failed" || existingPc.connectionState === "closed") {
       if (nodeIdRef.current < targetNodeId) {
         void initiateRtcOfferRef.current(targetNodeId, { forceRecreate: true });
         return;
+      }
+    } else {
+      for (const receiver of existingPc.getReceivers()) {
+        if (receiver.track && receiver.track.kind === "video") {
+          receiver.track.enabled = true;
+        }
+      }
+      const stream = existingPc
+        .getReceivers()
+        .map((r) => r.track)
+        .filter((t): t is MediaStreamTrack => Boolean(t && t.kind === "video"));
+      if (stream.length > 0) {
+        setRemoteStreams((prev) => {
+          const next = new Map(prev);
+          next.set(targetNodeId, new MediaStream(stream));
+          return next;
+        });
       }
     }
     try {
@@ -2518,13 +3570,634 @@ export function useMultiDeviceMesh({
     }
   }, []);
 
+  const acceptDevicePrompt = useCallback(
+    (promptId: string): string | null => {
+      const found = pendingPrompts.find((p) => p.id === promptId);
+      setPendingPrompts((prev) => prev.filter((p) => p.id !== promptId));
+
+      if (found?.kind === "local-camera" && found.cameraDeviceId) {
+        onAcceptLocalCameraRef.current?.(found.cameraDeviceId, found.name);
+        pushActivity("p2p", `Подключена камера: ${found.name}`);
+        return null;
+      }
+
+      const targetNodeId = found?.nodeId || promptId;
+      const nextMap: Record<string, PeerAcceptanceState> = {
+        ...peerAcceptanceRef.current,
+        [targetNodeId]: "accepted",
+      };
+      peerAcceptanceRef.current = nextMap;
+      setPeerAcceptance(nextMap);
+
+      const peerName =
+        found?.name ||
+        remoteNodesRef.current.find((n) => n.nodeId === targetNodeId)?.name ||
+        "Девайс";
+      pushActivity("p2p", `Добавлен девайс: ${peerName}`);
+      requestPeerStream(targetNodeId);
+      return targetNodeId;
+    },
+    [pendingPrompts, pushActivity, requestPeerStream]
+  );
+
+  const dismissDevicePrompt = useCallback(
+    (promptId: string) => {
+      const found = pendingPrompts.find((p) => p.id === promptId);
+      setPendingPrompts((prev) => prev.filter((p) => p.id !== promptId));
+      if (found?.kind === "local-camera") return;
+
+      const targetNodeId = found?.nodeId || promptId;
+      const nextMap: Record<string, PeerAcceptanceState> = {
+        ...peerAcceptanceRef.current,
+        [targetNodeId]: "dismissed",
+      };
+      peerAcceptanceRef.current = nextMap;
+      setPeerAcceptance(nextMap);
+
+      const ws = wsRef.current;
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        try {
+          ws.send(
+            JSON.stringify({
+              type: "mesh:stream-sub",
+              targetNodeId,
+              subscribed: false,
+            })
+          );
+        } catch {
+          // ignore
+        }
+      }
+      setRemoteStreams((prev) => {
+        if (!prev.has(targetNodeId)) return prev;
+        const next = new Map(prev);
+        next.delete(targetNodeId);
+        return next;
+      });
+      if (!outboundWatchersRef.current.has(targetNodeId)) {
+        closeRtcPeerRef.current(targetNodeId, false);
+      } else {
+        const pc = rtcPeersRef.current.get(targetNodeId);
+        if (pc) attachLocalStreamToPeerRef.current(pc, targetNodeId);
+      }
+    },
+    [pendingPrompts]
+  );
+
+  const removeAcceptedPeer = useCallback((targetNodeId: string) => {
+    const nextMap: Record<string, PeerAcceptanceState> = {
+      ...peerAcceptanceRef.current,
+      [targetNodeId]: "dismissed",
+    };
+    peerAcceptanceRef.current = nextMap;
+    setPeerAcceptance(nextMap);
+    const peerName =
+      remoteNodesRef.current.find((n) => n.nodeId === targetNodeId)?.name || "Узел";
+    pushActivity("p2p", `Отключён поток: ${peerName}`);
+
+    const ws = wsRef.current;
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      try {
+        ws.send(
+          JSON.stringify({
+            type: "mesh:stream-sub",
+            targetNodeId,
+            subscribed: false,
+          })
+        );
+      } catch {
+        // ignore
+      }
+    }
+    setRemoteStreams((prev) => {
+      if (!prev.has(targetNodeId)) return prev;
+      const next = new Map(prev);
+      next.delete(targetNodeId);
+      return next;
+    });
+    if (!outboundWatchersRef.current.has(targetNodeId)) {
+      closeRtcPeerRef.current(targetNodeId, false);
+    } else {
+      const pc = rtcPeersRef.current.get(targetNodeId);
+      if (pc) attachLocalStreamToPeerRef.current(pc, targetNodeId);
+    }
+  }, [pushActivity]);
+
+  const acceptAllPendingPrompts = useCallback((): string | null => {
+    let firstNodeId: string | null = null;
+    for (const p of pendingPrompts) {
+      const res = acceptDevicePrompt(p.id);
+      if (!firstNodeId && res) firstNodeId = res;
+    }
+    return firstNodeId;
+  }, [acceptDevicePrompt, pendingPrompts]);
+
+  const dismissAllPendingPrompts = useCallback(() => {
+    for (const p of pendingPrompts) {
+      dismissDevicePrompt(p.id);
+    }
+  }, [dismissDevicePrompt, pendingPrompts]);
+
+  const broadcastKnowledge = useCallback((knowledge: RemoteKnowledgePayload) => {
+    if (!knowledge || typeof knowledge !== "object") return;
+    const p2pPayload = JSON.stringify({
+      type: "p2p:knowledge",
+      fromNodeId: nodeIdRef.current,
+      fromName: deviceNameRef.current,
+      knowledge,
+      ts: Date.now(),
+    });
+    sendDataChannelSafe("all", p2pPayload);
+    const ws = wsRef.current;
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      try {
+        ws.send(
+          JSON.stringify({
+            type: "mesh:knowledge",
+            knowledge,
+          })
+        );
+      } catch {
+        // ignore
+      }
+    }
+  }, [sendDataChannelSafe]);
+
+  const sendSwarmDrop = useCallback(
+    (opts: {
+      kind: SwarmDropKind;
+      targetNodeId?: string | "all";
+      text?: string;
+      url?: string;
+      imageJpg?: string;
+    }): SwarmDrop | null => {
+      const targetNodeId = opts.targetNodeId || "all";
+      const text = opts.text?.trim().slice(0, 600);
+      const url = opts.url?.trim().slice(0, 400);
+      const imageJpg = opts.imageJpg;
+      if (!text && !url && !imageJpg) return null;
+
+      const seq = seqCounterRef.current++;
+      const drop: SwarmDrop = {
+        id: `drop_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+        seq,
+        fromNodeId: nodeIdRef.current,
+        fromName: deviceNameRef.current,
+        targetNodeId,
+        kind: opts.kind,
+        text,
+        url,
+        imageJpg,
+        ts: Date.now(),
+      };
+      markEventSeen(drop.id);
+      setDrops((prev) => [drop, ...prev].slice(0, 40));
+      pushActivity("drop", `Отправлен дроп (${drop.kind})`, text || url || "Снимок кадра");
+
+      const p2pSent = sendDataChannelSafe(
+        targetNodeId,
+        JSON.stringify({
+          type: "p2p:drop",
+          ...drop,
+        })
+      );
+      const ws = wsRef.current;
+      let wsSent = false;
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        try {
+          ws.send(
+            JSON.stringify({
+              type: "mesh:drop",
+              id: drop.id,
+              seq: drop.seq,
+              targetNodeId,
+              kind: drop.kind,
+              text: drop.text,
+              url: drop.url,
+              imageJpg: drop.imageJpg,
+            })
+          );
+          wsSent = true;
+        } catch {
+          // ignore
+        }
+      }
+      if (!p2pSent && !wsSent) {
+        const nextQueue = enqueueOutbox("mesh-drop", {
+          id: drop.id,
+          seq: drop.seq,
+          targetNodeId,
+          kind: drop.kind,
+          text: drop.text,
+          url: drop.url,
+          imageJpg: drop.imageJpg,
+        }, drop.id);
+        setOutboxCount(nextQueue.length);
+      }
+      return drop;
+    },
+    [markEventSeen, pushActivity, sendDataChannelSafe]
+  );
+
+  // Automatically select highest-headroom compute peer in the room for heavy tasks
+  const bestComputePeer = useMemo(() => {
+    let best: MeshNodeTelemetry | null = null;
+    let bestScore = -1;
+    for (const node of remoteNodes) {
+      const sc = scoreMeshComputePeer(node);
+      if (sc > bestScore) {
+        bestScore = sc;
+        best = node;
+      }
+    }
+    return bestScore >= 40 ? best : null;
+  }, [remoteNodes]);
+  const bestComputePeerRef = useRef<MeshNodeTelemetry | null>(bestComputePeer);
+  bestComputePeerRef.current = bestComputePeer;
+
+  const dispatchSwarmTask = useCallback(
+    (opts: {
+      kind: SwarmTaskKind;
+      targetNodeId?: string | "all";
+      query?: string;
+      imageJpg?: string;
+    }): SwarmTask => {
+      // When "all" is selected for heavy compute/AI tasks, auto-route to the highest-scoring node instead of overloading weaker peers
+      let targetNodeId = opts.targetNodeId || "all";
+      if (targetNodeId === "all" && opts.kind === "ai-detect" && bestComputePeerRef.current) {
+        targetNodeId = bestComputePeerRef.current.nodeId;
+      }
+      const now = Date.now();
+      const task: SwarmTask = {
+        id: `task_${now}_${Math.random().toString(36).slice(2, 6)}`,
+        fromNodeId: nodeIdRef.current,
+        fromName: deviceNameRef.current,
+        targetNodeId,
+        kind: opts.kind,
+        query: opts.query?.trim().slice(0, 240),
+        imageJpg: opts.imageJpg,
+        status: "queued",
+        createdAtMs: now,
+        updatedAtMs: now,
+      };
+      markEventSeen(`task_${task.id}`);
+      setTasks((prev) => [task, ...prev].slice(0, 30));
+      pushActivity("task", `Запущена задача: ${task.kind}`, task.query);
+
+      const p2pSent = sendDataChannelSafe(
+        targetNodeId,
+        JSON.stringify({
+          type: "p2p:task",
+          ...task,
+          ts: now,
+        })
+      );
+      const ws = wsRef.current;
+      let wsSent = false;
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        try {
+          ws.send(
+            JSON.stringify({
+              type: "mesh:task",
+              id: task.id,
+              targetNodeId,
+              kind: task.kind,
+              query: task.query,
+              imageJpg: task.imageJpg,
+            })
+          );
+          wsSent = true;
+        } catch {
+          // ignore
+        }
+      }
+      if (!p2pSent && !wsSent) {
+        const nextQueue = enqueueOutbox(
+          "mesh-task",
+          {
+            id: task.id,
+            targetNodeId,
+            kind: task.kind,
+            query: task.query,
+            imageJpg: task.imageJpg,
+          },
+          task.id
+        );
+        setOutboxCount(nextQueue.length);
+      }
+      return task;
+    },
+    [markEventSeen, pushActivity, sendDataChannelSafe]
+  );
+
+  // Offload raw vision detection frame from a low-power/throttled device to a stronger swarm compute node
+  const offloadVisionDetect = useCallback(
+    async (
+      base64Image: string
+    ): Promise<{ scene?: string; objects?: unknown[]; faces?: unknown[] } | null> => {
+      if (!swarmAutoOffloadRef.current || !enabled) return null;
+      const target = bestComputePeerRef.current;
+      const localPower = deviceProfileRef.current?.powerScore ?? 60;
+      const targetPower = target?.capabilities?.powerScore ?? (target?.computeScore || 0);
+      if (!target || targetPower <= localPower + 8) return null;
+
+      const ws = wsRef.current;
+      const dc = rtcDataChannelsRef.current.get(target.nodeId);
+      const canSend =
+        (dc && dc.readyState === "open") || (ws && ws.readyState === WebSocket.OPEN);
+      if (!canSend) return null;
+
+      const imageJpg = `data:image/jpeg;base64,${base64Image}`;
+      if (imageJpg.length > 82_000) return null;
+
+      const taskId = `off_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+      markEventSeen(`task_${taskId}`);
+
+      return new Promise((resolve) => {
+        const timeout = window.setTimeout(() => {
+          offloadedVisionWaitersRef.current.delete(taskId);
+          resolve(null);
+        }, 4200);
+
+        offloadedVisionWaitersRef.current.set(taskId, (resultText, status) => {
+          window.clearTimeout(timeout);
+          if (status !== "done" || !resultText) {
+            resolve(null);
+            return;
+          }
+          try {
+            const parsed = JSON.parse(resultText) as {
+              scene?: string;
+              objects?: unknown[];
+              faces?: unknown[];
+            };
+            resolve(parsed);
+          } catch {
+            resolve(null);
+          }
+        });
+
+        const payloadP2p = JSON.stringify({
+          type: "p2p:task",
+          id: taskId,
+          fromNodeId: nodeIdRef.current,
+          fromName: deviceNameRef.current,
+          targetNodeId: target.nodeId,
+          kind: "ai-detect",
+          query: "__VISION_OFFLOAD__",
+          imageJpg,
+          ts: Date.now(),
+        });
+        const sentP2p = sendDataChannelSafe(target.nodeId, payloadP2p);
+        if (!sentP2p && ws && ws.readyState === WebSocket.OPEN) {
+          try {
+            ws.send(
+              JSON.stringify({
+                type: "mesh:task",
+                id: taskId,
+                targetNodeId: target.nodeId,
+                kind: "ai-detect",
+                query: "__VISION_OFFLOAD__",
+                imageJpg,
+              })
+            );
+          } catch {
+            offloadedVisionWaitersRef.current.delete(taskId);
+            window.clearTimeout(timeout);
+            resolve(null);
+          }
+        }
+      });
+    },
+    [enabled, markEventSeen, sendDataChannelSafe]
+  );
+
+  const sendLocatePing = useCallback(
+    (targetNodeId: string | "all") => {
+      const id = `loc_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+      markEventSeen(id);
+      pushActivity("locate", "Отправлен сигнал поиска устройства");
+      sendDataChannelSafe(
+        targetNodeId,
+        JSON.stringify({
+          type: "p2p:locate",
+          id,
+          fromNodeId: nodeIdRef.current,
+          fromName: deviceNameRef.current,
+          ts: Date.now(),
+        })
+      );
+      const ws = wsRef.current;
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        try {
+          ws.send(
+            JSON.stringify({
+              type: "mesh:command",
+              id,
+              command: "locate",
+              targetNodeId,
+            })
+          );
+        } catch {
+          // ignore
+        }
+      }
+    },
+    [markEventSeen, pushActivity, sendDataChannelSafe]
+  );
+
+  const broadcastMemorySync = useCallback(
+    (bundle: MemorySyncBundle) => {
+      if (!swarmSyncMemoryRef.current) return;
+      const msgId = bundle.msgId || `ms_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+      const fullBundle: MemorySyncBundle = { ...bundle, msgId, ts: Date.now() };
+      markEventSeen(msgId);
+      const p2pSent = sendDataChannelSafe(
+        "all",
+        JSON.stringify({
+          type: "p2p:memory-sync",
+          fromNodeId: nodeIdRef.current,
+          fromName: deviceNameRef.current,
+          bundle: fullBundle,
+          ts: fullBundle.ts,
+        })
+      );
+      const ws = wsRef.current;
+      let wsSent = false;
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        try {
+          ws.send(
+            JSON.stringify({
+              type: "mesh:memory-sync",
+              bundle: fullBundle,
+            })
+          );
+          wsSent = true;
+        } catch {
+          // ignore
+        }
+      }
+      if (!p2pSent && !wsSent) {
+        const nextQueue = enqueueOutbox("memory-sync", { bundle: fullBundle }, msgId);
+        setOutboxCount(nextQueue.length);
+      }
+    },
+    [markEventSeen, sendDataChannelSafe]
+  );
+
+  const runCrossCameraSearch = useCallback(
+    (query: string) => {
+      const clean = query.trim().slice(0, 160);
+      if (!clean) return;
+      const searchId = `cs_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+      activeSearchIdRef.current = searchId;
+      markEventSeen(`cs_${searchId}`);
+      setCrossSearchPending(true);
+
+      // Immediate local hit check
+      const q = clean.toLowerCase();
+      const { entities } = buildLocalEntities();
+      const localMatches = entities.filter((e) => {
+        const hay = `${e.label} ${e.matchedName || ""} ${e.action || ""}`.toLowerCase();
+        return q.split(/\s+/).some((w) => w.length >= 2 && hay.includes(w));
+      });
+      const initialHits: SwarmCrossSearchHit[] = [];
+      if (localMatches.length > 0 || sceneRef.current.toLowerCase().includes(q)) {
+        const snap = capturePrimaryRef.current({ maxDim: 288, quality: 0.45 });
+        initialHits.push({
+          nodeId: nodeIdRef.current,
+          nodeName: `${deviceNameRef.current} (это устройство)`,
+          matchText:
+            localMatches.length > 0
+              ? localMatches.map((e) => e.matchedName || e.label).join(", ")
+              : sceneRef.current.slice(0, 140),
+          imageJpg:
+            snap && snap.data.length <= 48_000 ? `data:image/jpeg;base64,${snap.data}` : undefined,
+          entities: localMatches.slice(0, 4),
+          ts: Date.now(),
+        });
+      }
+      // Also match already cached remote node telemetry immediately
+      for (const remote of remoteNodesRef.current) {
+        const rMatches = remote.entities.filter((e) => {
+          const hay = `${e.label} ${e.matchedName || ""} ${e.action || ""}`.toLowerCase();
+          return q.split(/\s+/).some((w) => w.length >= 2 && hay.includes(w));
+        });
+        if (rMatches.length > 0 || remote.scene.toLowerCase().includes(q)) {
+          initialHits.push({
+            nodeId: remote.nodeId,
+            nodeName: remote.name,
+            matchText:
+              rMatches.length > 0
+                ? rMatches.map((e) => e.matchedName || e.label).join(", ")
+                : remote.scene.slice(0, 140),
+            imageJpg: remote.previewJpg,
+            entities: rMatches.slice(0, 4),
+            ts: remote.updatedAtMs,
+          });
+        }
+      }
+      setCrossSearchHits(initialHits);
+
+      sendDataChannelSafe(
+        "all",
+        JSON.stringify({
+          type: "p2p:cross-search",
+          searchId,
+          fromNodeId: nodeIdRef.current,
+          query: clean,
+        })
+      );
+      const ws = wsRef.current;
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        try {
+          ws.send(
+            JSON.stringify({
+              type: "mesh:cross-search",
+              searchId,
+              query: clean,
+            })
+          );
+        } catch {
+          // ignore
+        }
+      }
+      window.setTimeout(() => {
+        if (activeSearchIdRef.current === searchId) {
+          setCrossSearchPending(false);
+        }
+      }, 2800);
+    },
+    [buildLocalEntities, markEventSeen, sendDataChannelSafe]
+  );
+
+  const drainOfflineOutboxRef = useRef<(() => void) | null>(null);
+  drainOfflineOutboxRef.current = () => {
+    const ws = wsRef.current;
+    if (!ws || ws.readyState !== WebSocket.OPEN) return;
+    const queued = peekOutbox();
+    if (queued.length === 0) {
+      setOutboxCount(0);
+      return;
+    }
+    const sentIds: string[] = [];
+    const failedIds: string[] = [];
+    for (const item of queued) {
+      try {
+        if (item.kind === "mesh-drop") {
+          ws.send(JSON.stringify({ type: "mesh:drop", ...item.payload }));
+          sentIds.push(item.id);
+        } else if (item.kind === "mesh-task") {
+          ws.send(JSON.stringify({ type: "mesh:task", ...item.payload }));
+          sentIds.push(item.id);
+        } else if (item.kind === "memory-sync") {
+          ws.send(JSON.stringify({ type: "mesh:memory-sync", ...item.payload }));
+          sentIds.push(item.id);
+        } else if (item.kind === "spatial-ping") {
+          ws.send(JSON.stringify({ type: "mesh:command", command: "spatial-ping", ...item.payload }));
+          sentIds.push(item.id);
+        } else if (item.kind === "mesh-message") {
+          ws.send(JSON.stringify({ type: "mesh:message", ...item.payload }));
+          sentIds.push(item.id);
+        } else {
+          sentIds.push(item.id);
+        }
+      } catch {
+        failedIds.push(item.id);
+      }
+    }
+    if (sentIds.length > 0) {
+      const remaining = removeOutboxItems(sentIds);
+      setOutboxCount(remaining.length);
+      pushActivity("p2p", `Отправлено из офлайн-очереди: ${sentIds.length}`);
+    }
+    if (failedIds.length > 0) {
+      markOutboxAttempts(failedIds);
+    }
+  };
+
+  useEffect(() => {
+    const onOnline = () => {
+      drainOfflineOutboxRef.current?.();
+    };
+    window.addEventListener("online", onOnline);
+    return () => window.removeEventListener("online", onOnline);
+  }, []);
+
+  const isLocalLeader =
+    leaderNodeId === nodeIdRef.current || (!leaderNodeId && externalNodes.length === 0);
+
   return {
     nodeId: nodeIdRef.current,
     connected,
     meshPingMs,
     meshError,
     externalNodes,
+    allRoomPeers: remoteNodes,
+    peerAcceptance,
+    pendingPrompts,
     remoteStreams,
+    customStreams,
     availableCameras,
     secondaryStream,
     secondaryError,
@@ -2535,6 +4208,15 @@ export function useMultiDeviceMesh({
     discoveredRooms,
     lanAddresses,
     isDiscoveringStreams,
+    leaderNodeId,
+    isLocalLeader,
+    bestComputePeer,
+    drops,
+    tasks,
+    activityLog,
+    crossSearchHits,
+    crossSearchPending,
+    outboxCount,
     discoverNetworkStreams,
     refreshCameras,
     recenterCompass,
@@ -2542,5 +4224,18 @@ export function useMultiDeviceMesh({
     sendMeshMessage,
     sendSpatialPing,
     requestPeerStream,
+    acceptDevicePrompt,
+    dismissDevicePrompt,
+    acceptAllPendingPrompts,
+    dismissAllPendingPrompts,
+    removeAcceptedPeer,
+    broadcastKnowledge,
+    sendSwarmDrop,
+    dispatchSwarmTask,
+    offloadVisionDetect,
+    sendLocatePing,
+    broadcastMemorySync,
+    runCrossCameraSearch,
+    clearCrossSearchHits: useCallback(() => setCrossSearchHits([]), []),
   };
 }

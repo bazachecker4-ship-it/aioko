@@ -16,8 +16,15 @@ import {
   Loader2,
   ExternalLink,
   RefreshCw,
+  Radar,
 } from "lucide-react";
-import type { PersonMemory, FactMemory, MeshNodeTelemetry } from "../types";
+import type {
+  PersonMemory,
+  FactMemory,
+  MeshNodeTelemetry,
+  SwarmCrossSearchHit,
+} from "../types";
+import { MobileBottomSheet } from "./MobileBottomSheet";
 
 interface FrameTextMatch {
   text: string;
@@ -64,6 +71,9 @@ interface VoiceSearchModalProps {
   memories: FactMemory[];
   meshNodes: MeshNodeTelemetry[];
   sceneDescription: string;
+  crossSearchHits?: SwarmCrossSearchHit[];
+  crossSearchPending?: boolean;
+  onRunCrossSearch?: (query: string) => void;
   captureSearchFrame?: () => string | null;
   onSelectNode: (node: MeshNodeTelemetry) => void;
   onNotice: (text: string, kind?: "system" | "person" | "error") => void;
@@ -76,6 +86,9 @@ export function VoiceSearchModal({
   memories,
   meshNodes,
   sceneDescription,
+  crossSearchHits = [],
+  crossSearchPending = false,
+  onRunCrossSearch,
   captureSearchFrame,
   onSelectNode,
   onNotice,
@@ -298,19 +311,15 @@ export function VoiceSearchModal({
     );
   }, [meshNodes, lowerQuery]);
 
-  if (!isOpen) return null;
-
   return (
-    <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-md p-3 sm:p-4 animate-in fade-in duration-200"
-      onClick={onClose}
+    <MobileBottomSheet
+      open={isOpen}
+      onClose={onClose}
+      variant="modal"
+      maxWidthClass="sm:max-w-xl"
+      ariaLabel="Поиск по памяти, лицам, тексту и камерам"
     >
-      <div
-        className="w-full max-w-xl bg-neutral-950 border border-white/20 text-white shadow-2xl overflow-hidden flex flex-col max-h-[88dvh]"
-        onClick={(e) => e.stopPropagation()}
-        role="dialog"
-        aria-label="Поиск по памяти, лицам, тексту и камерам"
-      >
+      <div className="w-full overflow-hidden flex flex-col max-h-[84dvh]">
         {/* Header */}
         <div className="flex items-center justify-between px-4 sm:px-5 py-3.5 border-b border-white/10 bg-white/[0.02]">
           <div className="flex items-center gap-2.5 min-w-0">
@@ -442,12 +451,81 @@ export function VoiceSearchModal({
                 )}
                 <span>Лица</span>
               </button>
+
+              {onRunCrossSearch && (
+                <button
+                  type="button"
+                  disabled={!query.trim() || crossSearchPending}
+                  onClick={() => onRunCrossSearch(query)}
+                  className="px-2.5 py-1.5 text-[11px] font-medium border border-purple-400/45 bg-purple-500/15 hover:bg-purple-500/25 disabled:opacity-40 text-purple-100 flex items-center gap-1.5 transition-colors cursor-pointer"
+                >
+                  {crossSearchPending ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Radar className="w-3.5 h-3.5" />
+                  )}
+                  <span>По рою</span>
+                </button>
+              )}
             </div>
           )}
         </div>
 
         {/* Results Body */}
         <div className="flex-1 overflow-y-auto p-3 sm:p-4 flex flex-col gap-4 text-xs">
+          {/* Cross-Camera Swarm Search Results */}
+          {(crossSearchPending || crossSearchHits.length > 0) && (
+            <div className="border border-purple-400/35 bg-purple-950/20 p-3 flex flex-col gap-2">
+              <div className="flex items-center justify-between">
+                <span className="text-[10px] font-mono uppercase tracking-wider text-purple-200 flex items-center gap-1.5">
+                  <Radar className="w-3.5 h-3.5" />
+                  {crossSearchPending
+                    ? "Опрос камер роя..."
+                    : `Найдено в рое (${crossSearchHits.length})`}
+                </span>
+              </div>
+              <div className="flex flex-col gap-2">
+                {crossSearchHits.map((hit) => {
+                  const matchedNode = meshNodes.find((n) => n.nodeId === hit.nodeId);
+                  return (
+                    <div
+                      key={`${hit.nodeId}_${hit.ts}`}
+                      className="flex items-start gap-2.5 border border-white/12 bg-black/45 p-2"
+                    >
+                      {hit.imageJpg && (
+                        <img
+                          src={hit.imageJpg}
+                          alt={hit.nodeName}
+                          className="w-16 h-12 object-cover border border-white/15 shrink-0"
+                        />
+                      )}
+                      <div className="flex-1 min-w-0 flex flex-col gap-0.5">
+                        <span className="font-semibold text-white truncate">
+                          {hit.nodeName}
+                        </span>
+                        <p className="text-[11px] text-white/80 leading-snug">
+                          {hit.matchText}
+                        </p>
+                      </div>
+                      {matchedNode && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            onSelectNode(matchedNode);
+                            onClose();
+                          }}
+                          className="px-2.5 py-1.5 bg-purple-500/25 border border-purple-400/50 text-purple-100 text-[10px] font-mono shrink-0 cursor-pointer"
+                        >
+                          Открыть
+                        </button>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
           {/* Web Search Grounded Result */}
           {(isSearchingWeb || webResult || webError) && (
             <div className="border border-sky-500/35 bg-sky-950/20 p-3 flex flex-col gap-2">
@@ -813,6 +891,6 @@ export function VoiceSearchModal({
           </div>
         </div>
       </div>
-    </div>
+    </MobileBottomSheet>
   );
 }

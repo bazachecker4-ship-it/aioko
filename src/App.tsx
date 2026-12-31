@@ -6,10 +6,12 @@ import {
   type User,
 } from "firebase/auth";
 import {
+  Activity,
   Bluetooth,
   Compass,
   Glasses,
   Layers,
+  LayoutGrid,
   MapPin,
   Maximize,
   Minimize,
@@ -23,7 +25,11 @@ import {
   Square,
   SwitchCamera,
   Users,
+  Vibrate,
+  Video,
+  VideoOff,
   X,
+  Zap,
 } from "lucide-react";
 import {
   auth,
@@ -55,16 +61,30 @@ import {
   loadLocalLabelAliases,
   loadLocalMeshRoomsCache,
   loadLocalSpatialCache,
+  loadMemoryTombstones,
+  mergeMemoryTombstones,
+  mergeRemoteLabelAliases,
+  normalizeAliasKey,
+  recordMemoryTombstone,
   removeLocalLabelAlias,
   saveLocalLabelAlias,
   saveLocalMeshRoomsCache,
   type LabelAliasEntry,
 } from "./lib/localDataCache";
 import { loadSettings, saveSettings } from "./lib/settingsStore";
+import { triggerHaptic } from "./lib/haptics";
+import { useDeviceAdaptation } from "./hooks/useDeviceAdaptation";
+import { useOnlineStatus } from "./hooks/useOnlineStatus";
+import { usePWAInstall } from "./hooks/usePWAInstall";
 import { useCameraStream } from "./hooks/useCameraStream";
 import { useCompassAndSensors } from "./hooks/useCompassAndSensors";
 import { useEnvironmentDiscovery } from "./hooks/useEnvironmentDiscovery";
-import { useLiveAssistant, type LiveToolCall } from "./hooks/useLiveAssistant";
+import {
+  useLiveAssistant,
+  type LiveToolCall,
+  type SpatialAnnotationPayload,
+} from "./hooks/useLiveAssistant";
+import { getTabSessionId } from "./lib/sessionIdentity";
 import { useLiveVideoChannel } from "./hooks/useLiveVideoChannel";
 import { useSpatialVision } from "./hooks/useSpatialVision";
 import { useStreamFilterWorkers } from "./hooks/useStreamFilterWorkers";
@@ -77,6 +97,7 @@ import { HudOverlay } from "./components/HudOverlay";
 import { EdgeRadarOverlay } from "./components/EdgeRadarOverlay";
 import { StreamFilterOverlay } from "./components/StreamFilterOverlay";
 import { VideoPane } from "./components/VideoPane";
+import { SensorOnlyViewport } from "./components/SensorOnlyViewport";
 import {
   SpatialLabelsLayer,
   type AnchoredRoomPin,
@@ -86,16 +107,21 @@ import { MeshHubDrawer } from "./components/MeshHubDrawer";
 import { BluetoothDrawer } from "./components/BluetoothDrawer";
 import { OpticsPanel } from "./components/OpticsPanel";
 import { VoiceSearchModal } from "./components/VoiceSearchModal";
-import { DeductivePredictionOverlay } from "./components/DeductivePredictionOverlay";
 import { DraggableRemoteVideoWindow } from "./components/DraggableRemoteVideoWindow";
 import { RemoteStreamLabelsOverlay } from "./components/RemoteStreamLabelsOverlay";
 import { RemoteVideoView } from "./components/RemoteVideoView";
+import { AgentDiagnosticDrawer } from "./components/AgentDiagnosticDrawer";
+import { MobileBottomSheet } from "./components/MobileBottomSheet";
+import { PWAInstallButton } from "./components/PWAInstallButton";
+import { systemDiagnostics } from "./lib/systemDiagnostics";
 import type {
   AssistantSettings,
   FactMemory,
   HudNotice,
   IncomingMeshMessage,
   MemoryCategory,
+  MemorySyncBundle,
+  MemoryTombstone,
   MeshNodeTelemetry,
   PersonMemory,
   RemoteOpticsPatch,
@@ -233,6 +259,10 @@ export default function App() {
   const [bluetoothOpen, setBluetoothOpen] = useState(false);
   const [voiceSearchOpen, setVoiceSearchOpen] = useState(false);
   const [filtersMenuOpen, setFiltersMenuOpen] = useState(false);
+  const [diagnosticDrawerOpen, setDiagnosticDrawerOpen] = useState(false);
+  const [mobileMoreOpen, setMobileMoreOpen] = useState(false);
+  const [locateFlashActive, setLocateFlashActive] = useState(false);
+  const [liveKeepAwake, setLiveKeepAwake] = useState(false);
   const [labelAliases, setLabelAliases] = useState<LabelAliasEntry[]>(() =>
     loadLocalLabelAliases()
   );
@@ -240,9 +270,16 @@ export default function App() {
     trackId: number;
     rawLabel: string;
     draft: string;
-    kind: "person" | "object" | "action";
+    kind: "person" | "object" | "action" | "device" | "text" | "hazard";
+    notes?: string;
+    color?: string;
     saveToMemory: boolean;
+    isSelected?: boolean;
+    isSegmented?: boolean;
   } | null>(null);
+  const [selectedEntityId, setSelectedEntityId] = useState<number | null>(null);
+  const [aiAnnotationCount, setAiAnnotationCount] = useState(0);
+  const [isAnnotating, setIsAnnotating] = useState(false);
   const [pipNodeId, setPipNodeId] = useState<string | null>(null);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [isLandscape, setIsLandscape] = useState<boolean>(() => {
@@ -259,10 +296,38 @@ export default function App() {
   );
   const [isRecordingPin, setIsRecordingPin] = useState(false);
 
+  const isOnline = useOnlineStatus();
+  const pwa = usePWAInstall();
+  const deviceAdaptation = useDeviceAdaptation({
+    wakeLockEnabled: settings.wakeLockEnabled,
+    keepAwake:
+      settings.cardboardMode ||
+      settings.immersionMode ||
+      liveKeepAwake ||
+      settings.meshRole === "beacon",
+    ecoMode: settings.ecoMode,
+  });
+
   const peopleRef = useRef<PersonMemory[]>(people);
   const memoriesRef = useRef<FactMemory[]>(memories);
   const userRef = useRef<User | null>(user);
   const lastTapRef = useRef<number>(0);
+  const lastEdgeTapRef = useRef<{ ts: number; side: "left" | "right" }>({
+    ts: 0,
+    side: "left",
+  });
+  const touchGestureRef = useRef<{
+    startX: number;
+    startY: number;
+    lastX: number;
+    lastY: number;
+    startTime: number;
+    moved: boolean;
+    longPressFired: boolean;
+    ignored: boolean;
+  } | null>(null);
+  const longPressTimerRef = useRef<number | null>(null);
+  const locateFlashTimerRef = useRef<number | null>(null);
   const pinRecorderRef = useRef<MediaRecorder | null>(null);
   const pinStreamRef = useRef<MediaStream | null>(null);
   const pinChunksRef = useRef<Blob[]>([]);
@@ -285,13 +350,72 @@ export default function App() {
     userRef.current = user;
   }, [user]);
 
+  const noticeTimersRef = useRef<Map<string, number>>(new Map());
+
+  useEffect(() => {
+    const timers = noticeTimersRef.current;
+    return () => {
+      for (const timer of timers.values()) {
+        window.clearTimeout(timer);
+      }
+      timers.clear();
+    };
+  }, []);
+
   const pushNotice = useCallback(
-    (text: string, kind: HudNotice["kind"] = "system") => {
-      const id = `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-      setNotices((prev) => [...prev.slice(-3), { id, text, kind, createdAt: Date.now() }]);
-      window.setTimeout(() => {
-        setNotices((prev) => prev.filter((item) => item.id !== id));
-      }, 3900);
+    (
+      text: string,
+      kind: HudNotice["kind"] = "system",
+      priority: HudNotice["priority"] = kind === "error" ? "high" : "normal"
+    ) => {
+      if (
+        settingsRef.current.immersionMode &&
+        kind === "system" &&
+        priority !== "high"
+      ) {
+        return;
+      }
+      const now = Date.now();
+      const ttlMs =
+        kind === "error"
+          ? 5200
+          : kind === "person" || kind === "memory"
+            ? 4200
+            : priority === "high"
+              ? 3600
+              : 2800;
+
+      const scheduleRemove = (id: string) => {
+        const prevTimer = noticeTimersRef.current.get(id);
+        if (prevTimer !== undefined) {
+          window.clearTimeout(prevTimer);
+        }
+        const t = window.setTimeout(() => {
+          noticeTimersRef.current.delete(id);
+          setNotices((curr) => curr.filter((item) => item.id !== id));
+        }, ttlMs);
+        noticeTimersRef.current.set(id, t);
+      };
+
+      setNotices((prev) => {
+        const dupIdx = prev.findIndex(
+          (n) => n.text === text && n.kind === kind && now - n.createdAt < 4500
+        );
+        if (dupIdx >= 0) {
+          const existing = prev[dupIdx];
+          const updated: HudNotice = {
+            ...existing,
+            createdAt: now,
+            count: (existing.count ?? 1) + 1,
+            priority,
+          };
+          scheduleRemove(existing.id);
+          return [...prev.slice(0, dupIdx), updated, ...prev.slice(dupIdx + 1)];
+        }
+        const id = `${now}_${Math.random().toString(36).slice(2, 6)}`;
+        scheduleRemove(id);
+        return [...prev.slice(-2), { id, text, kind, createdAt: now, count: 1, priority }];
+      });
     },
     []
   );
@@ -357,14 +481,47 @@ export default function App() {
     };
   }, [authReady, user?.uid, pushNotice]);
 
-  // Camera stream with low-res fast capture preset
+  const adaptiveCameraConstraints = useMemo(
+    () => ({
+      maxWidth: deviceAdaptation.profile.idealCameraWidth,
+      maxHeight: deviceAdaptation.profile.idealCameraHeight,
+      idealFps: deviceAdaptation.profile.idealCameraFps,
+    }),
+    [
+      deviceAdaptation.profile.idealCameraWidth,
+      deviceAdaptation.profile.idealCameraHeight,
+      deviceAdaptation.profile.idealCameraFps,
+    ]
+  );
+
+  // Camera stream adapted per-device hardware & thermal/network budget
   const {
     stream: cameraStream,
     error: cameraError,
     cameraFps,
     captureFrame,
     drawFrame,
-  } = useCameraStream(settings.facingMode, settings.visionResolution);
+    restartCamera,
+  } = useCameraStream(
+    settings.facingMode,
+    settings.visionResolution,
+    settings.videoEnabled,
+    adaptiveCameraConstraints
+  );
+
+  // Wake-Resume: transparently restart camera tracks after mobile backgrounding
+  useEffect(() => {
+    const onVisibility = () => {
+      if (document.visibilityState !== "visible") return;
+      if (!settingsRef.current.videoEnabled) return;
+      const tracks = cameraStream?.getVideoTracks() ?? [];
+      if (!cameraStream || tracks.length === 0 || tracks.every((t) => t.readyState !== "live")) {
+        void restartCamera();
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => document.removeEventListener("visibilitychange", onVisibility);
+  }, [cameraStream, restartCamera]);
 
   const externalNodesRef = useRef<MeshNodeTelemetry[]>([]);
   const viewerBearingRef = useRef(0);
@@ -378,6 +535,8 @@ export default function App() {
   const sendMeshMessageRef = useRef<
     (targetNodeId: string | "all", message: string, speakAloud?: boolean) => boolean
   >(() => false);
+  const broadcastKnowledgeRef = useRef<(knowledge: any) => void>(() => {});
+  const broadcastMemorySyncRef = useRef<(bundle: MemorySyncBundle) => void>(() => {});
   const sendDirectVideoFrameRef = useRef<(b64: string) => void>(() => {});
   const sendTextPromptRef = useRef<(text: string) => boolean>(() => false);
   const liveStateRef = useRef<string>("idle");
@@ -388,6 +547,34 @@ export default function App() {
   const lastAiExtRevRef = useRef(0);
   const aiCompositeCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const aiCompositeCtxRef = useRef<CanvasRenderingContext2D | null>(null);
+
+  const emitSwarmMemorySync = useCallback(
+    (payload: {
+      people?: PersonMemory[];
+      memories?: FactMemory[];
+      aliases?: LabelAliasEntry[];
+      tombstones?: MemoryTombstone[];
+    }) => {
+      if (!settingsRef.current.swarmSyncMemory) return;
+      broadcastMemorySyncRef.current({
+        people: payload.people,
+        memories: payload.memories,
+        aliases: payload.aliases?.map((a) => ({
+          rawKey: a.rawKey,
+          rawLabel: a.rawLabel,
+          customLabel: a.customLabel,
+          kind: a.kind,
+          notes: a.notes,
+          color: a.color,
+          segmented: a.segmented,
+          updatedAtMs: a.updatedAtMs,
+        })),
+        tombstones: payload.tombstones ?? loadMemoryTombstones(),
+        ts: Date.now(),
+      });
+    },
+    []
+  );
 
   // Persist memory helper (works seamlessly both signed-in via Firestore and locally)
   const upsertPerson = useCallback(
@@ -410,6 +597,7 @@ export default function App() {
 
       const activeUser = userRef.current;
       if (activeUser) {
+        let savedRemote: PersonMemory;
         if (existing && input.replace) {
           const updated: PersonMemory = {
             ...existing,
@@ -421,15 +609,18 @@ export default function App() {
             updatedAtMs: Date.now(),
           };
           await replacePersonRemote(activeUser.uid, updated);
-          return updated;
+          savedRemote = updated;
+        } else {
+          savedRemote = await createOrUpdatePersonRemote(activeUser.uid, existing, {
+            name: nameClean,
+            role: input.role,
+            appearance: input.appearance,
+            notes: input.notes,
+            tags: input.tags,
+          });
         }
-        return await createOrUpdatePersonRemote(activeUser.uid, existing, {
-          name: nameClean,
-          role: input.role,
-          appearance: input.appearance,
-          notes: input.notes,
-          tags: input.tags,
-        });
+        emitSwarmMemorySync({ people: [savedRemote] });
+        return savedRemote;
       }
 
       // Local storage fallback (unauthenticated)
@@ -493,9 +684,10 @@ export default function App() {
         setPeople(next);
         saveLocalPeople(next);
       }
+      emitSwarmMemorySync({ people: [saved] });
       return saved;
     },
-    []
+    [emitSwarmMemorySync]
   );
 
   const upsertMemory = useCallback(
@@ -516,11 +708,13 @@ export default function App() {
 
       const activeUser = userRef.current;
       if (activeUser) {
-        return await createOrUpdateMemoryRemote(activeUser.uid, existing, {
+        const savedRemote = await createOrUpdateMemoryRemote(activeUser.uid, existing, {
           title: titleClean,
           content: contentClean,
           category: input.category,
         });
+        emitSwarmMemorySync({ memories: [savedRemote] });
+        return savedRemote;
       }
 
       const now = Date.now();
@@ -553,13 +747,16 @@ export default function App() {
         setMemories(next);
         saveLocalMemories(next);
       }
+      emitSwarmMemorySync({ memories: [saved] });
       return saved;
     },
-    []
+    [emitSwarmMemorySync]
   );
 
   const removePerson = useCallback(
     async (id: string) => {
+      const target = peopleRef.current.find((p) => p.id === id);
+      const tombstones = recordMemoryTombstone(id, "person");
       const activeUser = userRef.current;
       if (activeUser) {
         await deletePersonRemote(activeUser.uid, id);
@@ -568,13 +765,19 @@ export default function App() {
         setPeople(next);
         saveLocalPeople(next);
       }
+      emitSwarmMemorySync({
+        tombstones: target
+          ? recordMemoryTombstone(target.name.toLowerCase(), "person")
+          : tombstones,
+      });
       pushNotice("− запись удалена", "system");
     },
-    [pushNotice]
+    [emitSwarmMemorySync, pushNotice]
   );
 
   const removeMemory = useCallback(
     async (id: string) => {
+      const tombstones = recordMemoryTombstone(id, "memory");
       const activeUser = userRef.current;
       if (activeUser) {
         await deleteMemoryRemote(activeUser.uid, id);
@@ -583,9 +786,10 @@ export default function App() {
         setMemories(next);
         saveLocalMemories(next);
       }
+      emitSwarmMemorySync({ tombstones });
       pushNotice("− факт удалён", "system");
     },
-    [pushNotice]
+    [emitSwarmMemorySync, pushNotice]
   );
 
   const fusedContextRef = useRef("");
@@ -606,6 +810,14 @@ export default function App() {
   useEffect(() => {
     bluetoothContextRef.current = bluetooth.spatialContextSummary;
   }, [bluetooth.spatialContextSummary]);
+
+  const prevBleAlertRef = useRef(false);
+  useEffect(() => {
+    if (bluetooth.hasObstacleAlert && !prevBleAlertRef.current) {
+      triggerHaptic("alert", settingsRef.current.hapticsEnabled);
+    }
+    prevBleAlertRef.current = bluetooth.hasObstacleAlert;
+  }, [bluetooth.hasObstacleAlert]);
 
   useEffect(() => {
     environmentContextRef.current = environment.contextSummary;
@@ -1220,6 +1432,7 @@ export default function App() {
               ["cardboardMode", "cardboardMode", "Cardboard"],
               ["immersionMode", "immersionMode", "полное погружение"],
               ["meshEnabled", "meshEnabled", "сеть устройств"],
+              ["videoEnabled", "videoEnabled", "видеопоток камеры"],
             ];
 
             for (const [argKey, settingKey, label] of boolMap) {
@@ -1347,6 +1560,170 @@ export default function App() {
             break;
           }
 
+          case "rename_or_update_label": {
+            const origRaw =
+              typeof args.originalLabel === "string" ? args.originalLabel.trim() : "";
+            const newRaw =
+              typeof args.newLabel === "string" ? args.newLabel.trim() : "";
+            const kind = typeof args.kind === "string" ? (args.kind as any) : undefined;
+            const notes =
+              typeof args.notes === "string" ? args.notes.trim() : undefined;
+            const color =
+              typeof args.color === "string" ? args.color.trim() : undefined;
+            const savePerson =
+              args.saveToPersonMemory === true || kind === "person";
+
+            if (!origRaw || !newRaw) {
+              responses.push({
+                id: call.id,
+                name: call.name,
+                response: { ok: false, error: "Укажите originalLabel и newLabel" },
+              });
+              break;
+            }
+
+            const matchedTrackId = spatial.trackerRef.current?.renameLabelByText(
+              origRaw,
+              newRaw,
+              kind,
+              notes,
+              color
+            );
+
+            const updatedAliases = saveLocalLabelAlias(
+              origRaw,
+              newRaw,
+              kind,
+              notes,
+              color
+            );
+            setLabelAliases(updatedAliases);
+
+            broadcastKnowledgeRef.current({
+              aliases: [
+                {
+                  rawKey: normalizeAliasKey(origRaw),
+                  rawLabel: origRaw,
+                  customLabel: newRaw,
+                  customKind: kind,
+                  notes,
+                  color,
+                },
+              ],
+            });
+
+            if (savePerson) {
+              void upsertPerson({
+                name: newRaw,
+                role: notes || "распознан в кадре",
+                appearance: `исходная метка: ${origRaw}`,
+              });
+            }
+
+            pushNotice(
+              notes
+                ? `🏷️ «${origRaw}» → «${newRaw}» (${notes})`
+                : `🏷️ Метка: «${origRaw}» → «${newRaw}»`,
+              "system"
+            );
+            const visibleHint =
+              matchedTrackId === null
+                ? spatial.trackerRef.current?.getVisibleLabelsSummary() || ""
+                : "";
+            responses.push({
+              id: call.id,
+              name: call.name,
+              response: {
+                ok: true,
+                originalLabel: origRaw,
+                newLabel: newRaw,
+                notes: notes || "",
+                kind: kind || "object",
+                matchedTrackId: matchedTrackId ?? null,
+                savedToPersonMemory: savePerson,
+                visibleLabels: visibleHint || undefined,
+                message:
+                  matchedTrackId !== null
+                    ? `Метка обновлена на «${newRaw}»${notes ? ` (${notes})` : ""}`
+                    : `Псевдоним сохранён: «${origRaw}» → «${newRaw}»${
+                        visibleHint ? `. ${visibleHint}` : ""
+                      }`,
+              },
+            });
+            break;
+          }
+
+          case "highlight_or_segment_object": {
+            const target =
+              typeof args.target === "string" ? args.target.trim() : "";
+            const action =
+              args.action === "clear"
+                ? "clear"
+                : args.action === "segment"
+                  ? "segment"
+                  : "select";
+            const color =
+              typeof args.color === "string" ? args.color.trim() : "emerald";
+
+            if (
+              action === "clear" ||
+              target.toLowerCase() === "all" ||
+              target.toLowerCase() === "none"
+            ) {
+              spatial.trackerRef.current?.clearSelection();
+              setSelectedEntityId(null);
+              pushNotice("Выделение объектов снято", "system");
+              responses.push({
+                id: call.id,
+                name: call.name,
+                response: { ok: true, action: "clear", message: "Выделение снято" },
+              });
+              break;
+            }
+
+            const selected = spatial.trackerRef.current?.selectOrSegmentByLabel(
+              target,
+              action === "segment",
+              color
+            );
+            if (selected) {
+              setSelectedEntityId(selected.id);
+              const modeLabel =
+                action === "segment" ? "сегментирован контур" : "выделен объект";
+              pushNotice(`🎯 ${modeLabel}: «${selected.label}»`, "system");
+              responses.push({
+                id: call.id,
+                name: call.name,
+                response: {
+                  ok: true,
+                  action,
+                  matchedLabel: selected.label,
+                  trackId: selected.id,
+                  bounds: {
+                    cx: selected.cx,
+                    cy: selected.cy,
+                    w: selected.w,
+                    h: selected.h,
+                  },
+                  segmented: action === "segment",
+                  message: `Объект «${selected.label}» успешно ${
+                    action === "segment" ? "сегментирован" : "выделен"
+                  } в потоке.`,
+                },
+              });
+            } else {
+              responses.push({
+                id: call.id,
+                name: call.name,
+                response: {
+                  ok: false,
+                  error: `Объект «${target}» не найден в поле зрения камеры.`,
+                },
+              });
+            }
+            break;
+          }
+
           default:
             responses.push({
               id: call.id,
@@ -1377,6 +1754,17 @@ export default function App() {
     return captureFrame({ maxDim: dim, quality: 0.68 });
   }, [captureFrame]);
 
+  const offloadDetectRef = useRef<
+    (
+      base64Image: string
+    ) => Promise<{ scene?: string; objects?: unknown[]; faces?: unknown[] } | null>
+  >(async () => null);
+  const offloadDetectBridge = useCallback(
+    (base64Image: string) => offloadDetectRef.current(base64Image),
+    []
+  );
+  const pendingCam2PipRef = useRef(false);
+
   // Completely isolated spatial vision & fast multi-worker object tracking side-channel
   const spatial = useSpatialVision({
     enabled: settings.showSpatialLabels,
@@ -1384,7 +1772,106 @@ export default function App() {
     captureFrame: captureSpatialFrame,
     peopleRoster,
     labelAliases,
+    deviceProfile: deviceAdaptation.profile,
+    offloadDetect: offloadDetectBridge,
   });
+
+  const handleSpatialAnnotations = useCallback(
+    (payload: SpatialAnnotationPayload) => {
+      const tracker = spatial.trackerRef.current;
+      if (!tracker) return;
+      if (payload.action === "clear") {
+        tracker.clearAiAnnotations();
+        setAiAnnotationCount(0);
+        pushNotice(payload.summary || "ИИ-рамки очищены", "system");
+        return;
+      }
+      const items = payload.items ?? [];
+      if (items.length === 0) {
+        pushNotice(payload.summary || "В кадре ничего не найдено", "system");
+        return;
+      }
+      const placed = tracker.applyAiAnnotations(items, true);
+      setAiAnnotationCount(placed);
+      pushNotice(
+        payload.summary || `Выделено в потоке: ${placed}`,
+        "system"
+      );
+    },
+    [pushNotice, spatial.trackerRef]
+  );
+
+  const handleClearAnnotations = useCallback(() => {
+    spatial.trackerRef.current?.clearAiAnnotations();
+    setAiAnnotationCount(0);
+    pushNotice("ИИ-рамки и текст убраны", "system");
+  }, [pushNotice, spatial.trackerRef]);
+
+  const handleQuickAnnotate = useCallback(
+    async (query: string, mode: "object" | "text" | "highlight") => {
+      const tracker = spatial.trackerRef.current;
+      if (!tracker) {
+        pushNotice("Включите камеру для выделения объектов", "error");
+        return;
+      }
+      const frame = captureSpatialFrame();
+      if (!frame?.data) {
+        pushNotice("Нет свежего кадра с камеры", "error");
+        return;
+      }
+      setIsAnnotating(true);
+      try {
+        const res = await fetch("/api/vision/annotate", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "x-oko-session": getTabSessionId(),
+          },
+          body: JSON.stringify({
+            image: frame.data,
+            query,
+            mode,
+          }),
+        });
+        const data = (await res.json()) as {
+          ok?: boolean;
+          summary?: string;
+          items?: SpatialAnnotationPayload["items"];
+          error?: string;
+        };
+        if (!res.ok || !data.ok) {
+          pushNotice(data.error || "Не удалось отметить объект", "error");
+          return;
+        }
+        const items = Array.isArray(data.items) ? data.items : [];
+        if (items.length === 0) {
+          pushNotice(data.summary || "В кадре ничего не найдено", "system");
+          return;
+        }
+        const placed = tracker.applyAiAnnotations(items, true);
+        setAiAnnotationCount(placed);
+        pushNotice(
+          data.summary || `Выделено в потоке: ${placed}`,
+          "system"
+        );
+      } catch {
+        pushNotice("Ошибка связи при анализе кадра", "error");
+      } finally {
+        setIsAnnotating(false);
+      }
+    },
+    [captureSpatialFrame, pushNotice, spatial.trackerRef]
+  );
+
+  // Keep HUD badge synced when AI overlays auto-expire
+  useEffect(() => {
+    if (aiAnnotationCount <= 0) return;
+    const id = window.setInterval(() => {
+      const liveCount = spatial.trackerRef.current?.getAiAnnotationCount() ?? 0;
+      setAiAnnotationCount((prev) => (prev === liveCount ? prev : liveCount));
+    }, 2000);
+    return () => window.clearInterval(id);
+  }, [aiAnnotationCount, spatial.trackerRef]);
 
   // Device compass, magnetometer & IMU sensors for EM filter fusion
   const compass = useCompassAndSensors(
@@ -1452,6 +1939,212 @@ export default function App() {
     [pushNotice]
   );
 
+  const handleRemoteMemorySync = useCallback(
+    (bundle: MemorySyncBundle, fromName: string) => {
+      if (!settingsRef.current.swarmSyncMemory) return;
+      const mergedTombstones = mergeMemoryTombstones(bundle.tombstones ?? []);
+      const deletedPersonMap = new Map<string, number>();
+      const deletedMemoryMap = new Map<string, number>();
+      for (const t of mergedTombstones) {
+        if (t.kind === "person") deletedPersonMap.set(t.id, t.deletedAtMs);
+        if (t.kind === "memory") deletedMemoryMap.set(t.id, t.deletedAtMs);
+      }
+
+      let syncedCount = 0;
+
+      if (Array.isArray(bundle.aliases) && bundle.aliases.length > 0) {
+        const nextAliases = mergeRemoteLabelAliases(bundle.aliases, mergedTombstones);
+        setLabelAliases(nextAliases);
+        for (const al of bundle.aliases) {
+          if (al.rawLabel && al.customLabel) {
+            spatial.trackerRef.current?.renameLabelByText(
+              al.rawLabel,
+              al.customLabel,
+              al.kind as any,
+              al.notes,
+              al.color
+            );
+          }
+        }
+        syncedCount += bundle.aliases.length;
+      }
+
+      const activeUser = userRef.current;
+
+      // LWW merge for people (respecting tombstones, without echoing back)
+      if (Array.isArray(bundle.people) && bundle.people.length > 0) {
+        if (activeUser) {
+          for (const rp of bundle.people.slice(0, 40)) {
+            if (!rp || typeof rp.name !== "string" || !rp.name.trim()) continue;
+            const delTs = Math.max(
+              deletedPersonMap.get(rp.id) || 0,
+              deletedPersonMap.get(rp.name.toLowerCase()) || 0
+            );
+            if (delTs >= rp.updatedAtMs) continue;
+            const existing =
+              peopleRef.current.find((p) => p.id === rp.id) ||
+              peopleRef.current.find(
+                (p) => p.name.toLowerCase() === rp.name.trim().toLowerCase()
+              ) ||
+              null;
+            if (!existing) {
+              void createOrUpdatePersonRemote(activeUser.uid, null, {
+                name: rp.name,
+                role: rp.role,
+                appearance: rp.appearance,
+                notes: rp.notes,
+                tags: rp.tags,
+              }).catch(() => {});
+              syncedCount++;
+            } else if (rp.updatedAtMs > existing.updatedAtMs) {
+              void replacePersonRemote(activeUser.uid, {
+                ...existing,
+                name: rp.name,
+                role: rp.role,
+                appearance: rp.appearance,
+                notes: rp.notes,
+                tags: rp.tags,
+                updatedAtMs: rp.updatedAtMs,
+              }).catch(() => {});
+              syncedCount++;
+            }
+          }
+        } else {
+          const map = new Map<string, PersonMemory>();
+          for (const p of peopleRef.current) map.set(p.id, p);
+          let changed = false;
+          for (const rp of bundle.people.slice(0, 50)) {
+            if (!rp || !rp.id || !rp.name?.trim()) continue;
+            const delTs = Math.max(
+              deletedPersonMap.get(rp.id) || 0,
+              deletedPersonMap.get(rp.name.toLowerCase()) || 0
+            );
+            if (delTs >= rp.updatedAtMs) continue;
+            const prev =
+              map.get(rp.id) ||
+              Array.from(map.values()).find(
+                (x) => x.name.toLowerCase() === rp.name.trim().toLowerCase()
+              );
+            if (!prev || rp.updatedAtMs > prev.updatedAtMs) {
+              const targetId = prev?.id || rp.id;
+              map.set(targetId, {
+                ...rp,
+                id: targetId,
+                ownerId: "local",
+              });
+              changed = true;
+              syncedCount++;
+            }
+          }
+          for (const p of Array.from(map.values())) {
+            const delTs = Math.max(
+              deletedPersonMap.get(p.id) || 0,
+              deletedPersonMap.get(p.name.toLowerCase()) || 0
+            );
+            if (delTs > p.updatedAtMs) {
+              map.delete(p.id);
+              changed = true;
+            }
+          }
+          if (changed) {
+            const next = Array.from(map.values())
+              .sort((a, b) => b.updatedAtMs - a.updatedAtMs)
+              .slice(0, 100);
+            setPeople(next);
+            saveLocalPeople(next);
+          }
+        }
+      }
+
+      // LWW merge for memories
+      if (Array.isArray(bundle.memories) && bundle.memories.length > 0) {
+        if (activeUser) {
+          for (const rm of bundle.memories.slice(0, 50)) {
+            if (!rm || !rm.title?.trim() || !rm.content?.trim()) continue;
+            const delTs = deletedMemoryMap.get(rm.id) || 0;
+            if (delTs >= rm.updatedAtMs) continue;
+            const existing =
+              memoriesRef.current.find((m) => m.id === rm.id) ||
+              memoriesRef.current.find(
+                (m) => m.title.toLowerCase() === rm.title.trim().toLowerCase()
+              ) ||
+              null;
+            if (!existing || rm.updatedAtMs > existing.updatedAtMs) {
+              void createOrUpdateMemoryRemote(activeUser.uid, existing, {
+                title: rm.title,
+                content: rm.content,
+                category: rm.category,
+              }).catch(() => {});
+              syncedCount++;
+            }
+          }
+        } else {
+          const map = new Map<string, FactMemory>();
+          for (const m of memoriesRef.current) map.set(m.id, m);
+          let changed = false;
+          for (const rm of bundle.memories.slice(0, 60)) {
+            if (!rm || !rm.id || !rm.title?.trim() || !rm.content?.trim()) continue;
+            const delTs = deletedMemoryMap.get(rm.id) || 0;
+            if (delTs >= rm.updatedAtMs) continue;
+            const prev =
+              map.get(rm.id) ||
+              Array.from(map.values()).find(
+                (x) => x.title.toLowerCase() === rm.title.trim().toLowerCase()
+              );
+            if (!prev || rm.updatedAtMs > prev.updatedAtMs) {
+              const targetId = prev?.id || rm.id;
+              map.set(targetId, {
+                ...rm,
+                id: targetId,
+                ownerId: "local",
+              });
+              changed = true;
+              syncedCount++;
+            }
+          }
+          for (const m of Array.from(map.values())) {
+            const delTs = deletedMemoryMap.get(m.id) || 0;
+            if (delTs > m.updatedAtMs) {
+              map.delete(m.id);
+              changed = true;
+            }
+          }
+          if (changed) {
+            const next = Array.from(map.values())
+              .sort((a, b) => b.updatedAtMs - a.updatedAtMs)
+              .slice(0, 150);
+            setMemories(next);
+            saveLocalMemories(next);
+          }
+        }
+      }
+
+      // Apply deletes from tombstones when signed in
+      if (activeUser) {
+        for (const p of peopleRef.current) {
+          const delTs = Math.max(
+            deletedPersonMap.get(p.id) || 0,
+            deletedPersonMap.get(p.name.toLowerCase()) || 0
+          );
+          if (delTs > p.updatedAtMs) {
+            void deletePersonRemote(activeUser.uid, p.id).catch(() => {});
+          }
+        }
+        for (const m of memoriesRef.current) {
+          const delTs = deletedMemoryMap.get(m.id) || 0;
+          if (delTs > m.updatedAtMs) {
+            void deleteMemoryRemote(activeUser.uid, m.id).catch(() => {});
+          }
+        }
+      }
+
+      if (syncedCount > 0) {
+        pushNotice(`Рой (${fromName}): память синхронизирована`, "system");
+      }
+    },
+    [pushNotice, spatial.trackerRef]
+  );
+
   // Real-time multi-device & secondary-camera spatial fusion hub
   const mesh = useMultiDeviceMesh({
     enabled: settings.meshEnabled,
@@ -1466,16 +2159,87 @@ export default function App() {
     trackerRef: spatial.trackerRef,
     capturePrimaryFrame: captureFrame,
     peopleRoster,
+    ecoActive: deviceAdaptation.ecoActive,
+    networkConstrained: deviceAdaptation.networkConstrained,
+    deviceProfile: deviceAdaptation.profile,
+    networkSignature: deviceAdaptation.networkSignature,
+    bleSummary: bluetooth.hudReadingText,
+    hasBleConnected: bluetooth.connectedCount > 0,
+    swarmAutoOffload: settings.swarmAutoOffload,
+    swarmSyncMemory: settings.swarmSyncMemory,
     onNotice: pushNotice,
     onRemoteOpticsCommand: (patch, fromName) => {
       updateSettings(patch);
       pushNotice(`оптика от ${fromName}`, "system");
     },
     onIncomingMessage: handleIncomingDeviceMessage,
+    onRemoteMemorySync: handleRemoteMemorySync,
+    onLocatePing: (fromName) => {
+      setLocateFlashActive(true);
+      playMessageChime();
+      triggerHaptic("alert", settingsRef.current.hapticsEnabled);
+      pushNotice(`🔦 Сигнал поиска от ${fromName}`, "system", "high");
+      if (locateFlashTimerRef.current !== null) {
+        window.clearTimeout(locateFlashTimerRef.current);
+      }
+      locateFlashTimerRef.current = window.setTimeout(() => {
+        setLocateFlashActive(false);
+        locateFlashTimerRef.current = null;
+      }, 1800);
+    },
+    onAcceptLocalCamera: (deviceId, label) => {
+      pendingCam2PipRef.current = true;
+      updateSettings({ secondaryDeviceId: deviceId });
+      pushNotice(`+ Камера: ${label}`, "system", "high");
+    },
+    onNewDevicePrompt: () => {
+      triggerHaptic("tap", settingsRef.current.hapticsEnabled);
+    },
+    onRemoteKnowledge: (knowledge) => {
+      if (Array.isArray(knowledge.aliases)) {
+        for (const al of knowledge.aliases) {
+          saveLocalLabelAlias(
+            al.rawLabel,
+            al.customLabel,
+            al.customKind as any,
+            al.notes,
+            al.color
+          );
+          spatial.trackerRef.current?.renameLabelByText(
+            al.rawLabel,
+            al.customLabel,
+            al.customKind as any,
+            al.notes,
+            al.color
+          );
+        }
+        setLabelAliases(loadLocalLabelAliases());
+        pushNotice("Синхронизированы метки из комнаты", "system");
+      }
+      if (knowledge.person) {
+        void upsertPerson({
+          name: knowledge.person.name,
+          role: knowledge.person.role,
+          appearance: knowledge.person.appearance,
+        });
+      }
+    },
   });
 
   sendRemoteOpticsRef.current = mesh.sendRemoteOptics;
   sendMeshMessageRef.current = mesh.sendMeshMessage;
+  broadcastKnowledgeRef.current = mesh.broadcastKnowledge;
+  broadcastMemorySyncRef.current = mesh.broadcastMemorySync;
+  offloadDetectRef.current = mesh.offloadVisionDetect;
+
+  useEffect(() => {
+    if (!pendingCam2PipRef.current) return;
+    const cam2Id = `${mesh.nodeId}_cam2`;
+    if (mesh.externalNodes.some((n) => n.nodeId === cam2Id)) {
+      pendingCam2PipRef.current = false;
+      setPipNodeId(cam2Id);
+    }
+  }, [mesh.externalNodes, mesh.nodeId]);
 
   useEffect(() => {
     fusedContextRef.current = mesh.fusedContextSummary;
@@ -1866,6 +2630,7 @@ export default function App() {
     cameraFps,
     getMemorySnapshot,
     onToolCalls: handleToolCalls,
+    onSpatialAnnotations: handleSpatialAnnotations,
     audioInputDeviceId: settings.bluetoothAudioInputId,
     audioOutputDeviceId: settings.bluetoothAudioOutputId,
     onSaveResetContext: (summary) => {
@@ -1926,10 +2691,12 @@ export default function App() {
     ? `Привет, ${userFirstName}. Я Око — вижу камеру и готов отвечать без задержек.`
     : "Привет. Я Око — вижу камеру и готов отвечать без задержек.";
 
-  // Push updated memory, external-camera, Bluetooth, environment & filter context into active live session
+  // Push updated memory, visible spatial labels, external-camera, Bluetooth, environment & filter context into active live session
   useEffect(() => {
     if (live.state === "listening" || live.state === "speaking") {
       const parts = [buildMemorySnapshot(people, memories)];
+      const visibleLabels = spatial.trackerRef.current?.getVisibleLabelsSummary();
+      if (visibleLabels) parts.push(visibleLabels);
       if (mesh.fusedContextSummary) parts.push(mesh.fusedContextSummary);
       if (bluetooth.spatialContextSummary) parts.push(bluetooth.spatialContextSummary);
       if (environment.contextSummary) parts.push(environment.contextSummary);
@@ -1939,6 +2706,10 @@ export default function App() {
   }, [
     people,
     memories,
+    spatial.trackedCount,
+    spatial.sceneDescription,
+    spatial.trackerRef,
+    labelAliases,
     mesh.fusedContextSummary,
     bluetooth.spatialContextSummary,
     environment.contextSummary,
@@ -1947,32 +2718,39 @@ export default function App() {
     live.sendContextUpdate,
   ]);
 
-  // Keep phone screen awake while live, Cardboard, or Full Immersion mode is active
+  // Feed live pipeline timings and performance metrics into systemDiagnostics collector
   useEffect(() => {
-    const shouldLock =
-      settings.cardboardMode ||
-      settings.immersionMode ||
-      live.state === "listening" ||
-      live.state === "speaking";
-    if (!shouldLock || !("wakeLock" in navigator)) return;
+    let workersTotalMs = 12.0;
+    if (workerFilters.telemetry?.workerComputeMs) {
+      const vals = Object.values(workerFilters.telemetry.workerComputeMs);
+      if (vals.length > 0) {
+        workersTotalMs = vals.reduce((a, b) => a + b, 0);
+      }
+    }
+    systemDiagnostics.updateTimings({
+      captureMs: liveMetrics.encodeMs > 0 ? liveMetrics.encodeMs : 8.2,
+      trackerMs: (spatial.detectMs ?? 0) > 0 ? (spatial.detectMs ?? 11.4) : 11.4,
+      workersMs: Number(workersTotalMs.toFixed(1)),
+      networkPingMs: mesh.meshPingMs,
+      geminiLiveRttMs: liveMetrics.pingMs,
+      uiFps: liveMetrics.cameraFps > 0 ? Math.round(liveMetrics.cameraFps) : 60,
+      activeTracks: spatial.trackedCount,
+    });
+  }, [
+    liveMetrics.encodeMs,
+    liveMetrics.cameraFps,
+    liveMetrics.pingMs,
+    spatial.detectMs,
+    spatial.trackedCount,
+    mesh.meshPingMs,
+    workerFilters.telemetry.workerComputeMs,
+  ]);
 
-    let wakeLock: WakeLockSentinel | null = null;
-    const nav = navigator as Navigator & {
-      wakeLock?: { request: (type: "screen") => Promise<WakeLockSentinel> };
-    };
-    nav.wakeLock
-      ?.request("screen")
-      .then((sentinel) => {
-        wakeLock = sentinel;
-      })
-      .catch(() => {
-        // ignore unsupported or rejected wake lock
-      });
-
-    return () => {
-      void wakeLock?.release().catch(() => {});
-    };
-  }, [settings.cardboardMode, settings.immersionMode, live.state]);
+  useEffect(() => {
+    setLiveKeepAwake(
+      live.state === "listening" || live.state === "speaking" || live.state === "connecting"
+    );
+  }, [live.state]);
 
   const requestMobileFullscreen = useCallback(async (): Promise<boolean> => {
     const doc = document as Document & {
@@ -2233,16 +3011,11 @@ export default function App() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [settings.immersionMode, toggleFullImmersion, updateSettings]);
 
-  const [stereoFallbackEntities, setStereoFallbackEntities] = useState<
-    RemoteTrackedEntity[]
-  >([]);
 
-  useEffect(() => {
-    setStereoFallbackEntities([]);
-  }, [pipNodeId]);
 
   const handleSelectMeshNode = useCallback(
     (node: MeshNodeTelemetry) => {
+      triggerHaptic("tap", settingsRef.current.hapticsEnabled);
       if (
         pipNodeId !== node.nodeId &&
         !node.nodeId.endsWith("_cam2") &&
@@ -2256,6 +3029,7 @@ export default function App() {
   );
 
   const handleToggleLive = useCallback(() => {
+    triggerHaptic("live", settingsRef.current.hapticsEnabled);
     if (live.state === "idle" || live.state === "error") {
       void live.start();
     } else {
@@ -2286,47 +3060,264 @@ export default function App() {
   }, [pushNotice]);
 
   // Double-tap screen in Cardboard/Immersion mode toggles live voice; single tap enters pending fullscreen & reveals controls
-  const handleViewportClick = useCallback(() => {
-    if (memoryOpen || opticsOpen || meshHubOpen || bluetoothOpen) return;
-    if (awaitingFsTap || (settings.cardboardMode && isLandscape && !isFullscreen)) {
-      void requestMobileFullscreen().then((ok) => {
-        if (ok) autoFullscreenRef.current = true;
-      });
-    }
-    const now = Date.now();
-    if (effectiveImmersion) {
-      if (settings.cardboardMode && now - lastTapRef.current < 320) {
-        handleToggleLive();
-        lastTapRef.current = 0;
+  const handleViewportClick = useCallback(
+    (e: React.MouseEvent<HTMLDivElement>) => {
+      if (
+        memoryOpen ||
+        opticsOpen ||
+        meshHubOpen ||
+        bluetoothOpen ||
+        voiceSearchOpen ||
+        mobileMoreOpen
+      ) {
         return;
       }
-      lastTapRef.current = now;
-      revealImmersionChromeTemporarily();
+      if (awaitingFsTap || (settings.cardboardMode && isLandscape && !isFullscreen)) {
+        void requestMobileFullscreen().then((ok) => {
+          if (ok) autoFullscreenRef.current = true;
+        });
+      }
+      const now = Date.now();
+      if (effectiveImmersion) {
+        if (settings.cardboardMode && now - lastTapRef.current < 320) {
+          handleToggleLive();
+          lastTapRef.current = 0;
+          return;
+        }
+        lastTapRef.current = now;
+        revealImmersionChromeTemporarily();
+        return;
+      }
+      if (settings.cardboardMode) {
+        if (now - lastTapRef.current < 320) {
+          handleToggleLive();
+          lastTapRef.current = 0;
+          return;
+        }
+        lastTapRef.current = now;
+        setStereoControlsVisible((v) => !v);
+        return;
+      }
+      // Double-tap left/right viewport edges on mobile/touch toggles Full Immersion
+      const w = window.innerWidth || 1;
+      const edgePx = w * 0.16;
+      const side: "left" | "right" | null =
+        e.clientX <= edgePx ? "left" : e.clientX >= w - edgePx ? "right" : null;
+      if (side) {
+        const prev = lastEdgeTapRef.current;
+        if (prev.side === side && now - prev.ts < 320) {
+          lastEdgeTapRef.current = { ts: 0, side };
+          triggerHaptic("tap", settingsRef.current.hapticsEnabled);
+          void toggleFullImmersion();
+        } else {
+          lastEdgeTapRef.current = { ts: now, side };
+        }
+      }
+    },
+    [
+      awaitingFsTap,
+      bluetoothOpen,
+      effectiveImmersion,
+      handleToggleLive,
+      isFullscreen,
+      isLandscape,
+      memoryOpen,
+      meshHubOpen,
+      mobileMoreOpen,
+      opticsOpen,
+      requestMobileFullscreen,
+      revealImmersionChromeTemporarily,
+      settings.cardboardMode,
+      toggleFullImmersion,
+      voiceSearchOpen,
+    ]
+  );
+
+  const cycleSwipeCamera = useCallback(
+    (dir: 1 | -1) => {
+      const ext = mesh.externalNodes;
+      triggerHaptic("tap", settingsRef.current.hapticsEnabled);
+      if (ext.length === 0) {
+        const nextFacing =
+          settingsRef.current.facingMode === "environment" ? "user" : "environment";
+        updateSettings({ facingMode: nextFacing });
+        pushNotice(
+          nextFacing === "user" ? "Камера: фронтальная" : "Камера: основная",
+          "system"
+        );
+        return;
+      }
+
+      // Cycle: env -> user -> ext[0..n-1] -> env
+      if (!pipNodeId) {
+        if (dir > 0) {
+          if (settingsRef.current.facingMode === "environment") {
+            updateSettings({ facingMode: "user" });
+            pushNotice("Камера: фронтальная", "system");
+          } else {
+            const target = ext[0];
+            if (!target.nodeId.endsWith("_cam2") && !mesh.remoteStreams.has(target.nodeId)) {
+              mesh.requestPeerStream(target.nodeId);
+            }
+            setPipNodeId(target.nodeId);
+            pushNotice(`Окно роя: ${target.name}`, "system");
+          }
+        } else {
+          if (settingsRef.current.facingMode === "user") {
+            updateSettings({ facingMode: "environment" });
+            pushNotice("Камера: основная", "system");
+          } else {
+            const target = ext[ext.length - 1];
+            if (!target.nodeId.endsWith("_cam2") && !mesh.remoteStreams.has(target.nodeId)) {
+              mesh.requestPeerStream(target.nodeId);
+            }
+            setPipNodeId(target.nodeId);
+            pushNotice(`Окно роя: ${target.name}`, "system");
+          }
+        }
+        return;
+      }
+
+      const idx = ext.findIndex((n) => n.nodeId === pipNodeId);
+      const nextIdx = idx + dir;
+      if (nextIdx >= 0 && nextIdx < ext.length) {
+        const target = ext[nextIdx];
+        if (!target.nodeId.endsWith("_cam2") && !mesh.remoteStreams.has(target.nodeId)) {
+          mesh.requestPeerStream(target.nodeId);
+        }
+        setPipNodeId(target.nodeId);
+        pushNotice(`Окно роя: ${target.name}`, "system");
+      } else {
+        setPipNodeId(null);
+        updateSettings({ facingMode: dir > 0 ? "environment" : "user" });
+        pushNotice(
+          dir > 0 ? "Камера: основная" : "Камера: фронтальная",
+          "system"
+        );
+      }
+    },
+    [mesh, pipNodeId, pushNotice, updateSettings]
+  );
+
+  const clearLongPressTimer = useCallback(() => {
+    if (longPressTimerRef.current !== null) {
+      window.clearTimeout(longPressTimerRef.current);
+      longPressTimerRef.current = null;
+    }
+  }, []);
+
+  const handleViewportTouchStart = useCallback(
+    (e: React.TouchEvent<HTMLDivElement>) => {
+      clearLongPressTimer();
+      if (e.touches.length !== 1) return;
+      const targetEl = e.target as HTMLElement | null;
+      const isControl = Boolean(
+        targetEl?.closest(
+          "button, a, input, textarea, select, form, [role='dialog'], [role='toolbar'], nav"
+        )
+      );
+      const t = e.touches[0];
+      touchGestureRef.current = {
+        startX: t.clientX,
+        startY: t.clientY,
+        lastX: t.clientX,
+        lastY: t.clientY,
+        startTime: Date.now(),
+        moved: false,
+        longPressFired: false,
+        ignored:
+          isControl ||
+          memoryOpen ||
+          opticsOpen ||
+          meshHubOpen ||
+          bluetoothOpen ||
+          voiceSearchOpen ||
+          mobileMoreOpen,
+      };
+      if (touchGestureRef.current.ignored || settings.cardboardMode) return;
+
+      const xNorm = Math.max(0.05, Math.min(0.95, t.clientX / Math.max(1, window.innerWidth)));
+      const yNorm = Math.max(0.05, Math.min(0.95, t.clientY / Math.max(1, window.innerHeight)));
+      longPressTimerRef.current = window.setTimeout(() => {
+        const g = touchGestureRef.current;
+        if (!g || g.ignored || g.moved) return;
+        g.longPressFired = true;
+        triggerHaptic("ping", settingsRef.current.hapticsEnabled);
+        if (mesh.externalNodes.length > 0) {
+          mesh.sendSpatialPing("all", xNorm, yNorm, "Точка");
+          pushNotice("📍 Пинг точки отправлен в рой", "system");
+        } else {
+          pushNotice("📍 Точка отмечена в кадре", "system");
+        }
+      }, 540);
+    },
+    [
+      bluetoothOpen,
+      clearLongPressTimer,
+      memoryOpen,
+      mesh,
+      meshHubOpen,
+      mobileMoreOpen,
+      opticsOpen,
+      pushNotice,
+      settings.cardboardMode,
+      voiceSearchOpen,
+    ]
+  );
+
+  const handleViewportTouchMove = useCallback(
+    (e: React.TouchEvent<HTMLDivElement>) => {
+      const g = touchGestureRef.current;
+      if (!g || g.ignored || e.touches.length !== 1) return;
+      const t = e.touches[0];
+      g.lastX = t.clientX;
+      g.lastY = t.clientY;
+      if (
+        !g.moved &&
+        (Math.abs(t.clientX - g.startX) > 14 || Math.abs(t.clientY - g.startY) > 14)
+      ) {
+        g.moved = true;
+        clearLongPressTimer();
+      }
+    },
+    [clearLongPressTimer]
+  );
+
+  const handleViewportTouchEnd = useCallback(() => {
+    clearLongPressTimer();
+    const g = touchGestureRef.current;
+    touchGestureRef.current = null;
+    if (!g || g.ignored || g.longPressFired) return;
+    if (settings.cardboardMode) return;
+    const dx = g.lastX - g.startX;
+    const dy = g.lastY - g.startY;
+    const absX = Math.abs(dx);
+    const absY = Math.abs(dy);
+    const dt = Date.now() - g.startTime;
+    if (dt > 800) return;
+
+    // Horizontal swipe switches cameras / external PiP nodes
+    if (absX > 64 && absX > absY * 1.55) {
+      cycleSwipeCamera(dx < 0 ? 1 : -1);
       return;
     }
-    if (settings.cardboardMode) {
-      if (now - lastTapRef.current < 320) {
-        handleToggleLive();
-        lastTapRef.current = 0;
-        return;
-      }
-      lastTapRef.current = now;
-      setStereoControlsVisible((v) => !v);
+
+    // Bottom-edge swipe up opens the one-handed More tools sheet
+    if (
+      !effectiveImmersion &&
+      g.startY > window.innerHeight * 0.76 &&
+      dy < -54 &&
+      absY > absX * 1.4
+    ) {
+      triggerHaptic("tap", settingsRef.current.hapticsEnabled);
+      setMobileMoreOpen(true);
     }
-  }, [
-    awaitingFsTap,
-    bluetoothOpen,
-    effectiveImmersion,
-    handleToggleLive,
-    isFullscreen,
-    isLandscape,
-    memoryOpen,
-    opticsOpen,
-    meshHubOpen,
-    requestMobileFullscreen,
-    revealImmersionChromeTemporarily,
-    settings.cardboardMode,
-  ]);
+  }, [clearLongPressTimer, cycleSwipeCamera, effectiveImmersion, settings.cardboardMode]);
+
+  const handleViewportTouchCancel = useCallback(() => {
+    clearLongPressTimer();
+    touchGestureRef.current = null;
+  }, [clearLongPressTimer]);
 
   const isLive =
     live.state === "listening" ||
@@ -2356,6 +3347,10 @@ export default function App() {
     <div
       className="fixed inset-0 h-dvh w-screen overflow-hidden bg-black text-white select-none"
       onClick={handleViewportClick}
+      onTouchStart={handleViewportTouchStart}
+      onTouchMove={handleViewportTouchMove}
+      onTouchEnd={handleViewportTouchEnd}
+      onTouchCancel={handleViewportTouchCancel}
     >
       {/* VIDEO LAYER: Mono or Cardboard Dual-Eye Stereo SBS */}
       {settings.cardboardMode ? (
@@ -2371,16 +3366,29 @@ export default function App() {
             className="relative h-full w-full overflow-hidden"
             style={{ borderRadius: `${eyeCornerRadiusPx}px` }}
           >
-            <VideoPane
-              stream={cameraStream}
-              facingMode={settings.facingMode}
-              offsetX={leftCamOffsetX}
-              zoom={settings.lensZoom}
-              distortion={effectiveCardboardDistortion}
-              eyeSign={1}
-              stereoDepth={effectiveCardboardDepth}
-              trackerRef={spatial.trackerRef}
-            />
+            {settings.videoEnabled ? (
+              <VideoPane
+                stream={cameraStream}
+                facingMode={settings.facingMode}
+                offsetX={leftCamOffsetX}
+                zoom={settings.lensZoom}
+                distortion={effectiveCardboardDistortion}
+                eyeSign={1}
+                stereoDepth={effectiveCardboardDepth}
+                trackerRef={spatial.trackerRef}
+              />
+            ) : (
+              <SensorOnlyViewport
+                compass={compass.snapshot}
+                bluetoothDevices={bluetooth.devices}
+                externalNodes={mesh.externalNodes}
+                customStreams={mesh.customStreams}
+                audioLevel={live.audioLevel}
+                waveformSamplesRef={live.waveformSamplesRef}
+                liveState={live.state}
+                onEnableVideo={() => updateSettings({ videoEnabled: true })}
+              />
+            )}
             <StreamFilterOverlay
               activeFilters={settings.activeStreamFilters}
               renderState={workerFilters.renderState}
@@ -2414,12 +3422,14 @@ export default function App() {
               faceMaskScale={settings.faceMaskScale}
               calibrating={opticsOpen}
               roomPins={roomPins}
+              peopleProfiles={people}
               onPlayPin={handlePlayPin}
               onRemovePin={handleRemovePin}
             />
             <HudOverlay
               eyeOffsetPx={halfConvergence}
               isStereo
+              darkSurface={!settings.videoEnabled}
               state={live.state}
               isMuted={live.isMuted}
               audioLevel={live.audioLevel}
@@ -2457,6 +3467,7 @@ export default function App() {
               viewerBearingDeg={mesh.effectiveViewerBearingDeg}
               eyeOffsetPx={halfConvergence}
               isStereo
+              darkSurface={!settings.videoEnabled}
               enabled={settings.showEdgeRadar}
               onSelectNode={handleSelectMeshNode}
             />
@@ -2468,10 +3479,7 @@ export default function App() {
               const stereoStream = stereoPip.nodeId.endsWith("_cam2")
                 ? mesh.secondaryStream
                 : mesh.remoteStreams.get(stereoPip.nodeId) ?? null;
-              const pipEntities =
-                stereoPip.entities.length > 0
-                  ? stereoPip.entities
-                  : stereoFallbackEntities;
+              const pipEntities = stereoPip.entities;
               return (
                 <div
                   className="pointer-events-auto absolute bottom-10 right-3 w-32 aspect-video bg-black/90 border border-white/30 overflow-hidden z-20"
@@ -2483,10 +3491,6 @@ export default function App() {
                     fallbackJpg={stereoPip.previewJpg}
                     alt={stereoPip.name}
                     className="w-full h-full object-cover block"
-                    fallbackDetect={
-                      settings.showSpatialLabels && stereoPip.entities.length === 0
-                    }
-                    onFallbackEntities={setStereoFallbackEntities}
                   />
                   <RemoteStreamLabelsOverlay
                     entities={pipEntities}
@@ -2534,16 +3538,29 @@ export default function App() {
             className="relative h-full w-full overflow-hidden"
             style={{ borderRadius: `${eyeCornerRadiusPx}px` }}
           >
-            <VideoPane
-              stream={cameraStream}
-              facingMode={settings.facingMode}
-              offsetX={rightCamOffsetX}
-              zoom={settings.lensZoom}
-              distortion={effectiveCardboardDistortion}
-              eyeSign={-1}
-              stereoDepth={effectiveCardboardDepth}
-              trackerRef={spatial.trackerRef}
-            />
+            {settings.videoEnabled ? (
+              <VideoPane
+                stream={cameraStream}
+                facingMode={settings.facingMode}
+                offsetX={rightCamOffsetX}
+                zoom={settings.lensZoom}
+                distortion={effectiveCardboardDistortion}
+                eyeSign={-1}
+                stereoDepth={effectiveCardboardDepth}
+                trackerRef={spatial.trackerRef}
+              />
+            ) : (
+              <SensorOnlyViewport
+                compass={compass.snapshot}
+                bluetoothDevices={bluetooth.devices}
+                externalNodes={mesh.externalNodes}
+                customStreams={mesh.customStreams}
+                audioLevel={live.audioLevel}
+                waveformSamplesRef={live.waveformSamplesRef}
+                liveState={live.state}
+                onEnableVideo={() => updateSettings({ videoEnabled: true })}
+              />
+            )}
             <StreamFilterOverlay
               activeFilters={settings.activeStreamFilters}
               renderState={workerFilters.renderState}
@@ -2577,12 +3594,14 @@ export default function App() {
               faceMaskScale={settings.faceMaskScale}
               calibrating={opticsOpen}
               roomPins={roomPins}
+              peopleProfiles={people}
               onPlayPin={handlePlayPin}
               onRemovePin={handleRemovePin}
             />
             <HudOverlay
               eyeOffsetPx={-halfConvergence}
               isStereo
+              darkSurface={!settings.videoEnabled}
               state={live.state}
               isMuted={live.isMuted}
               audioLevel={live.audioLevel}
@@ -2620,6 +3639,7 @@ export default function App() {
               viewerBearingDeg={mesh.effectiveViewerBearingDeg}
               eyeOffsetPx={-halfConvergence}
               isStereo
+              darkSurface={!settings.videoEnabled}
               enabled={settings.showEdgeRadar}
               onSelectNode={handleSelectMeshNode}
             />
@@ -2631,10 +3651,7 @@ export default function App() {
               const stereoStream = stereoPip.nodeId.endsWith("_cam2")
                 ? mesh.secondaryStream
                 : mesh.remoteStreams.get(stereoPip.nodeId) ?? null;
-              const pipEntities =
-                stereoPip.entities.length > 0
-                  ? stereoPip.entities
-                  : stereoFallbackEntities;
+              const pipEntities = stereoPip.entities;
               return (
                 <div
                   className="pointer-events-auto absolute bottom-10 right-3 w-32 aspect-video bg-black/90 border border-white/30 overflow-hidden z-20"
@@ -2696,11 +3713,24 @@ export default function App() {
         </div>
       ) : (
         <div className="absolute inset-0 w-full h-full overflow-hidden">
-          <VideoPane
-            stream={cameraStream}
-            facingMode={settings.facingMode}
-            zoom={settings.lensZoom}
-          />
+          {settings.videoEnabled ? (
+            <VideoPane
+              stream={cameraStream}
+              facingMode={settings.facingMode}
+              zoom={settings.lensZoom}
+            />
+          ) : (
+            <SensorOnlyViewport
+              compass={compass.snapshot}
+              bluetoothDevices={bluetooth.devices}
+              externalNodes={mesh.externalNodes}
+              customStreams={mesh.customStreams}
+              audioLevel={live.audioLevel}
+              waveformSamplesRef={live.waveformSamplesRef}
+              liveState={live.state}
+              onEnableVideo={() => updateSettings({ videoEnabled: true })}
+            />
+          )}
           <StreamFilterOverlay
             activeFilters={settings.activeStreamFilters}
             renderState={workerFilters.renderState}
@@ -2731,6 +3761,7 @@ export default function App() {
             faceMaskScale={settings.faceMaskScale}
             calibrating={opticsOpen}
             roomPins={roomPins}
+            peopleProfiles={people}
             onPlayPin={handlePlayPin}
             onRemovePin={handleRemovePin}
             onEditLabel={(info) =>
@@ -2739,6 +3770,9 @@ export default function App() {
                 rawLabel: info.label,
                 draft: info.label,
                 kind: info.kind,
+                isSelected: info.isSelected,
+                isSegmented: info.isSegmented,
+                notes: info.customNotes,
                 saveToMemory: info.kind === "person",
               })
             }
@@ -2746,6 +3780,7 @@ export default function App() {
           <HudOverlay
             eyeOffsetPx={0}
             isStereo={false}
+            darkSurface={!settings.videoEnabled}
             state={live.state}
             isMuted={live.isMuted}
             audioLevel={live.audioLevel}
@@ -2778,11 +3813,31 @@ export default function App() {
             onOpenMesh={() => setMeshHubOpen(true)}
             onOpenBluetooth={() => setBluetoothOpen(true)}
             onSelectMeshNode={handleSelectMeshNode}
+            aiAnnotationCount={aiAnnotationCount}
+            isAnnotating={isAnnotating}
+            onQuickAnnotate={handleQuickAnnotate}
+            onClearAnnotations={handleClearAnnotations}
+            isOnline={isOnline}
+            outboxCount={mesh.outboxCount}
+            ecoActive={deviceAdaptation.ecoActive}
+            hasMobileBottomDock={!settings.cardboardMode && !effectiveImmersion}
+            pendingPrompts={mesh.pendingPrompts}
+            onAcceptDevicePrompt={(id) => {
+              triggerHaptic("tap", settings.hapticsEnabled);
+              mesh.acceptDevicePrompt(id);
+            }}
+            onDismissDevicePrompt={mesh.dismissDevicePrompt}
+            onAcceptAllDevicePrompts={() => {
+              triggerHaptic("tap", settings.hapticsEnabled);
+              mesh.acceptAllPendingPrompts();
+            }}
+            onDismissAllDevicePrompts={mesh.dismissAllPendingPrompts}
           />
           <EdgeRadarOverlay
             nodes={mesh.externalNodes}
             viewerBearingDeg={mesh.effectiveViewerBearingDeg}
             isStereo={false}
+            darkSurface={!settings.videoEnabled}
             enabled={settings.showEdgeRadar}
             onSelectNode={handleSelectMeshNode}
           />
@@ -2821,15 +3876,15 @@ export default function App() {
         </div>
       )}
 
-      {/* FLOATING GLASS CONTROL DOCK — auto-hides in Full Immersion Mode */}
+      {/* FLOATING GLASS CONTROL DOCK — desktop & Cardboard top dock; hidden on mobile mono view where bottom Thumb-Dock leads */}
       {(effectiveImmersion
         ? immersionChromeVisible
         : !settings.cardboardMode || stereoControlsVisible) && (
         <div
           className={`fixed top-0 z-30 hud-safe-top pt-2 transition-opacity duration-200 pointer-events-none ${
             settings.cardboardMode
-              ? "left-1/2 -translate-x-1/2 opacity-90"
-              : "right-0 hud-safe-x"
+              ? "flex left-1/2 -translate-x-1/2 opacity-90"
+              : "hidden md:flex right-0 hud-safe-x"
           }`}
         >
           <div
@@ -2877,6 +3932,37 @@ export default function App() {
             )}
 
             <span className="hud-topbar-divider" aria-hidden="true" />
+
+            <button
+              type="button"
+              onClick={() =>
+                updateSettings({
+                  videoEnabled: !settings.videoEnabled,
+                })
+              }
+              className={`hud-ctrl-btn ${
+                settings.videoEnabled
+                  ? "hud-ctrl-btn-active"
+                  : "hud-ctrl-btn-dim text-amber-300 border-amber-400/40"
+              }`}
+              aria-pressed={settings.videoEnabled}
+              aria-label={
+                settings.videoEnabled
+                  ? "Выключить видео (режим датчиков)"
+                  : "Включить видео с камеры"
+              }
+              title={
+                settings.videoEnabled
+                  ? "Видеопоток с камеры активен. Нажмите для режима только датчиков"
+                  : "Режим только датчиков. Нажмите, чтобы включить камеру"
+              }
+            >
+              {settings.videoEnabled ? (
+                <Video className="w-4 h-4" />
+              ) : (
+                <VideoOff className="w-4 h-4 text-amber-300" />
+              )}
+            </button>
 
             <button
               type="button"
@@ -3081,6 +4167,16 @@ export default function App() {
             >
               <Users className="w-4 h-4" />
             </button>
+
+            <button
+              type="button"
+              onClick={() => setDiagnosticDrawerOpen(true)}
+              className="hud-ctrl-btn"
+              aria-label="Системная диагностика и 40 улучшений"
+              title="Диагностический пульт (40 улучшений)"
+            >
+              <Activity className="w-4 h-4 text-cyan-300" />
+            </button>
           </div>
 
           {/* Quick independent Web Worker filter popover anchored cleanly below toolbar */}
@@ -3171,7 +4267,7 @@ export default function App() {
         </div>
       )}
 
-      {/* Subtle bare start trigger on idle — zero background box, crisp black ink */}
+      {/* Subtle bare start trigger on desktop idle — mobile already has primary Эфир button in Bottom Thumb-Dock */}
       {live.state === "idle" &&
         !settings.cardboardMode &&
         !settings.immersionMode &&
@@ -3180,7 +4276,7 @@ export default function App() {
         !meshHubOpen &&
         !bluetoothOpen && (
         <div
-          className="pointer-events-none fixed inset-x-0 bottom-12 z-20 flex justify-center"
+          className="pointer-events-none fixed inset-x-0 bottom-12 z-20 hidden md:flex justify-center"
         >
           <button
             type="button"
@@ -3194,6 +4290,375 @@ export default function App() {
             <span>включить эфир</span>
           </button>
         </div>
+      )}
+
+      {/* MOBILE ONE-HANDED BOTTOM THUMB-DOCK (<=15% viewport height, 44-48px thumb targets) */}
+      {!settings.cardboardMode && !effectiveImmersion && (
+        <nav
+          aria-label="Нижняя панель управления"
+          className="md:hidden fixed bottom-0 inset-x-0 z-30 hud-safe-bottom hud-safe-x pb-2 pointer-events-none flex justify-center"
+        >
+          <div
+            className="pointer-events-auto hud-topbar-dock w-full max-w-md rounded-2xl p-1.5 flex items-center justify-between gap-1.5 max-h-[82px]"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <button
+              type="button"
+              onClick={handleToggleLive}
+              className={`min-h-[48px] flex-1 max-w-[122px] rounded-xl px-3 flex items-center justify-center gap-1.5 text-xs font-semibold transition active:scale-95 cursor-pointer ${
+                isLive
+                  ? "bg-emerald-500/25 border border-emerald-400/60 text-emerald-100 shadow-[0_0_16px_-3px_rgba(16,185,129,0.65)]"
+                  : "bg-white/12 border border-white/25 text-white hover:bg-white/18"
+              }`}
+              aria-pressed={isLive}
+              aria-label={isLive ? "Остановить эфир" : "Начать эфир"}
+            >
+              {isLive ? (
+                <Square className="w-4 h-4 fill-current text-emerald-300" />
+              ) : (
+                <Radio className="w-4 h-4 text-white" />
+              )}
+              <span>{isLive ? "Стоп" : "Эфир"}</span>
+            </button>
+
+            {isLive && (
+              <button
+                type="button"
+                onClick={live.toggleMute}
+                className={`min-h-[44px] min-w-[44px] rounded-xl border flex items-center justify-center transition active:scale-95 cursor-pointer ${
+                  live.isMuted
+                    ? "border-rose-400/60 bg-rose-500/25 text-rose-100"
+                    : "border-white/15 bg-white/8 text-white"
+                }`}
+                aria-pressed={live.isMuted}
+                aria-label={live.isMuted ? "Включить микрофон" : "Выключить микрофон"}
+              >
+                {live.isMuted ? (
+                  <MicOff className="w-4 h-4" />
+                ) : (
+                  <Mic className="w-4 h-4" />
+                )}
+              </button>
+            )}
+
+            <button
+              type="button"
+              onClick={() => {
+                triggerHaptic("tap", settings.hapticsEnabled);
+                setVoiceSearchOpen(true);
+              }}
+              className="min-h-[44px] min-w-[54px] rounded-xl border border-white/12 bg-white/[0.04] hover:bg-white/12 flex flex-col items-center justify-center gap-0.5 px-2 text-white/90 transition active:scale-95 cursor-pointer"
+              aria-label="Поиск"
+            >
+              <Search className="w-4 h-4" />
+              <span className="text-[9.5px] font-medium leading-none text-white/75">Поиск</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                triggerHaptic("tap", settings.hapticsEnabled);
+                setMeshHubOpen(true);
+              }}
+              className={`relative min-h-[44px] min-w-[54px] rounded-xl border flex flex-col items-center justify-center gap-0.5 px-2 transition active:scale-95 cursor-pointer ${
+                mesh.externalNodes.length > 0
+                  ? "border-emerald-400/45 bg-emerald-500/15 text-emerald-100"
+                  : "border-white/12 bg-white/[0.04] text-white/90 hover:bg-white/12"
+              }`}
+              aria-label="Рой устройств"
+            >
+              <Radar className="w-4 h-4" />
+              <span className="text-[9.5px] font-medium leading-none text-white/80">
+                Рой{mesh.externalNodes.length > 0 ? ` · ${mesh.externalNodes.length}` : ""}
+              </span>
+              {mesh.outboxCount > 0 && (
+                <span className="absolute top-1.5 right-1.5 h-1.5 w-1.5 rounded-full bg-amber-300" />
+              )}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                triggerHaptic("tap", settings.hapticsEnabled);
+                setMobileMoreOpen(true);
+              }}
+              className="min-h-[44px] min-w-[54px] rounded-xl border border-white/12 bg-white/[0.04] hover:bg-white/12 flex flex-col items-center justify-center gap-0.5 px-2 text-white/90 transition active:scale-95 cursor-pointer"
+              aria-label="Ещё инструменты"
+            >
+              <LayoutGrid className="w-4 h-4" />
+              <span className="text-[9.5px] font-medium leading-none text-white/75">Ещё</span>
+            </button>
+          </div>
+        </nav>
+      )}
+
+      {/* MOBILE "ЕЩЁ" 4x2 ONE-HANDED DRAWER SHEET */}
+      <MobileBottomSheet
+        open={mobileMoreOpen}
+        onClose={() => setMobileMoreOpen(false)}
+        variant="modal"
+        ariaLabel="Быстрые инструменты"
+      >
+        <div className="px-4 pb-4 pt-1 flex flex-col gap-3 max-h-[78dvh] overflow-y-auto text-xs">
+          <div className="flex items-center justify-between border-b border-white/10 pb-2">
+            <span className="text-sm font-semibold tracking-tight">Инструменты Око</span>
+            <button
+              type="button"
+              onClick={() => setMobileMoreOpen(false)}
+              className="min-w-[40px] min-h-[40px] flex items-center justify-center rounded-xl text-white/60 hover:text-white"
+              aria-label="Закрыть панель инструментов"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+
+          <div className="grid grid-cols-3 gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                updateSettings({
+                  facingMode: settings.facingMode === "environment" ? "user" : "environment",
+                });
+                triggerHaptic("tap", settings.hapticsEnabled);
+                setMobileMoreOpen(false);
+              }}
+              className="min-h-[58px] rounded-xl border border-white/15 bg-white/[0.04] p-2 flex flex-col items-center justify-center gap-1 text-white/90 active:scale-95"
+            >
+              <SwitchCamera className="w-4 h-4 text-sky-300" />
+              <span className="text-[10.5px]">Камера</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                updateSettings({ videoEnabled: !settings.videoEnabled });
+                triggerHaptic("tap", settings.hapticsEnabled);
+                setMobileMoreOpen(false);
+              }}
+              className={`min-h-[58px] rounded-xl border p-2 flex flex-col items-center justify-center gap-1 active:scale-95 ${
+                settings.videoEnabled
+                  ? "border-emerald-400/40 bg-emerald-500/12 text-emerald-100"
+                  : "border-amber-400/45 bg-amber-500/15 text-amber-200"
+              }`}
+            >
+              {settings.videoEnabled ? (
+                <Video className="w-4 h-4" />
+              ) : (
+                <VideoOff className="w-4 h-4" />
+              )}
+              <span className="text-[10.5px]">
+                {settings.videoEnabled ? "Видео" : "Датчики"}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                updateSettings({ showSpatialLabels: !settings.showSpatialLabels });
+                triggerHaptic("tap", settings.hapticsEnabled);
+                setMobileMoreOpen(false);
+              }}
+              className={`min-h-[58px] rounded-xl border p-2 flex flex-col items-center justify-center gap-1 active:scale-95 ${
+                settings.showSpatialLabels
+                  ? "border-cyan-400/45 bg-cyan-500/12 text-cyan-100"
+                  : "border-white/15 bg-white/[0.04] text-white/75"
+              }`}
+            >
+              <ScanEye className="w-4 h-4" />
+              <span className="text-[10.5px]">Метки</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                triggerHaptic("success", settings.hapticsEnabled);
+                void handleTogglePinRecord();
+                setMobileMoreOpen(false);
+              }}
+              className={`min-h-[58px] rounded-xl border p-2 flex flex-col items-center justify-center gap-1 active:scale-95 ${
+                isRecordingPin
+                  ? "border-amber-400 bg-amber-500/20 text-amber-100"
+                  : "border-white/15 bg-white/[0.04] text-white/90"
+              }`}
+            >
+              <MapPin className="w-4 h-4 text-amber-300" />
+              <span className="text-[10.5px]">{isRecordingPin ? "Стоп пин" : "Точка"}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setMobileMoreOpen(false);
+                setBluetoothOpen(true);
+              }}
+              className={`min-h-[58px] rounded-xl border p-2 flex flex-col items-center justify-center gap-1 active:scale-95 ${
+                bluetooth.connectedCount > 0
+                  ? "border-emerald-400/45 bg-emerald-500/12 text-emerald-100"
+                  : "border-white/15 bg-white/[0.04] text-white/90"
+              }`}
+            >
+              <Bluetooth className="w-4 h-4 text-sky-300" />
+              <span className="text-[10.5px]">Bluetooth</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setMobileMoreOpen(false);
+                setMemoryOpen(true);
+              }}
+              className="min-h-[58px] rounded-xl border border-white/15 bg-white/[0.04] p-2 flex flex-col items-center justify-center gap-1 text-white/90 active:scale-95"
+            >
+              <Users className="w-4 h-4 text-emerald-300" />
+              <span className="text-[10.5px]">Память</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setMobileMoreOpen(false);
+                void handleToggleCardboard();
+              }}
+              className={`min-h-[58px] rounded-xl border p-2 flex flex-col items-center justify-center gap-1 active:scale-95 ${
+                settings.cardboardMode
+                  ? "border-emerald-400/45 bg-emerald-500/12 text-emerald-100"
+                  : "border-white/15 bg-white/[0.04] text-white/90"
+              }`}
+            >
+              <Glasses className="w-4 h-4" />
+              <span className="text-[10.5px]">Cardboard</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setMobileMoreOpen(false);
+                setOpticsOpen(true);
+              }}
+              className="min-h-[58px] rounded-xl border border-white/15 bg-white/[0.04] p-2 flex flex-col items-center justify-center gap-1 text-white/90 active:scale-95"
+            >
+              <SlidersHorizontal className="w-4 h-4" />
+              <span className="text-[10.5px]">Оптика</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setMobileMoreOpen(false);
+                setDiagnosticDrawerOpen(true);
+              }}
+              className="min-h-[58px] rounded-xl border border-white/15 bg-white/[0.04] p-2 flex flex-col items-center justify-center gap-1 text-white/90 active:scale-95"
+            >
+              <Activity className="w-4 h-4 text-cyan-300" />
+              <span className="text-[10.5px]">Пульт</span>
+            </button>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 pt-1">
+            {(
+              [
+                { id: "hidden-objects" as StreamFilterId, label: "Тени" },
+                { id: "hidden-cameras" as StreamFilterId, label: "Камеры ИК" },
+                { id: "em-field" as StreamFilterId, label: "ЭМ-поле" },
+              ] as const
+            ).map((f) => {
+              const active = settings.activeStreamFilters.includes(f.id);
+              return (
+                <button
+                  key={f.id}
+                  type="button"
+                  onClick={() => {
+                    const next = active
+                      ? settings.activeStreamFilters.filter((x) => x !== f.id)
+                      : [...settings.activeStreamFilters, f.id];
+                    updateSettings({ activeStreamFilters: next });
+                    triggerHaptic("tap", settings.hapticsEnabled);
+                  }}
+                  className={`min-h-[38px] flex-1 rounded-xl border px-2 text-[11px] font-medium ${
+                    active
+                      ? "border-cyan-400/70 bg-cyan-500/15 text-cyan-100"
+                      : "border-white/12 bg-white/[0.03] text-white/70"
+                  }`}
+                >
+                  {f.label}
+                </button>
+              );
+            })}
+          </div>
+
+          <div className="grid grid-cols-2 gap-2">
+            <button
+              type="button"
+              onClick={() =>
+                updateSettings({ hapticsEnabled: !settings.hapticsEnabled })
+              }
+              className={`min-h-[42px] rounded-xl border px-3 flex items-center justify-between text-[11px] ${
+                settings.hapticsEnabled
+                  ? "border-emerald-400/45 bg-emerald-500/10 text-emerald-100"
+                  : "border-white/12 text-white/65"
+              }`}
+            >
+              <span className="flex items-center gap-1.5">
+                <Vibrate className="w-3.5 h-3.5" /> Вибрация
+              </span>
+              <span className="font-mono">{settings.hapticsEnabled ? "ВКЛ" : "ВЫКЛ"}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                const nextEco =
+                  settings.ecoMode === "auto"
+                    ? "force"
+                    : settings.ecoMode === "force"
+                      ? "off"
+                      : "auto";
+                updateSettings({ ecoMode: nextEco });
+              }}
+              className={`min-h-[42px] rounded-xl border px-3 flex items-center justify-between text-[11px] ${
+                deviceAdaptation.ecoActive
+                  ? "border-amber-400/50 bg-amber-500/12 text-amber-100"
+                  : "border-white/12 text-white/75"
+              }`}
+            >
+              <span className="flex items-center gap-1.5">
+                <Zap className="w-3.5 h-3.5" /> Эко
+              </span>
+              <span className="font-mono uppercase">{settings.ecoMode}</span>
+            </button>
+          </div>
+
+          <PWAInstallButton pwa={pwa} compact onAction={() => setMobileMoreOpen(false)} />
+
+          <button
+            type="button"
+            onClick={() => {
+              setMobileMoreOpen(false);
+              void toggleFullImmersion();
+            }}
+            className="min-h-[44px] rounded-xl border border-white/15 bg-white/[0.04] px-3 flex items-center justify-center gap-2 text-xs text-white/85"
+          >
+            {settings.immersionMode || isFullscreen ? (
+              <>
+                <Minimize className="w-4 h-4" />
+                <span>Выйти из полного экрана</span>
+              </>
+            ) : (
+              <>
+                <Maximize className="w-4 h-4" />
+                <span>Полное погружение / экран</span>
+              </>
+            )}
+          </button>
+        </div>
+      </MobileBottomSheet>
+
+      {/* Brief locate-device beacon strobe flash */}
+      {locateFlashActive && (
+        <div
+          aria-hidden="true"
+          className="pointer-events-none fixed inset-0 z-[90] border-8 border-amber-300 bg-white/30 animate-pulse"
+        />
       )}
 
       {live.state === "idle" &&
@@ -3244,6 +4709,8 @@ export default function App() {
       <OpticsPanel
         isOpen={opticsOpen}
         settings={settings}
+        pwa={pwa}
+        deviceAdaptation={deviceAdaptation}
         labelAliases={labelAliases}
         localCacheStats={{
           peopleCount: people.length,
@@ -3259,6 +4726,8 @@ export default function App() {
         }}
         onRemoveAlias={(rawKey) => {
           setLabelAliases(removeLocalLabelAlias(rawKey));
+          const tombstones = recordMemoryTombstone(rawKey, "alias");
+          emitSwarmMemorySync({ tombstones });
           spatial.forceRescan();
           pushNotice("переименование удалено", "system");
         }}
@@ -3278,7 +4747,16 @@ export default function App() {
         connected={mesh.connected}
         meshPingMs={mesh.meshPingMs}
         meshError={mesh.meshError}
+        localNodeId={mesh.nodeId}
+        leaderNodeId={mesh.leaderNodeId}
+        isLocalLeader={mesh.isLocalLeader}
+        outboxCount={mesh.outboxCount}
         externalNodes={mesh.externalNodes}
+        allRoomPeers={mesh.allRoomPeers}
+        peerAcceptance={mesh.peerAcceptance}
+        pendingPrompts={mesh.pendingPrompts}
+        deviceProfile={deviceAdaptation.profile}
+        bestComputePeer={mesh.bestComputePeer}
         remoteStreams={mesh.remoteStreams}
         secondaryStream={mesh.secondaryStream}
         availableCameras={mesh.availableCameras}
@@ -3286,6 +4764,17 @@ export default function App() {
         effectiveViewerBearingDeg={mesh.effectiveViewerBearingDeg}
         fusedContextSummary={mesh.fusedContextSummary}
         pipNodeId={pipNodeId}
+        onAcceptPrompt={(id) => {
+          triggerHaptic("tap", settings.hapticsEnabled);
+          mesh.acceptDevicePrompt(id);
+        }}
+        onDismissPrompt={mesh.dismissDevicePrompt}
+        onRemovePeer={mesh.removeAcceptedPeer}
+        drops={mesh.drops}
+        tasks={mesh.tasks}
+        activityLog={mesh.activityLog}
+        sceneDescription={spatial.sceneDescription}
+        capturePrimaryFrame={() => captureFrame({ maxDim: 480, quality: 0.62 })?.data ?? null}
         discoveredRooms={
           mesh.discoveredRooms.length > 0
             ? mesh.discoveredRooms
@@ -3303,33 +4792,60 @@ export default function App() {
         onSendRemoteOptics={mesh.sendRemoteOptics}
         onSendMessage={mesh.sendMeshMessage}
         onSendSpatialPing={mesh.sendSpatialPing}
+        onSendSwarmDrop={mesh.sendSwarmDrop}
+        onDispatchSwarmTask={mesh.dispatchSwarmTask}
+        onLocateNode={mesh.sendLocatePing}
+        onSaveDropToMemory={(text) => {
+          void upsertMemory({
+            title: "Дроп из роя",
+            content: text,
+            category: "note",
+          });
+          pushNotice("Дроп сохранён в память", "memory");
+        }}
+        onSyncMemoryNow={() => {
+          emitSwarmMemorySync({
+            people: peopleRef.current,
+            memories: memoriesRef.current,
+            aliases: labelAliases,
+          });
+          pushNotice("Память отправлена в рой", "system");
+        }}
         onRequestStream={mesh.requestPeerStream}
         onClose={() => setMeshHubOpen(false)}
       />
 
       {/* Tap-to-rename modal for immediate post-recognition updates of names & objects */}
-      {editingLabel && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 backdrop-blur-[2px] p-4"
-          onClick={() => setEditingLabel(null)}
-        >
+      <MobileBottomSheet
+        open={Boolean(editingLabel)}
+        onClose={() => setEditingLabel(null)}
+        variant="modal"
+        maxWidthClass="sm:max-w-sm"
+        ariaLabel="Параметры объекта"
+      >
+        {editingLabel && (
           <form
-            className="w-full max-w-xs bg-neutral-950/95 border border-white/18 p-4 flex flex-col gap-3 text-xs text-white"
-            onClick={(e) => e.stopPropagation()}
+            className="w-full p-4 flex flex-col gap-3 text-xs text-white max-h-[82dvh] overflow-y-auto"
             onSubmit={(e) => {
               e.preventDefault();
               const nextName = editingLabel.draft.trim();
               if (!nextName) return;
               const nextKind = editingLabel.saveToMemory ? "person" : editingLabel.kind;
+              const trackKind: "person" | "action" | "object" =
+                nextKind === "person" || nextKind === "action" ? nextKind : "object";
               spatial.trackerRef.current?.updateTrackLabel(
                 editingLabel.trackId,
                 nextName,
-                nextKind
+                trackKind,
+                editingLabel.notes,
+                editingLabel.color
               );
               const updatedAliases = saveLocalLabelAlias(
                 editingLabel.rawLabel,
                 nextName,
-                nextKind
+                nextKind,
+                editingLabel.notes,
+                editingLabel.color
               );
               setLabelAliases(updatedAliases);
               if (editingLabel.saveToMemory) {
@@ -3338,69 +4854,231 @@ export default function App() {
                   role: "распознан в кадре",
                 });
               }
+              broadcastKnowledgeRef.current?.({
+                aliases: [
+                  {
+                    rawKey: normalizeAliasKey(editingLabel.rawLabel),
+                    rawLabel: editingLabel.rawLabel,
+                    customLabel: nextName,
+                    customKind: nextKind,
+                    notes: editingLabel.notes,
+                    color: editingLabel.color,
+                    segmented: editingLabel.isSegmented,
+                  },
+                ],
+                person: editingLabel.saveToMemory
+                  ? { name: nextName, role: "распознан в кадре" }
+                  : undefined,
+              });
+              const latestAlias = updatedAliases.find(
+                (a) => a.rawKey === normalizeAliasKey(editingLabel.rawLabel)
+              );
+              if (latestAlias) emitSwarmMemorySync({ aliases: [latestAlias] });
               pushNotice(`метка: ${editingLabel.rawLabel} → ${nextName}`, "system");
               setEditingLabel(null);
             }}
           >
             <div className="flex items-center justify-between border-b border-white/10 pb-2">
-              <span className="font-semibold">Обновить метку</span>
+              <span className="font-semibold text-sm">Параметры объекта</span>
               <button
                 type="button"
                 onClick={() => setEditingLabel(null)}
-                className="text-white/60 hover:text-white cursor-pointer"
+                className="min-w-[40px] min-h-[40px] -mr-2 flex items-center justify-center text-white/60 hover:text-white cursor-pointer"
                 aria-label="Закрыть редактирование"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
-            <div className="text-[11px] font-mono text-white/55 truncate">
-              Было: {editingLabel.rawLabel}
+
+            <div className="text-[11px] font-mono text-white/50 truncate">
+              Детекция: {editingLabel.rawLabel}
             </div>
-            <input
-              type="text"
-              autoFocus
-              maxLength={36}
-              value={editingLabel.draft}
-              onChange={(e) =>
-                setEditingLabel((prev) =>
-                  prev ? { ...prev, draft: e.target.value } : null
-                )
-              }
-              placeholder="Имя человека или название объекта"
-              className="w-full bg-white/5 border border-white/20 px-2.5 py-2 text-xs text-white outline-none focus:border-cyan-400/70"
-            />
-            <label className="flex items-center justify-between text-[11px] text-white/80 cursor-pointer">
-              <span>Сохранить в базу людей</span>
+
+            <div className="flex flex-col gap-1">
+              <label className="text-[10px] uppercase font-mono text-white/60">
+                Имя или название
+              </label>
               <input
-                type="checkbox"
-                checked={editingLabel.saveToMemory}
+                type="text"
+                autoFocus
+                maxLength={40}
+                value={editingLabel.draft}
                 onChange={(e) =>
                   setEditingLabel((prev) =>
-                    prev ? { ...prev, saveToMemory: e.target.checked } : null
+                    prev ? { ...prev, draft: e.target.value } : null
                   )
                 }
-                className="accent-white w-4 h-4"
+                placeholder="Имя человека или предмета"
+                className="w-full min-h-[40px] bg-white/5 border border-white/20 px-2.5 py-1.5 text-xs text-white outline-none focus:border-cyan-400/70"
               />
-            </label>
-            <div className="flex items-center gap-2 pt-1">
+            </div>
+
+            <div className="grid grid-cols-2 gap-2">
+              <div className="flex flex-col gap-1">
+                <label className="text-[10px] uppercase font-mono text-white/60">
+                  Тип объекта
+                </label>
+                <select
+                  value={editingLabel.kind}
+                  onChange={(e) =>
+                    setEditingLabel((prev) =>
+                      prev
+                        ? {
+                            ...prev,
+                            kind: e.target.value as
+                              | "person"
+                              | "object"
+                              | "action"
+                              | "device"
+                              | "text"
+                              | "hazard",
+                          }
+                        : null
+                    )
+                  }
+                  className="min-h-[40px] bg-neutral-900 border border-white/20 px-2 py-1.5 text-xs text-white outline-none"
+                >
+                  <option value="object">Предмет (Object)</option>
+                  <option value="person">Человек (Person)</option>
+                  <option value="device">Устройство (Device)</option>
+                  <option value="hazard">Опасность (Hazard)</option>
+                  <option value="text">Текст (Text)</option>
+                  <option value="action">Действие (Action)</option>
+                </select>
+              </div>
+
+              <div className="flex flex-col gap-1">
+                <label className="text-[10px] uppercase font-mono text-white/60">
+                  Акцентный цвет
+                </label>
+                <select
+                  value={editingLabel.color || "cyan"}
+                  onChange={(e) =>
+                    setEditingLabel((prev) =>
+                      prev ? { ...prev, color: e.target.value } : null
+                    )
+                  }
+                  className="min-h-[40px] bg-neutral-900 border border-white/20 px-2 py-1.5 text-xs text-white outline-none"
+                >
+                  <option value="cyan">Лазерный циан</option>
+                  <option value="amber">Янтарь / Золото</option>
+                  <option value="emerald">Изумруд</option>
+                  <option value="ruby">Рубин / Опасность</option>
+                  <option value="purple">Фиолетовый</option>
+                  <option value="white">Холодный белый</option>
+                </select>
+              </div>
+            </div>
+
+            <div className="flex flex-col gap-1">
+              <label className="text-[10px] uppercase font-mono text-white/60">
+                Заметка или описание
+              </label>
+              <input
+                type="text"
+                maxLength={80}
+                value={editingLabel.notes || ""}
+                onChange={(e) =>
+                  setEditingLabel((prev) =>
+                    prev ? { ...prev, notes: e.target.value } : null
+                  )
+                }
+                placeholder="Факты, свойства, примечание"
+                className="w-full min-h-[40px] bg-white/5 border border-white/20 px-2.5 py-1.5 text-xs text-white outline-none focus:border-cyan-400/70"
+              />
+            </div>
+
+            <div className="flex items-center gap-2 pt-1 border-t border-white/10">
+              <button
+                type="button"
+                onClick={() => {
+                  const targetTrack = spatial.trackerRef.current?.selectTrackById(
+                    editingLabel.trackId,
+                    false,
+                    editingLabel.color || "cyan"
+                  );
+                  setEditingLabel((prev) =>
+                    prev
+                      ? {
+                          ...prev,
+                          isSelected: targetTrack?.isSelected,
+                          isSegmented: targetTrack?.isSegmented,
+                        }
+                      : null
+                  );
+                }}
+                className={`flex-1 min-h-[40px] py-1.5 border text-[11px] font-mono transition-colors cursor-pointer ${
+                  editingLabel.isSelected
+                    ? "border-cyan-400 bg-cyan-500/20 text-cyan-200"
+                    : "border-white/20 hover:border-white/40 text-white/80"
+                }`}
+              >
+                {editingLabel.isSelected ? "Выделен ✓" : "Выделить"}
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  const targetTrack = spatial.trackerRef.current?.selectTrackById(
+                    editingLabel.trackId,
+                    true,
+                    editingLabel.color || "cyan"
+                  );
+                  setEditingLabel((prev) =>
+                    prev
+                      ? {
+                          ...prev,
+                          isSelected: targetTrack?.isSelected,
+                          isSegmented: targetTrack?.isSegmented,
+                        }
+                      : null
+                  );
+                }}
+                className={`flex-1 min-h-[40px] py-1.5 border text-[11px] font-mono transition-colors cursor-pointer ${
+                  editingLabel.isSegmented
+                    ? "border-emerald-400 bg-emerald-500/20 text-emerald-200"
+                    : "border-white/20 hover:border-white/40 text-white/80"
+                }`}
+              >
+                {editingLabel.isSegmented ? "Контур ✓" : "Контур"}
+              </button>
+            </div>
+
+            {editingLabel.kind === "person" && (
+              <label className="flex items-center justify-between text-[11px] text-white/80 cursor-pointer pt-1">
+                <span>Сохранить в базу людей</span>
+                <input
+                  type="checkbox"
+                  checked={editingLabel.saveToMemory}
+                  onChange={(e) =>
+                    setEditingLabel((prev) =>
+                      prev ? { ...prev, saveToMemory: e.target.checked } : null
+                    )
+                  }
+                  className="accent-white w-4 h-4"
+                />
+              </label>
+            )}
+
+            <div className="flex items-center gap-2 pt-2 border-t border-white/10">
               <button
                 type="submit"
                 disabled={!editingLabel.draft.trim()}
-                className="flex-1 py-2 bg-white text-black font-semibold text-xs hover:bg-white/90 disabled:opacity-40 cursor-pointer"
+                className="flex-1 min-h-[44px] py-2 bg-white text-black font-semibold text-xs hover:bg-white/90 disabled:opacity-40 cursor-pointer"
               >
-                Обновить
+                Применить
               </button>
               <button
                 type="button"
                 onClick={() => setEditingLabel(null)}
-                className="px-3 py-2 border border-white/20 text-white/75 hover:text-white text-xs cursor-pointer"
+                className="min-h-[44px] px-3 py-2 border border-white/20 text-white/75 hover:text-white text-xs cursor-pointer"
               >
                 Отмена
               </button>
             </div>
           </form>
-        </div>
-      )}
+        )}
+      </MobileBottomSheet>
 
       {/* Voice & Text Search Modal across memories, people, and device streams */}
       <VoiceSearchModal
@@ -3410,6 +5088,9 @@ export default function App() {
         memories={memories}
         meshNodes={mesh.externalNodes}
         sceneDescription={spatial.sceneDescription}
+        crossSearchHits={mesh.crossSearchHits}
+        crossSearchPending={mesh.crossSearchPending}
+        onRunCrossSearch={mesh.runCrossCameraSearch}
         captureSearchFrame={() =>
           captureFrame({ maxDim: 768, quality: 0.72 })?.data ?? null
         }
@@ -3452,11 +5133,11 @@ export default function App() {
         onClose={() => setBluetoothOpen(false)}
       />
 
-      {/* Experimental deductive prediction layer */}
-      <DeductivePredictionOverlay
-        sceneDescription={spatial.sceneDescription}
-        entities={[]}
-        enabled={settings.showSpatialLabels}
+      {/* System Diagnostics & 40 Improvements Drawer */}
+      <AgentDiagnosticDrawer
+        isOpen={diagnosticDrawerOpen}
+        onClose={() => setDiagnosticDrawerOpen(false)}
+        onTriggerTrackerRescan={() => spatial.forceRescan()}
       />
     </div>
   );

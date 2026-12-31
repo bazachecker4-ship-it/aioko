@@ -36,9 +36,17 @@ const QUALITY_BY_RES: Record<VisionResolution, number> = {
   512: 0.6,
 };
 
+export interface AdaptiveCameraConstraints {
+  maxWidth?: number;
+  maxHeight?: number;
+  idealFps?: number;
+}
+
 export function useCameraStream(
   facingMode: "environment" | "user",
-  visionResolution: VisionResolution
+  visionResolution: VisionResolution,
+  enabled: boolean = true,
+  adaptiveConstraints?: AdaptiveCameraConstraints
 ): UseCameraStreamResult {
   const [stream, setStream] = useState<MediaStream | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -49,6 +57,11 @@ export function useCameraStream(
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const ctxRef = useRef<CanvasRenderingContext2D | null>(null);
   const visionResRef = useRef<VisionResolution>(visionResolution);
+  const idealWidth = adaptiveConstraints?.maxWidth ?? 960;
+  const idealHeight = adaptiveConstraints?.maxHeight ?? 540;
+  const idealFps = adaptiveConstraints?.idealFps ?? 60;
+  const adaptiveRef = useRef({ idealWidth, idealHeight, idealFps });
+  adaptiveRef.current = { idealWidth, idealHeight, idealFps };
 
   useEffect(() => {
     visionResRef.current = visionResolution;
@@ -72,16 +85,18 @@ export function useCameraStream(
     stopCurrentStream();
     setError(null);
 
+    const { idealWidth: reqW, idealHeight: reqH, idealFps: reqFps } = adaptiveRef.current;
+
     try {
       let media: MediaStream;
       try {
-        // Low-latency >=30 FPS capture for smooth live WebRTC & Cardboard pass-through
+        // Low-latency adaptive FPS & resolution for smooth live WebRTC & Cardboard pass-through
         media = await navigator.mediaDevices.getUserMedia({
           video: {
             facingMode: { ideal: facingMode },
-            width: { ideal: 960 },
-            height: { ideal: 540 },
-            frameRate: { min: 30, ideal: 60 },
+            width: { ideal: reqW },
+            height: { ideal: reqH },
+            frameRate: { min: Math.min(24, reqFps), ideal: reqFps },
           },
           audio: false,
         });
@@ -128,7 +143,26 @@ export function useCameraStream(
     }
   }, [facingMode, stopCurrentStream]);
 
+  // Smoothly adapt live video track constraints when device capability tier changes without restarting hardware
   useEffect(() => {
+    const vTrack = streamRef.current?.getVideoTracks()[0];
+    if (!vTrack || typeof vTrack.applyConstraints !== "function") return;
+    void vTrack
+      .applyConstraints({
+        width: { ideal: idealWidth },
+        height: { ideal: idealHeight },
+        frameRate: { min: Math.min(24, idealFps), ideal: idealFps },
+      })
+      .catch(() => {
+        // ignore if device driver prefers fixed sensor mode
+      });
+  }, [idealWidth, idealHeight, idealFps, stream]);
+
+  useEffect(() => {
+    if (!enabled) {
+      stopCurrentStream();
+      return;
+    }
     void startCamera();
     return () => {
       stopCurrentStream();
@@ -136,7 +170,7 @@ export function useCameraStream(
         hiddenVideoRef.current.srcObject = null;
       }
     };
-  }, [startCamera, stopCurrentStream]);
+  }, [enabled, startCamera, stopCurrentStream]);
 
   // Real camera FPS measurement using requestVideoFrameCallback when available
   useEffect(() => {

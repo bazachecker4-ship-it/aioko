@@ -12,6 +12,7 @@ import {
 } from "lucide-react";
 import type { User } from "firebase/auth";
 import type { FactMemory, MemoryCategory, PersonMemory } from "../types";
+import { MobileBottomSheet } from "./MobileBottomSheet";
 
 interface MemoryDrawerProps {
   isOpen: boolean;
@@ -107,8 +108,6 @@ export function MemoryDrawer({
     );
   }, [memories, q]);
 
-  if (!isOpen) return null;
-
   const resetForms = () => {
     setEditingPersonId(undefined);
     setPName("");
@@ -203,16 +202,14 @@ export function MemoryDrawer({
   };
 
   return (
-    <div
-      className="fixed inset-0 z-50 flex justify-end bg-black/45 backdrop-blur-[2px]"
-      onClick={onClose}
+    <MobileBottomSheet
+      open={isOpen}
+      onClose={onClose}
+      variant="drawer"
+      maxWidthClass="sm:max-w-md"
+      ariaLabel="Память ассистента"
     >
-      <aside
-        className="w-full max-w-md h-full bg-neutral-950/92 text-white border-l border-white/10 flex flex-col hud-safe-top hud-safe-bottom"
-        onClick={(e) => e.stopPropagation()}
-        role="dialog"
-        aria-label="Память ассистента"
-      >
+      <aside className="w-full h-full flex flex-col overflow-hidden">
         {/* Header */}
         <div className="flex items-center justify-between px-5 pt-4 pb-3 border-b border-white/10">
           <div className="flex items-center gap-2 min-w-0">
@@ -597,6 +594,6 @@ export function MemoryDrawer({
           )}
         </div>
       </aside>
-    </div>
+    </MobileBottomSheet>
   );
 }

@@ -5,6 +5,7 @@ interface EdgeRadarOverlayProps {
   viewerBearingDeg: number;
   eyeOffsetPx?: number;
   isStereo?: boolean;
+  darkSurface?: boolean;
   enabled: boolean;
   onSelectNode?: (node: MeshNodeTelemetry) => void;
 }
@@ -49,6 +50,7 @@ export function EdgeRadarOverlay({
   viewerBearingDeg,
   eyeOffsetPx = 0,
   isStereo = false,
+  darkSurface = false,
   enabled,
   onSelectNode,
 }: EdgeRadarOverlayProps) {
@@ -75,6 +77,9 @@ export function EdgeRadarOverlay({
   }
 
   const baseTextCls = isStereo ? "text-[7.5px] max-w-[140px]" : "text-[10px] max-w-[230px]";
+  const haloCls = darkSurface ? "" : "hud-label-ink";
+  const personCls = darkSurface ? "text-emerald-300" : "text-emerald-950";
+  const defaultCls = darkSurface ? "text-white" : "text-zinc-950";
 
   return (
     <div
@@ -98,8 +103,8 @@ export function EdgeRadarOverlay({
                 e.stopPropagation();
                 onSelectNode(c.node);
               }}
-              className={`flex items-center gap-1 font-mono font-semibold truncate hud-label-ink ${baseTextCls} ${
-                c.hasPerson ? "text-emerald-950" : "text-zinc-950"
+              className={`flex items-center gap-1 font-mono font-semibold truncate ${haloCls} ${baseTextCls} ${
+                c.hasPerson ? personCls : defaultCls
               } ${onSelectNode ? "pointer-events-auto cursor-pointer hover:opacity-75" : ""}`}
             >
               <span aria-hidden="true" className="shrink-0">
@@ -127,8 +132,8 @@ export function EdgeRadarOverlay({
                 e.stopPropagation();
                 onSelectNode(c.node);
               }}
-              className={`flex items-center gap-1 font-mono font-semibold truncate hud-label-ink ${baseTextCls} ${
-                c.hasPerson ? "text-emerald-950" : "text-zinc-950"
+              className={`flex items-center gap-1 font-mono font-semibold truncate ${haloCls} ${baseTextCls} ${
+                c.hasPerson ? personCls : defaultCls
               } ${onSelectNode ? "pointer-events-auto cursor-pointer hover:opacity-75" : ""}`}
             >
               <span className="truncate">{c.text}</span>
@@ -156,8 +161,8 @@ export function EdgeRadarOverlay({
                 e.stopPropagation();
                 onSelectNode(c.node);
               }}
-              className={`flex items-center gap-1 font-mono font-semibold truncate hud-label-ink ${baseTextCls} ${
-                c.hasPerson ? "text-emerald-950" : "text-zinc-950"
+              className={`flex items-center gap-1 font-mono font-semibold truncate ${haloCls} ${baseTextCls} ${
+                c.hasPerson ? personCls : defaultCls
               } ${onSelectNode ? "pointer-events-auto cursor-pointer hover:opacity-75" : ""}`}
             >
               <span aria-hidden="true">▲</span>
@@ -183,8 +188,8 @@ export function EdgeRadarOverlay({
                 e.stopPropagation();
                 onSelectNode(c.node);
               }}
-              className={`flex items-center gap-1 font-mono font-semibold truncate hud-label-ink ${baseTextCls} ${
-                c.hasPerson ? "text-emerald-950" : "text-zinc-950"
+              className={`flex items-center gap-1 font-mono font-semibold truncate ${haloCls} ${baseTextCls} ${
+                c.hasPerson ? personCls : defaultCls
               } ${onSelectNode ? "pointer-events-auto cursor-pointer hover:opacity-75" : ""}`}
             >
               <span aria-hidden="true">▼</span>

@@ -74,6 +74,24 @@ export interface DetectedObjectInput {
   ymax: number;
   xmax: number;
   pose?: PoseJoint[];
+  polygon?: [number, number][];
+  isSelected?: boolean;
+  isSegmented?: boolean;
+  notes?: string;
+}
+
+export interface AiAnnotationInput {
+  label: string;
+  kind?: TrackKind;
+  ocrText?: string;
+  style?: "box" | "text" | "contour" | "marker";
+  color?: string;
+  ymin: number;
+  xmin: number;
+  ymax: number;
+  xmax: number;
+  confidence?: number;
+  notes?: string;
 }
 
 export interface TrackedObjectSnapshot {
@@ -102,6 +120,14 @@ export interface TrackedObjectSnapshot {
   occluded: boolean;
   confidence: number;
   pose: readonly PoseJoint[];
+  isSelected?: boolean;
+  isSegmented?: boolean;
+  highlightColor?: string;
+  polygon?: readonly [number, number][];
+  customNotes?: string;
+  ocrText?: string;
+  annotationStyle?: "box" | "text" | "contour" | "marker";
+  isAiAnnotation?: boolean;
 }
 
 export interface MotionTelemetry {
@@ -155,6 +181,15 @@ interface InternalTrack {
   isLocalFallback?: boolean;
   /** Live skeleton joints stored in grid coords (0..GW, 0..GH), shifted in lockstep with track */
   poseGrid: PoseJoint[];
+  isSelected?: boolean;
+  isSegmented?: boolean;
+  highlightColor?: string;
+  polygonGrid?: [number, number][];
+  customNotes?: string;
+  ocrText?: string;
+  annotationStyle?: "box" | "text" | "contour" | "marker";
+  isAiAnnotation?: boolean;
+  aiAnnotationUntilMs?: number;
 }
 
 interface InternalFace {
@@ -624,6 +659,8 @@ export class FastObjectTracker {
   private hasLuma = false;
   private localFallbackMode = false;
   private lastLocalScanMs = 0;
+  private workerFrameSkip = 0;
+  private frameTick = 0;
 
   constructor() {
     if (typeof document !== "undefined") {
@@ -813,7 +850,83 @@ export class FastObjectTracker {
       tr.poseGrid.length > 0
         ? tr.poseGrid.map((pt) => ({ p: pt.p, x: pt.x / GW, y: pt.y / GH }))
         : [];
+    snap.isSelected = tr.isSelected || false;
+    snap.isSegmented = tr.isSegmented || false;
+    snap.highlightColor = tr.highlightColor || "emerald";
+    snap.customNotes = tr.customNotes;
+    snap.ocrText = tr.ocrText;
+    snap.annotationStyle = tr.annotationStyle;
+    snap.isAiAnnotation = Boolean(tr.isAiAnnotation);
+    if (tr.isSegmented || tr.isSelected || tr.isAiAnnotation) {
+      if (!tr.polygonGrid || tr.polygonGrid.length === 0) {
+        tr.polygonGrid = this.computeContourPolygon(tr);
+      }
+      snap.polygon = tr.polygonGrid;
+    } else {
+      snap.polygon = tr.polygonGrid && tr.polygonGrid.length > 0 ? tr.polygonGrid : undefined;
+    }
     this.slotOutputActive[slotIdx] = 1;
+  }
+
+  private computeContourPolygon(tr: InternalTrack): [number, number][] {
+    const cx = tr.segCx / GW;
+    const cy = tr.segCy / GH;
+    const hw = (tr.segW / GW) * 0.5;
+    const hh = (tr.segH / GH) * 0.5;
+
+    const pts: [number, number][] = [];
+    const numRays = 12;
+    for (let r = 0; r < numRays; r++) {
+      const angle = (r / numRays) * Math.PI * 2;
+      const cosA = Math.cos(angle);
+      const sinA = Math.sin(angle);
+      const scaleX = Math.abs(cosA) > 1e-4 ? Math.min(1, Math.abs(1 / cosA)) : 1;
+      const scaleY = Math.abs(sinA) > 1e-4 ? Math.min(1, Math.abs(1 / sinA)) : 1;
+      const rayLen = Math.min(scaleX, scaleY);
+
+      let edgeT = 0.92;
+      if (this.hasLuma) {
+        let maxGrad = -1;
+        let bestT = 0.92;
+        const gcx = tr.segCx;
+        const gcy = tr.segCy;
+        const ghw = tr.segW * 0.5;
+        const ghh = tr.segH * 0.5;
+        for (let step = 4; step <= 10; step++) {
+          const t = step / 10;
+          const sx = Math.round(gcx + cosA * ghw * t);
+          const sy = Math.round(gcy + sinA * ghh * t);
+          const px = Math.round(gcx + cosA * ghw * (t - 0.15));
+          const py = Math.round(gcy + sinA * ghh * (t - 0.15));
+          if (
+            sx >= 0 &&
+            sx < GW &&
+            sy >= 0 &&
+            sy < GH &&
+            px >= 0 &&
+            px < GW &&
+            py >= 0 &&
+            py < GH
+          ) {
+            const grad = Math.abs(
+              this.luma[sy * GW + sx] - this.luma[py * GW + px]
+            );
+            if (grad > maxGrad && grad > 0.08) {
+              maxGrad = grad;
+              bestT = t;
+            }
+          }
+        }
+        if (maxGrad > 0.08) {
+          edgeT = bestT;
+        }
+      }
+
+      const px = Math.max(0, Math.min(1, cx + cosA * hw * rayLen * edgeT));
+      const py = Math.max(0, Math.min(1, cy + sinA * hh * rayLen * edgeT));
+      pts.push([px, py]);
+    }
+    return pts;
   }
 
   private recountActiveOutput(): void {
@@ -1523,12 +1636,14 @@ export class FastObjectTracker {
     this.mergeAiFaces(faces, shiftX, shiftY, nowMs);
 
     // Semantic AI detections always replace local-CV fallback tracks cleanly
+    // while preserving explicit live AI annotations (until cleared or replaced)
     if (objects.length > 0) {
       this.localFallbackMode = false;
       for (let i = 0; i < MAX_TRACKS; i++) {
-        if (this.pool[i].active && this.pool[i].isLocalFallback) {
-          this.pool[i].active = false;
-          this.pool[i].isLocalFallback = false;
+        const slot = this.pool[i];
+        if (slot.active && slot.isLocalFallback && !slot.isAiAnnotation) {
+          slot.active = false;
+          slot.isLocalFallback = false;
           this.slotOutputActive[i] = 0;
           this.workerPool.clearSlot(i);
         }
@@ -1782,9 +1897,9 @@ export class FastObjectTracker {
         if (
           this.hasLuma &&
           tr.patchReady &&
-          trackSpeed < 2.2 &&
-          this.shakeLevel < 0.14 &&
-          errDist < Math.max(tr.w, tr.h) * 0.45
+          trackSpeed < 3.5 &&
+          this.shakeLevel < 0.18 &&
+          errDist < Math.max(tr.w, tr.h) * 0.55
         ) {
           const stayNcc = scorePatch(
             this.luma,
@@ -1795,21 +1910,21 @@ export class FastObjectTracker {
             tr.patch,
             this.scratch
           );
-          if (stayNcc >= 0.8) {
+          if (stayNcc >= 0.72) {
             stationaryLock = true;
           }
         }
 
         const isDynamic =
-          this.shakeLevel > 0.2 || trackSpeed > 24 || totalShiftNorm > 0.08;
+          this.shakeLevel > 0.22 || trackSpeed > 24 || totalShiftNorm > 0.08;
         let blend = 0;
         if (stationaryLock) {
-          blend = errDist > 5 ? 0.52 : 0;
+          blend = errDist > 8 ? 0.22 : 0;
         } else if (isDynamic) {
-          blend = errDist > 18 ? 0.85 : errDist > 6 ? 0.65 : 0.32;
+          blend = errDist > 20 ? 0.68 : errDist > 8 ? 0.45 : 0.18;
         } else {
           blend =
-            errDist > 14 ? 0.92 : errDist > 5 ? 0.72 : errDist > 2 ? 0.48 : 0.2;
+            errDist > 22 ? 0.68 : errDist > 9 ? 0.42 : errDist > 3.5 ? 0.24 : 0.08;
         }
 
         if (blend > 0) {
@@ -1817,19 +1932,19 @@ export class FastObjectTracker {
           tr.cy = clamp(tr.cy + (cy - tr.cy) * blend, 0, GH - 1);
         }
         if (!stationaryLock) {
-          tr.w += (bw - tr.w) * 0.32;
-          tr.h += (bh - tr.h) * 0.32;
+          tr.w += (bw - tr.w) * 0.16;
+          tr.h += (bh - tr.h) * 0.16;
         }
-        const depthAlpha = stationaryLock ? 0.0 : hasDetDepth ? (tr.hasAiDepth ? 0.28 : 0.9) : 0.1;
-        if (depthAlpha > 0 && (Math.abs(targetDepth - tr.depth) > 0.025 || !tr.hasAiDepth)) {
+        const depthAlpha = stationaryLock ? 0.0 : hasDetDepth ? (tr.hasAiDepth ? 0.14 : 0.85) : 0.06;
+        if (depthAlpha > 0 && (Math.abs(targetDepth - tr.depth) > 0.04 || !tr.hasAiDepth)) {
           tr.depth += (targetDepth - tr.depth) * depthAlpha;
         }
         if (hasDetDepth) tr.hasAiDepth = true;
         tr.plane = plane;
         if (!stationaryLock) {
-          tr.tiltX += (targetTiltX - tr.tiltX) * 0.45;
-          tr.tiltY += (targetTiltY - tr.tiltY) * 0.45;
-          tr.roll += (targetRoll - tr.roll) * 0.45;
+          tr.tiltX += (targetTiltX - tr.tiltX) * 0.18;
+          tr.tiltY += (targetTiltY - tr.tiltY) * 0.18;
+          tr.roll += (targetRoll - tr.roll) * 0.18;
         }
         tr.confidence = Math.max(tr.confidence, 0.94);
         tr.lastAiUpdateMs = nowMs;
@@ -1982,10 +2097,16 @@ export class FastObjectTracker {
    * Immediately updates a live track label (and optional kind / matching face name)
    * right after recognition, voice edit, or tap-to-rename without waiting for AI refresh.
    */
+  /**
+   * Immediately updates a live track label (and optional kind / notes / color / matching face name)
+   * right after recognition, voice edit, or tap-to-rename without waiting for AI refresh.
+   */
   public updateTrackLabel(
     trackId: number,
     newLabel: string,
-    newKind?: TrackKind
+    newKind?: TrackKind,
+    notes?: string,
+    color?: string
   ): boolean {
     const clean = newLabel.trim().slice(0, 32);
     if (!clean) return false;
@@ -1995,6 +2116,12 @@ export class FastObjectTracker {
       if (!tr.active || tr.id !== trackId) continue;
       tr.label = clean;
       if (newKind) tr.kind = newKind;
+      if (notes !== undefined) {
+        const cleanNotes = notes.trim().slice(0, 64);
+        tr.customNotes = cleanNotes || undefined;
+        if (cleanNotes) tr.detail = cleanNotes;
+      }
+      if (color) tr.highlightColor = color;
       tr.isLocalFallback = false;
       tr.confidence = Math.max(tr.confidence, 0.96);
       tr.lastAiUpdateMs = performance.now();
@@ -2024,24 +2151,372 @@ export class FastObjectTracker {
   }
 
   /**
-   * Applies local user-saved aliases across all currently tracked labels in 0ms.
+   * Renames any active track matching a given raw/current text label or mini-description.
+   */
+  public renameLabelByText(
+    origText: string,
+    newText: string,
+    newKind?: TrackKind,
+    notes?: string,
+    color?: string
+  ): number | null {
+    const normOrig = normalizeLabelKey(origText);
+    if (!normOrig) return null;
+    const origTokens = normOrig.split(/\s+/).filter((t) => t.length >= 3);
+
+    let bestId: number | null = null;
+    let bestScore = 0;
+
+    for (let i = 0; i < MAX_TRACKS; i++) {
+      const tr = this.pool[i];
+      if (!tr.active) continue;
+      const normTr = normalizeLabelKey(tr.label);
+      const normDesc = normalizeLabelKey(tr.customNotes || tr.detail || "");
+      let score = 0;
+      if (normTr === normOrig) score = 100;
+      else if (normTr.includes(normOrig) || normOrig.includes(normTr)) score = 70;
+      else if (normDesc && (normDesc.includes(normOrig) || normOrig.includes(normDesc))) score = 45;
+      else if (origTokens.length > 0) {
+        const hits = origTokens.filter((t) => normTr.includes(t) || normDesc.includes(t)).length;
+        if (hits > 0) score = hits * 20;
+      }
+      if (score > bestScore) {
+        bestScore = score;
+        bestId = tr.id;
+      }
+    }
+
+    if (bestId !== null) {
+      this.updateTrackLabel(bestId, newText, newKind, notes, color);
+    }
+    return bestId;
+  }
+
+  /**
+   * Selects or segments an object in the stream matching a search string.
+   */
+  public selectOrSegmentByLabel(
+    targetLabel: string,
+    segment: boolean,
+    color = "emerald"
+  ): TrackedObjectSnapshot | null {
+    const normTarget = normalizeLabelKey(targetLabel);
+    let bestTrack: InternalTrack | null = null;
+    let bestScore = -1;
+
+    for (let i = 0; i < MAX_TRACKS; i++) {
+      const tr = this.pool[i];
+      if (!tr.active) continue;
+      const normTr = normalizeLabelKey(tr.label);
+      let score = 0;
+      if (normTr === normTarget) score = 10;
+      else if (normTr.includes(normTarget) || normTarget.includes(normTr)) score = 5;
+      if (score > bestScore) {
+        bestScore = score;
+        bestTrack = tr;
+      }
+    }
+
+    if (!bestTrack) return null;
+
+    for (let i = 0; i < MAX_TRACKS; i++) {
+      const tr = this.pool[i];
+      if (tr !== bestTrack) {
+        tr.isSelected = false;
+        tr.isSegmented = false;
+      }
+    }
+
+    bestTrack.isSelected = true;
+    bestTrack.isSegmented = segment;
+    bestTrack.highlightColor = color;
+    bestTrack.polygonGrid = this.computeContourPolygon(bestTrack);
+    this.rebuildOutputPool();
+    this.slotListeners.forEach((fn) => fn(-1));
+
+    const snap = this.outputPool.find((o) => o.id === bestTrack?.id);
+    return snap ?? null;
+  }
+
+  /**
+   * Toggles selection and segmentation on a track by id.
+   */
+  public selectTrackById(
+    trackId: number,
+    segment = true,
+    color = "cyan"
+  ): TrackedObjectSnapshot | null {
+    let target: InternalTrack | null = null;
+    for (let i = 0; i < MAX_TRACKS; i++) {
+      const tr = this.pool[i];
+      if (tr.active && tr.id === trackId) {
+        target = tr;
+        const nextState = !tr.isSelected;
+        tr.isSelected = nextState;
+        tr.isSegmented = segment && nextState;
+        tr.highlightColor = color;
+        if (nextState) {
+          tr.polygonGrid = this.computeContourPolygon(tr);
+        }
+      } else {
+        tr.isSelected = false;
+        tr.isSegmented = false;
+      }
+    }
+    this.rebuildOutputPool();
+    this.slotListeners.forEach((fn) => fn(-1));
+    return target && target.isSelected
+      ? this.outputPool.find((o) => o.id === target?.id) ?? null
+      : null;
+  }
+
+  /**
+   * Clears any active object selection, segmentation, and AI-drawn annotations.
+   */
+  public clearSelection(): void {
+    let changed = false;
+    for (let i = 0; i < MAX_TRACKS; i++) {
+      const tr = this.pool[i];
+      if (tr.isSelected || tr.isSegmented) {
+        tr.isSelected = false;
+        tr.isSegmented = false;
+        changed = true;
+      }
+    }
+    if (changed) {
+      this.rebuildOutputPool();
+      this.slotListeners.forEach((fn) => fn(-1));
+    }
+  }
+
+  /**
+   * Anchors AI-requested bounding boxes, contours, and floating OCR text directly
+   * onto the real-time NCC worker tracker so overlays stay glued to moving objects.
+   */
+  public applyAiAnnotations(
+    items: AiAnnotationInput[],
+    replaceExisting = true
+  ): number {
+    if (!Array.isArray(items) || items.length === 0) return 0;
+    const nowMs = performance.now();
+    const useWorkers = this.workerPool.isAvailable();
+
+    if (replaceExisting) {
+      for (let i = 0; i < MAX_TRACKS; i++) {
+        const slot = this.pool[i];
+        if (slot.isAiAnnotation) {
+          slot.active = false;
+          slot.isAiAnnotation = false;
+          slot.ocrText = undefined;
+          slot.annotationStyle = undefined;
+          slot.isSelected = false;
+          slot.isSegmented = false;
+          this.slotOutputActive[i] = 0;
+          this.workerPool.clearSlot(i);
+        }
+      }
+    }
+
+    let placed = 0;
+    for (const item of items.slice(0, 6)) {
+      const xmin = clamp(Number(item.xmin) || 0, 0, 0.98);
+      const ymin = clamp(Number(item.ymin) || 0, 0, 0.98);
+      const xmax = clamp(Number(item.xmax) || xmin + 0.1, xmin + 0.04, 1);
+      const ymax = clamp(Number(item.ymax) || ymin + 0.1, ymin + 0.04, 1);
+      const bw = Math.max(8, (xmax - xmin) * GW);
+      const bh = Math.max(8, (ymax - ymin) * GH);
+      const cx = (xmin + xmax) * 0.5 * GW;
+      const cy = (ymin + ymax) * 0.5 * GH;
+
+      // Pick a free slot, or reclaim oldest non-AI track so user's explicit request always wins
+      let slotIdx = -1;
+      for (let i = 0; i < MAX_TRACKS; i++) {
+        if (!this.pool[i].active) {
+          slotIdx = i;
+          break;
+        }
+      }
+      if (slotIdx < 0) {
+        let oldestAge = -1;
+        for (let i = 0; i < MAX_TRACKS; i++) {
+          const s = this.pool[i];
+          if (s.isAiAnnotation) continue;
+          const age = nowMs - s.lastAiUpdateMs;
+          if (age > oldestAge) {
+            oldestAge = age;
+            slotIdx = i;
+          }
+        }
+      }
+      if (slotIdx < 0) break;
+
+      const tr = this.pool[slotIdx];
+      tr.active = true;
+      tr.id = this.nextId++;
+      tr.kind =
+        item.kind === "person" || item.kind === "action" ? item.kind : "object";
+      tr.label = (item.label || item.ocrText || item.notes || "Выделенная область")
+        .trim()
+        .slice(0, 32);
+      tr.action = "";
+      tr.detail = item.notes ? item.notes.trim().slice(0, 64) : "";
+      tr.distance = "";
+      tr.cx = cx;
+      tr.cy = cy;
+      tr.w = bw;
+      tr.h = bh;
+      tr.segCx = cx;
+      tr.segCy = cy;
+      tr.segW = bw;
+      tr.segH = bh;
+      tr.motionEnergy = 0;
+      tr.vx = 0;
+      tr.vy = 0;
+      tr.depth = clamp(0.35 + (bw / GW) * 0.9, 0.35, 0.92);
+      tr.hasAiDepth = true;
+      tr.plane = "front";
+      tr.tiltX = 0;
+      tr.tiltY = 0;
+      tr.roll = 0;
+      tr.occluded = false;
+      tr.confidence = clamp(
+        typeof item.confidence === "number" ? item.confidence : 0.96,
+        0.65,
+        1
+      );
+      tr.lastAiUpdateMs = nowMs;
+      tr.missedAiCount = 0;
+      tr.blurCoastFrames = 0;
+      tr.isLocalFallback = false;
+      tr.poseGrid = [];
+      tr.isSelected = true;
+      tr.isSegmented = item.style === "contour";
+      tr.highlightColor = item.color || (item.style === "text" ? "amber" : "cyan");
+      tr.customNotes = item.notes;
+      tr.ocrText = item.ocrText ? item.ocrText.trim().slice(0, 120) : undefined;
+      tr.annotationStyle = item.style || (tr.ocrText ? "text" : "box");
+      tr.isAiAnnotation = true;
+      tr.aiAnnotationUntilMs = nowMs + 90_000;
+      tr.polygonGrid =
+        item.style === "contour" ? this.computeContourPolygon(tr) : undefined;
+
+      if (this.hasLuma) {
+        tr.patchReady = samplePatch(
+          this.luma,
+          cx,
+          cy,
+          clamp(bw * 0.32, 4, 22),
+          clamp(bh * 0.32, 4, 16),
+          tr.patch
+        );
+      } else {
+        tr.patchReady = false;
+      }
+
+      if (useWorkers) {
+        this.workerPool.initSlot(slotIdx, {
+          id: tr.id,
+          kind: tr.kind,
+          cx: tr.cx,
+          cy: tr.cy,
+          w: tr.w,
+          h: tr.h,
+          confidence: tr.confidence,
+          patch: tr.patchReady ? tr.patch : null,
+        });
+      }
+
+      this.writeSlotSnapshot(slotIdx);
+      placed++;
+    }
+
+    if (placed > 0) {
+      this.recountActiveOutput();
+      this.slotListeners.forEach((fn) => fn(-1));
+    }
+    return placed;
+  }
+
+  /**
+   * Removes all active AI-drawn annotations (boxes, contours, OCR overlays).
+   */
+  public clearAiAnnotations(): number {
+    let removed = 0;
+    for (let i = 0; i < MAX_TRACKS; i++) {
+      const tr = this.pool[i];
+      if (tr.isAiAnnotation) {
+        tr.active = false;
+        tr.isAiAnnotation = false;
+        tr.isSelected = false;
+        tr.isSegmented = false;
+        tr.ocrText = undefined;
+        tr.annotationStyle = undefined;
+        this.slotOutputActive[i] = 0;
+        this.workerPool.clearSlot(i);
+        removed++;
+      }
+    }
+    if (removed > 0) {
+      this.recountActiveOutput();
+      this.slotListeners.forEach((fn) => fn(-1));
+    }
+    return removed;
+  }
+
+  public getAiAnnotationCount(): number {
+    let count = 0;
+    for (let i = 0; i < MAX_TRACKS; i++) {
+      if (this.pool[i].active && this.pool[i].isAiAnnotation) count++;
+    }
+    return count;
+  }
+
+  /**
+   * Applies local user-saved aliases (label + mini-description + kind) across all live tracks in 0ms.
    */
   public applyLabelAliases(
-    aliases: ReadonlyArray<{ rawKey: string; customLabel: string }>
+    aliases: ReadonlyArray<{
+      rawKey: string;
+      customLabel: string;
+      customKind?: TrackKind | string;
+      notes?: string;
+    }>
   ): void {
     if (aliases.length === 0) return;
-    const map = new Map<string, string>();
+    const map = new Map<
+      string,
+      { customLabel: string; customKind?: TrackKind; notes?: string }
+    >();
     for (const a of aliases) {
-      if (a.rawKey && a.customLabel) map.set(a.rawKey, a.customLabel);
+      if (!a.rawKey || !a.customLabel) continue;
+      const validKind: TrackKind | undefined =
+        a.customKind === "person" || a.customKind === "action" || a.customKind === "object"
+          ? a.customKind
+          : undefined;
+      map.set(a.rawKey, {
+        customLabel: a.customLabel,
+        customKind: validKind,
+        notes: typeof a.notes === "string" ? a.notes.trim().slice(0, 64) : undefined,
+      });
     }
     let changed = false;
     for (let i = 0; i < MAX_TRACKS; i++) {
       const tr = this.pool[i];
       if (!tr.active) continue;
       const k = normalizeLabelKey(tr.label);
-      const next = map.get(k);
-      if (next && next !== tr.label) {
-        tr.label = next.slice(0, 32);
+      const hit = map.get(k);
+      if (!hit) continue;
+      if (hit.customLabel && hit.customLabel !== tr.label) {
+        tr.label = hit.customLabel.slice(0, 32);
+        changed = true;
+      }
+      if (hit.customKind && hit.customKind !== tr.kind) {
+        tr.kind = hit.customKind;
+        changed = true;
+      }
+      if (hit.notes && hit.notes !== tr.customNotes) {
+        tr.customNotes = hit.notes;
+        tr.detail = hit.notes;
         changed = true;
       }
     }
@@ -2049,9 +2524,9 @@ export class FastObjectTracker {
       const face = this.facePool[f];
       if (!face.active) continue;
       const k = normalizeLabelKey(face.matchedName || face.label);
-      const next = map.get(k);
-      if (next && next !== face.matchedName) {
-        face.matchedName = next.slice(0, 32);
+      const hit = map.get(k);
+      if (hit && hit.customLabel && hit.customLabel !== face.matchedName) {
+        face.matchedName = hit.customLabel.slice(0, 32);
         face.matchConfidence = Math.max(face.matchConfidence, 0.92);
         changed = true;
       }
@@ -2061,6 +2536,23 @@ export class FastObjectTracker {
       this.rebuildOutputPool();
       this.slotListeners.forEach((fn) => fn(-1));
     }
+  }
+
+  /**
+   * Compact real-time summary of visible spatial labels so the AI voice agent
+   * knows exact originalLabel names when the user asks to rename or describe them.
+   */
+  public getVisibleLabelsSummary(): string {
+    const items: string[] = [];
+    for (let i = 0; i < MAX_TRACKS; i++) {
+      const tr = this.pool[i];
+      if (!tr.active || tr.isLocalFallback || !tr.label) continue;
+      const desc = (tr.customNotes || tr.detail || tr.action || "").trim();
+      items.push(desc ? `"${tr.label}" (${desc})` : `"${tr.label}"`);
+      if (items.length >= 12) break;
+    }
+    if (items.length === 0) return "";
+    return `Видимые сейчас метки в кадре: ${items.join(", ")}.`;
   }
 
   public getOutputPool(): readonly TrackedObjectSnapshot[] {
@@ -2076,6 +2568,15 @@ export class FastObjectTracker {
 
   public getSlotCount(): number {
     return MAX_TRACKS;
+  }
+
+  public setPerformanceBudget(budget: { maxWorkers?: number; frameSkip?: number }): void {
+    if (typeof budget.maxWorkers === "number" && Number.isFinite(budget.maxWorkers)) {
+      this.workerPool.setMaxWorkers(budget.maxWorkers);
+    }
+    if (typeof budget.frameSkip === "number" && Number.isFinite(budget.frameSkip)) {
+      this.workerFrameSkip = Math.max(0, Math.min(3, Math.round(budget.frameSkip)));
+    }
   }
 
   public getActiveWorkerCount(): number {
@@ -2247,6 +2748,15 @@ export class FastObjectTracker {
     }
 
     if (anyActive && this.workerPool.isAvailable()) {
+      const tickMod = this.workerFrameSkip > 0 ? this.frameTick++ % (this.workerFrameSkip + 1) : 0;
+      const isSteady =
+        this.camSpeed < 1.2 &&
+        this.shakeLevel <= 0.14 &&
+        Math.abs(this.camShiftX) < 0.8 &&
+        Math.abs(this.camShiftY) < 0.8;
+      if (tickMod !== 0 && isSteady) {
+        return this.activeOutputCount;
+      }
       const prev = this.hasPrevLuma ? this.prevLuma : null;
       for (let i = 0; i < MAX_TRACKS; i++) {
         if (!this.pool[i].active) continue;
@@ -2396,103 +2906,11 @@ export class FastObjectTracker {
 
     if (chosen.length === 0) return;
 
-    const useWorkers = this.workerPool.isAvailable();
-    const used = new Uint8Array(MAX_TRACKS);
-
-    for (let i = 0; i < chosen.length; i++) {
-      const det = chosen[i];
-      let matchSlot = -1;
-      let bestDist = 30;
-      for (let s = 0; s < MAX_TRACKS; s++) {
-        const tr = this.pool[s];
-        if (!tr.active || used[s]) continue;
-        const d = Math.hypot(tr.cx - det.cx, tr.cy - det.cy);
-        if (d < bestDist) {
-          bestDist = d;
-          matchSlot = s;
-        }
-      }
-
-      const kind: TrackKind = det.moving ? "action" : "object";
-      const label = det.moving ? "Движение" : `Объект ${i + 1}`;
-      const bw = det.moving ? 30 : 28;
-      const bh = det.moving ? 24 : 22;
-
-      if (matchSlot >= 0) {
-        used[matchSlot] = 1;
-        const tr = this.pool[matchSlot];
-        if (tr.isLocalFallback) {
-          tr.kind = kind;
-          tr.label = label;
-          tr.cx += (det.cx - tr.cx) * 0.45;
-          tr.cy += (det.cy - tr.cy) * 0.45;
-          tr.confidence = 0.85;
-          tr.lastAiUpdateMs = nowMs;
-        }
-      } else {
-        let freeSlot = -1;
-        for (let s = 0; s < MAX_TRACKS; s++) {
-          if (!this.pool[s].active) {
-            freeSlot = s;
-            break;
-          }
-        }
-        if (freeSlot >= 0) {
-          used[freeSlot] = 1;
-          const tr = this.pool[freeSlot];
-          tr.active = true;
-          tr.isLocalFallback = true;
-          tr.id = this.nextId++;
-          tr.kind = kind;
-          tr.label = label;
-          tr.action = det.moving ? "активность" : "локал. трек";
-          tr.detail = "";
-          tr.distance = "";
-          tr.cx = det.cx;
-          tr.cy = det.cy;
-          tr.w = bw;
-          tr.h = bh;
-          tr.segCx = det.cx;
-          tr.segCy = det.cy;
-          tr.segW = bw;
-          tr.segH = bh;
-          tr.motionEnergy = det.moving ? 0.65 : 0.1;
-          tr.vx = 0;
-          tr.vy = 0;
-          tr.depth = clamp(0.35 + (det.cy / GH) * 0.45, 0.2, 0.9);
-          tr.hasAiDepth = false;
-          tr.plane = "front";
-          tr.tiltX = 0;
-          tr.tiltY = 0;
-          tr.roll = 0;
-          tr.occluded = false;
-          tr.confidence = 0.84;
-          tr.lastAiUpdateMs = nowMs;
-          tr.missedAiCount = 0;
-          tr.blurCoastFrames = 0;
-          tr.poseGrid = [];
-          const halfX = clamp(bw * 0.32, 4, 22);
-          const halfY = clamp(bh * 0.32, 4, 16);
-          tr.patchReady = samplePatch(this.luma, det.cx, det.cy, halfX, halfY, tr.patch);
-          if (useWorkers) {
-            this.workerPool.initSlot(freeSlot, {
-              id: tr.id,
-              kind: tr.kind,
-              cx: tr.cx,
-              cy: tr.cy,
-              w: tr.w,
-              h: tr.h,
-              confidence: tr.confidence,
-              patch: tr.patchReady ? tr.patch : null,
-            });
-          }
-        }
-      }
-    }
-
+    // Never fabricate fake placeholder names like "Движение" or "Объект 1"
+    // — only real recognized labels from vision/AI/aliases should be rendered.
     for (let s = 0; s < MAX_TRACKS; s++) {
       const tr = this.pool[s];
-      if (tr.active && tr.isLocalFallback && !used[s] && nowMs - tr.lastAiUpdateMs > 1500) {
+      if (tr.active && tr.isLocalFallback) {
         tr.active = false;
         tr.isLocalFallback = false;
         this.slotOutputActive[s] = 0;
