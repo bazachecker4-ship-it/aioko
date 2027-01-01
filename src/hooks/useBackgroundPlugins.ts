@@ -34,6 +34,10 @@ export function useBackgroundPlugins(enabled = true) {
     (id: string) => pluginAssetManager.preloadPluginNow(id),
     []
   );
+  const setItemEnabled = useCallback(
+    (id: string, on: boolean) => pluginAssetManager.setItemEnabled(id, on),
+    []
+  );
 
   return {
     snapshot,
@@ -42,5 +46,6 @@ export function useBackgroundPlugins(enabled = true) {
     retryMissing,
     clearCachedPacks,
     preloadPluginNow,
+    setItemEnabled,
   };
 }

@@ -2,7 +2,9 @@ import { type MutableRefObject, useCallback, useEffect, useRef, useState } from 
 import {
   Activity,
   AlertTriangle,
+  Camera,
   Compass,
+  Download,
   Eye,
   EyeOff,
   Loader2,
@@ -34,6 +36,7 @@ export interface EmSpikeEvent {
   source: string;
   deltaUt: number | null;
   anomalyPct: number;
+  snapshotDataUrl?: string;
 }
 
 interface EmVisionOverlayProps {
@@ -218,12 +221,213 @@ export function EmVisionOverlay({
 
   const [spikesOpen, setSpikesOpen] = useState(false);
   const [spikeLog, setSpikeLog] = useState<EmSpikeEvent[]>([]);
+  const [logFilter, setLogFilter] = useState<"all" | "phantom" | "strong">("all");
+  const [previewEvent, setPreviewEvent] = useState<EmSpikeEvent | null>(null);
   const [liveSpikeCount, setLiveSpikeCount] = useState(0);
   const [phantomCount, setPhantomCount] = useState(0);
   const [soundEnabled, setSoundEnabled] = useState(true);
   const [aiAnalysis, setAiAnalysis] = useState<string | null>(null);
   const [aiLoading, setAiLoading] = useState(false);
   const [aiError, setAiError] = useState<string | null>(null);
+
+  const buildSnapshotCanvas = useCallback(
+    (
+      meta: {
+        ts: number;
+        source: string;
+        strength: number;
+        excessPct: number;
+        phantom: boolean;
+        deltaUt: number | null;
+        anomalyPct: number;
+      },
+      bgImage?: HTMLImageElement | null
+    ): string | undefined => {
+      try {
+        const out = document.createElement("canvas");
+        const w = 640;
+        const h = 360;
+        out.width = w;
+        out.height = h;
+        const ctx = out.getContext("2d");
+        if (!ctx) return undefined;
+
+        ctx.fillStyle = "#04070d";
+        ctx.fillRect(0, 0, w, h);
+
+        if (bgImage) {
+          ctx.drawImage(bgImage, 0, 0, w, h);
+          ctx.fillStyle = "rgba(4, 7, 13, 0.25)";
+          ctx.fillRect(0, 0, w, h);
+        }
+
+        const emCanvas = canvasRef.current;
+        if (emCanvas && emCanvas.width > 0 && emCanvas.height > 0) {
+          ctx.drawImage(emCanvas, 0, 0, w, h);
+        }
+
+        ctx.strokeStyle = meta.phantom
+          ? "rgba(251, 113, 133, 0.78)"
+          : "rgba(34, 211, 238, 0.62)";
+        ctx.lineWidth = 2;
+        ctx.strokeRect(1, 1, w - 2, h - 2);
+
+        ctx.fillStyle = "rgba(4, 7, 13, 0.82)";
+        ctx.fillRect(0, 0, w, 30);
+        ctx.font = "bold 12px monospace";
+        ctx.fillStyle = meta.phantom ? "#fda4af" : "#67e8f9";
+        const tag = meta.phantom ? "ФАНТОМНАЯ АНОМАЛИЯ" : "ЭМ-СНИМОК";
+        ctx.fillText(`${tag} · ${formatTimeShort(meta.ts)}`, 10, 19);
+
+        ctx.fillStyle = "rgba(4, 7, 13, 0.88)";
+        ctx.fillRect(0, h - 46, w, 46);
+        ctx.font = "12px monospace";
+        ctx.fillStyle = "#f8fafc";
+        const utStr =
+          meta.deltaUt !== null ? `Δ${meta.deltaUt.toFixed(2)} мкТл` : "Δ—";
+        const metricsLine = `Аномалия: ${meta.anomalyPct}%  |  Сила: ${meta.strength}%  |  +${meta.excessPct}%  |  ${utStr}`;
+        ctx.fillText(metricsLine, 10, h - 25);
+        ctx.font = "11px monospace";
+        ctx.fillStyle = "#cbd5e1";
+        ctx.fillText(meta.source.slice(0, 86), 10, h - 9);
+
+        return out.toDataURL("image/png");
+      } catch {
+        return undefined;
+      }
+    },
+    []
+  );
+
+  const captureAnnotatedSnapshot = useCallback(
+    (
+      meta: {
+        ts: number;
+        source: string;
+        strength: number;
+        excessPct: number;
+        phantom: boolean;
+        deltaUt: number | null;
+        anomalyPct: number;
+      },
+      eventId?: number
+    ): string | undefined => {
+      const immediate = buildSnapshotCanvas(meta, null);
+      const frameDataUrl = !hideVideo && onCaptureFrame ? onCaptureFrame() : null;
+      if (frameDataUrl && typeof eventId === "number") {
+        const img = new Image();
+        img.onload = () => {
+          const composited = buildSnapshotCanvas(meta, img);
+          if (!composited) return;
+          setSpikeLog((prev) =>
+            prev.map((item) =>
+              item.id === eventId ? { ...item, snapshotDataUrl: composited } : item
+            )
+          );
+          setPreviewEvent((prev) =>
+            prev && prev.id === eventId
+              ? { ...prev, snapshotDataUrl: composited }
+              : prev
+          );
+        };
+        img.src = frameDataUrl;
+      }
+      return immediate;
+    },
+    [buildSnapshotCanvas, hideVideo, onCaptureFrame]
+  );
+
+  const downloadDataFile = useCallback(
+    (filename: string, content: string, mime: string) => {
+      const blob = new Blob([content], { type: mime });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 1200);
+    },
+    []
+  );
+
+  const exportLogJson = useCallback(() => {
+    const payload = {
+      exportedAt: new Date().toISOString(),
+      count: spikeLog.length,
+      events: spikeLog.map((s) => ({
+        id: s.id,
+        timestamp: new Date(s.ts).toISOString(),
+        phantom: s.phantom,
+        strengthPct: s.strength,
+        excessPct: s.excessPct,
+        anomalyPct: s.anomalyPct,
+        deltaUt: s.deltaUt,
+        source: s.source,
+        hasSnapshot: Boolean(s.snapshotDataUrl),
+      })),
+    };
+    downloadDataFile(
+      `oko-em-log-${Date.now()}.json`,
+      JSON.stringify(payload, null, 2),
+      "application/json"
+    );
+  }, [downloadDataFile, spikeLog]);
+
+  const exportLogCsv = useCallback(() => {
+    const header = "id,timestamp,phantom,strengthPct,excessPct,anomalyPct,deltaUt,source";
+    const rows = spikeLog.map((s) => {
+      const safeSource = `"${s.source.replace(/"/g, '""')}"`;
+      return [
+        s.id,
+        new Date(s.ts).toISOString(),
+        s.phantom,
+        s.strength,
+        s.excessPct,
+        s.anomalyPct,
+        s.deltaUt !== null ? s.deltaUt.toFixed(3) : "",
+        safeSource,
+      ].join(",");
+    });
+    downloadDataFile(
+      `oko-em-log-${Date.now()}.csv`,
+      [header, ...rows].join("\n"),
+      "text/csv;charset=utf-8"
+    );
+  }, [downloadDataFile, spikeLog]);
+
+  const handleManualSnapshot = useCallback(() => {
+    const now = Date.now();
+    const emPct = renderState.emAnomalyPct;
+    const ambient = renderState.emAmbientPct;
+    const excess = Math.max(0, emPct - ambient);
+    const meta = {
+      ts: now,
+      strength: clamp(emPct, 1, 100),
+      excessPct: excess,
+      phantom: excess >= PHANTOM_EXCESS_MIN_PCT,
+      source: `ручной снимок (фон ${ambient}%)`,
+      deltaUt: compass.magneticDeltaUt,
+      anomalyPct: emPct,
+    };
+    const nextId = spikeIdRef.current++;
+    const snapshotDataUrl = captureAnnotatedSnapshot(meta, nextId);
+    const ev: EmSpikeEvent = {
+      id: nextId,
+      ...meta,
+      snapshotDataUrl,
+    };
+    setSpikeLog((prev) => [ev, ...prev].slice(0, 24));
+    setLiveSpikeCount((c) => c + 1);
+    setSpikesOpen(true);
+    setPreviewEvent(ev);
+  }, [
+    captureAnnotatedSnapshot,
+    compass.magneticDeltaUt,
+    renderState.emAmbientPct,
+    renderState.emAnomalyPct,
+  ]);
 
   const historyRef = useRef<Float32Array>(new Float32Array(HISTORY_LEN));
   const spikeHistoryRef = useRef<Uint8Array>(new Uint8Array(HISTORY_LEN));
@@ -408,8 +612,7 @@ export function EmVisionOverlay({
           1,
           100
         );
-        const ev: EmSpikeEvent = {
-          id: spikeIdRef.current++,
+        const meta = {
           ts: now,
           strength,
           excessPct: Math.max(0, maxExcess),
@@ -418,8 +621,18 @@ export function EmVisionOverlay({
           deltaUt: compass.magneticDeltaUt,
           anomalyPct: emPct,
         };
+        const nextId = spikeIdRef.current++;
+        const snapshotDataUrl =
+          isPhantomTrigger && !compact
+            ? captureAnnotatedSnapshot(meta, nextId)
+            : undefined;
+        const ev: EmSpikeEvent = {
+          id: nextId,
+          ...meta,
+          snapshotDataUrl,
+        };
         setLiveSpikeCount((c) => c + 1);
-        setSpikeLog((prev) => [ev, ...prev].slice(0, 16));
+        setSpikeLog((prev) => [ev, ...prev].slice(0, 24));
 
         if (!compact) {
           if (hapticsEnabled) {
@@ -1255,40 +1468,151 @@ export function EmVisionOverlay({
             </div>
           )}
 
-          {/* Spike & Phantom Anomaly Log */}
-          {spikesOpen && spikeLog.length > 0 && (
-            <div className="bg-zinc-950/92 border border-rose-400/40 px-2.5 py-2 max-w-sm max-h-44 overflow-y-auto flex flex-col gap-1 text-[10px] font-mono">
-              <div className="flex items-center justify-between text-rose-200 font-semibold border-b border-white/10 pb-1">
-                <span>Аномалии и всплески (+10% без объекта)</span>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setSpikeLog([]);
-                    setLiveSpikeCount(0);
-                  }}
-                  className="text-white/55 hover:text-white cursor-pointer"
-                >
-                  сброс
-                </button>
+          {/* Snapshot Preview Card */}
+          {previewEvent?.snapshotDataUrl && (
+            <div className="bg-zinc-950/95 border border-cyan-400/50 p-2 max-w-sm flex flex-col gap-1.5 shadow-2xl">
+              <div className="flex items-center justify-between gap-2 text-[10px] font-mono">
+                <span className="text-cyan-200 font-semibold truncate">
+                  Снимок · {formatTimeShort(previewEvent.ts)}
+                </span>
+                <div className="flex items-center gap-2 shrink-0">
+                  <a
+                    href={previewEvent.snapshotDataUrl}
+                    download={`oko-em-snapshot-${previewEvent.id}.png`}
+                    className="inline-flex items-center gap-1 text-emerald-300 hover:text-emerald-200"
+                  >
+                    <Download className="w-3 h-3" />
+                    <span>PNG</span>
+                  </a>
+                  <button
+                    type="button"
+                    onClick={() => setPreviewEvent(null)}
+                    className="text-white/55 hover:text-white cursor-pointer"
+                    aria-label="Закрыть снимок"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
               </div>
-              {spikeLog.map((s) => (
-                <div
-                  key={s.id}
-                  className="flex items-center justify-between gap-2 text-white/85"
-                >
-                  <span className="text-white/45 tabular-nums shrink-0">
-                    {formatTimeShort(s.ts)}
-                  </span>
-                  <span className="truncate flex-1">{s.source}</span>
-                  <span
-                    className={`font-semibold tabular-nums shrink-0 ${
-                      s.phantom ? "text-rose-300" : "text-amber-300"
+              <img
+                src={previewEvent.snapshotDataUrl}
+                alt={`ЭМ-снимок ${previewEvent.source}`}
+                className="w-full h-auto border border-white/10 block"
+              />
+            </div>
+          )}
+
+          {/* Smarter Spike & Phantom Anomaly Log with Filters + JSON/CSV Export */}
+          {spikesOpen && (
+            <div className="bg-zinc-950/94 backdrop-blur-sm border border-rose-400/40 px-2.5 py-2 w-[310px] max-w-[90vw] max-h-56 overflow-y-auto flex flex-col gap-1.5 text-[10px] font-mono">
+              <div className="flex items-center justify-between gap-2 border-b border-white/10 pb-1.5">
+                <span className="text-rose-200 font-semibold truncate">
+                  Журнал ЭМ ({spikeLog.length})
+                </span>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    disabled={spikeLog.length === 0}
+                    onClick={exportLogJson}
+                    className="px-1.5 py-0.5 border border-cyan-400/35 text-cyan-200 hover:bg-cyan-500/15 disabled:opacity-35 cursor-pointer"
+                    title="Скачать журнал в JSON"
+                  >
+                    JSON
+                  </button>
+                  <button
+                    type="button"
+                    disabled={spikeLog.length === 0}
+                    onClick={exportLogCsv}
+                    className="px-1.5 py-0.5 border border-emerald-400/35 text-emerald-200 hover:bg-emerald-500/15 disabled:opacity-35 cursor-pointer"
+                    title="Скачать журнал в CSV"
+                  >
+                    CSV
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSpikeLog([]);
+                      setLiveSpikeCount(0);
+                      setPreviewEvent(null);
+                    }}
+                    className="text-white/50 hover:text-white cursor-pointer"
+                  >
+                    сброс
+                  </button>
+                </div>
+              </div>
+
+              <div className="flex items-center gap-1 text-[9.5px]">
+                {(
+                  [
+                    ["all", "все"],
+                    ["phantom", "фантом"],
+                    ["strong", "сильные"],
+                  ] as const
+                ).map(([fid, label]) => (
+                  <button
+                    key={fid}
+                    type="button"
+                    onClick={() => setLogFilter(fid)}
+                    className={`px-1.5 py-0.5 border cursor-pointer ${
+                      logFilter === fid
+                        ? "border-rose-400/60 bg-rose-500/15 text-rose-100"
+                        : "border-white/10 text-white/55 hover:text-white"
                     }`}
                   >
-                    {s.excessPct > 0 ? `+${s.excessPct}%` : `${s.strength}%`}
-                  </span>
-                </div>
-              ))}
+                    {label}
+                  </button>
+                ))}
+              </div>
+
+              {(() => {
+                const filtered = spikeLog.filter((s) =>
+                  logFilter === "phantom"
+                    ? s.phantom
+                    : logFilter === "strong"
+                      ? s.strength >= 60 || s.excessPct >= 20
+                      : true
+                );
+                if (filtered.length === 0) {
+                  return (
+                    <div className="text-white/45 py-2 text-center">
+                      Событий по фильтру пока нет
+                    </div>
+                  );
+                }
+                return filtered.map((s) => (
+                  <div
+                    key={s.id}
+                    className="flex items-center justify-between gap-2 text-white/85 border-b border-white/5 pb-1 last:border-b-0"
+                  >
+                    {s.snapshotDataUrl && (
+                      <button
+                        type="button"
+                        onClick={() => setPreviewEvent(s)}
+                        className="w-8 h-5 border border-cyan-400/40 overflow-hidden shrink-0 cursor-pointer hover:border-cyan-200"
+                        title="Открыть аннотированный снимок"
+                      >
+                        <img
+                          src={s.snapshotDataUrl}
+                          alt=""
+                          className="w-full h-full object-cover block"
+                        />
+                      </button>
+                    )}
+                    <span className="text-white/45 tabular-nums shrink-0">
+                      {formatTimeShort(s.ts)}
+                    </span>
+                    <span className="truncate flex-1">{s.source}</span>
+                    <span
+                      className={`font-semibold tabular-nums shrink-0 ${
+                        s.phantom ? "text-rose-300" : "text-amber-300"
+                      }`}
+                    >
+                      {s.excessPct > 0 ? `+${s.excessPct}%` : `${s.strength}%`}
+                    </span>
+                  </div>
+                ));
+              })()}
             </div>
           )}
 
@@ -1377,6 +1701,19 @@ export function EmVisionOverlay({
               <span>
                 {phantomCount > 0 ? `${phantomCount} / ${liveSpikeCount}` : liveSpikeCount}
               </span>
+            </button>
+
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                handleManualSnapshot();
+              }}
+              className="p-1 border border-cyan-400/35 bg-cyan-500/10 hover:bg-cyan-500/20 text-cyan-200 cursor-pointer"
+              title="Сделать аннотированный ЭМ-снимок в журнал"
+              aria-label="Сделать ЭМ-снимок"
+            >
+              <Camera className="w-3 h-3" />
             </button>
 
             <button

@@ -24,6 +24,7 @@ interface AssetPreloaderOverlayProps {
   onResume: () => void;
   onRetry: () => void;
   onClearCache: () => void;
+  onToggleItem?: (id: string, enabled: boolean) => void;
 }
 
 function formatBytesShort(bytes: number): string {
@@ -66,6 +67,11 @@ function statusBadge(item: ManagedAssetItem): { label: string; cls: string } {
         label: `Пауза · ${item.progressPct}%`,
         cls: "text-amber-200 border-amber-400/45 bg-amber-500/12",
       };
+    case "disabled":
+      return {
+        label: "Выключен",
+        cls: "text-white/40 border-white/10 bg-white/[0.02]",
+      };
     case "error":
       return {
         label: "Ошибка",
@@ -93,8 +99,9 @@ export function AssetPreloaderOverlay({
   onResume,
   onRetry,
   onClearCache,
+  onToggleItem,
 }: AssetPreloaderOverlayProps) {
-  const hasErrors = snapshot.items.some((i) => i.status === "error");
+  const hasErrors = snapshot.items.some((i) => i.enabled && i.status === "error");
   const showFloatingBar =
     !isOpen &&
     snapshot.totalCount > 0 &&
@@ -273,7 +280,11 @@ export function AssetPreloaderOverlay({
                 return (
                   <div
                     key={item.id}
-                    className="border border-white/10 bg-white/[0.02] p-2.5 flex flex-col gap-1.5"
+                    className={`border p-2.5 flex flex-col gap-1.5 transition-opacity ${
+                      item.enabled
+                        ? "border-white/10 bg-white/[0.02]"
+                        : "border-white/8 bg-black/30 opacity-60"
+                    }`}
                   >
                     <div className="flex items-start justify-between gap-2">
                       <div className="flex items-start gap-2 min-w-0">
@@ -285,7 +296,7 @@ export function AssetPreloaderOverlay({
                         <div className="min-w-0">
                           <div className="text-[11.5px] font-medium text-white truncate flex items-center gap-1.5">
                             <span className="truncate">{item.title}</span>
-                            {done && (
+                            {done && item.enabled && (
                               <CheckCircle2 className="w-3 h-3 text-emerald-400 shrink-0" />
                             )}
                           </div>
@@ -294,18 +305,42 @@ export function AssetPreloaderOverlay({
                           </div>
                         </div>
                       </div>
-                      <span
-                        className={`text-[9.5px] font-mono tabular-nums px-1.5 py-0.5 border shrink-0 ${badge.cls}`}
-                      >
-                        {badge.label}
-                      </span>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <span
+                          className={`text-[9.5px] font-mono tabular-nums px-1.5 py-0.5 border shrink-0 ${badge.cls}`}
+                        >
+                          {badge.label}
+                        </span>
+                        {onToggleItem && (
+                          <button
+                            type="button"
+                            role="switch"
+                            aria-checked={item.enabled}
+                            aria-label={`${item.enabled ? "Выключить" : "Включить"} ${item.title}`}
+                            onClick={() => onToggleItem(item.id, !item.enabled)}
+                            className={`relative w-8 h-4.5 rounded-full border transition-colors cursor-pointer shrink-0 ${
+                              item.enabled
+                                ? "bg-emerald-500/35 border-emerald-400/60"
+                                : "bg-white/5 border-white/20"
+                            }`}
+                          >
+                            <span
+                              className={`block w-3 h-3 rounded-full transition-transform ${
+                                item.enabled
+                                  ? "translate-x-4 bg-emerald-300"
+                                  : "translate-x-0.5 bg-white/45"
+                              }`}
+                            />
+                          </button>
+                        )}
+                      </div>
                     </div>
 
                     <div className="flex items-center gap-2">
                       <div className="flex-1 h-1 bg-white/10 overflow-hidden">
                         <div
                           className={`h-full transition-[width] duration-150 ${
-                            done
+                            done && item.enabled
                               ? "bg-emerald-400"
                               : item.status === "error"
                                 ? "bg-rose-400"

@@ -16,6 +16,7 @@ export type AssetLoadStatus =
   | "cached"
   | "ready"
   | "paused"
+  | "disabled"
   | "error";
 
 export interface ManagedAssetItem {
@@ -25,6 +26,7 @@ export interface ManagedAssetItem {
   kind: AssetEntryKind;
   version: string;
   status: AssetLoadStatus;
+  enabled: boolean;
   progressPct: number; // 0..100
   loadedBytes: number;
   totalBytes: number;
@@ -94,6 +96,30 @@ interface ServerPackDescriptor {
 const IDB_NAME = "oko_device_assets_v1";
 const IDB_VERSION = 1;
 const IDB_STORE = "packs";
+const DISABLED_KEY = "oko_disabled_plugins_v1";
+
+function loadDisabledIds(): Set<string> {
+  if (typeof localStorage === "undefined") return new Set();
+  try {
+    const raw = localStorage.getItem(DISABLED_KEY);
+    if (!raw) return new Set();
+    const arr = JSON.parse(raw);
+    return Array.isArray(arr)
+      ? new Set(arr.filter((x): x is string => typeof x === "string"))
+      : new Set();
+  } catch {
+    return new Set();
+  }
+}
+
+function saveDisabledIds(ids: Set<string>): void {
+  if (typeof localStorage === "undefined") return;
+  try {
+    localStorage.setItem(DISABLED_KEY, JSON.stringify([...ids]));
+  } catch {
+    // ignore storage quota errors
+  }
+}
 
 const PLUGIN_DEFINITIONS: PluginDefinition[] = [
   {
@@ -241,6 +267,7 @@ class PluginAssetManager {
   private emSignatures: EmSignatureProfile[] = [];
   private opticsLutLoaded = false;
 
+  private disabledIds: Set<string> = loadDisabledIds();
   private started = false;
   private isPaused = false;
   private isRunningLoop = false;
@@ -250,6 +277,7 @@ class PluginAssetManager {
 
   constructor() {
     for (const pl of PLUGIN_DEFINITIONS) {
+      const enabled = !this.disabledIds.has(pl.id);
       this.orderedIds.push(pl.id);
       this.items.set(pl.id, {
         id: pl.id,
@@ -257,7 +285,8 @@ class PluginAssetManager {
         description: pl.description,
         kind: "plugin",
         version: pl.version,
-        status: "pending",
+        status: enabled ? "pending" : "disabled",
+        enabled,
         progressPct: 0,
         loadedBytes: 0,
         totalBytes: pl.estimatedBytes,
@@ -330,9 +359,12 @@ class PluginAssetManager {
     let loadedBytes = 0;
     let totalBytes = 0;
     let readyCount = 0;
+    let enabledCount = 0;
     let isDownloading = false;
 
     for (const item of list) {
+      if (!item.enabled) continue;
+      enabledCount += 1;
       const tb = Math.max(1, item.totalBytes);
       totalBytes += tb;
       const done = item.status === "ready" || item.status === "cached";
@@ -343,8 +375,8 @@ class PluginAssetManager {
       }
     }
 
-    const totalCount = list.length;
-    const allReady = totalCount > 0 && readyCount === totalCount;
+    const totalCount = enabledCount;
+    const allReady = readyCount === totalCount;
     const overallPct =
       totalBytes > 0
         ? Math.min(100, Math.round((loadedBytes / totalBytes) * 100))
@@ -477,6 +509,7 @@ class PluginAssetManager {
 
       for (const mp of manifestPacks) {
         if (!this.items.has(mp.id)) {
+          const enabled = !this.disabledIds.has(mp.id);
           this.orderedIds.push(mp.id);
           this.items.set(mp.id, {
             id: mp.id,
@@ -484,7 +517,8 @@ class PluginAssetManager {
             description: mp.description,
             kind: "pack",
             version: mp.version,
-            status: "checking",
+            status: enabled ? "checking" : "disabled",
+            enabled,
             progressPct: 0,
             loadedBytes: 0,
             totalBytes: Math.max(1024, mp.bytes),
@@ -495,11 +529,11 @@ class PluginAssetManager {
       }
       this.emit();
 
-      // 2. Check device IndexedDB first for every pack; mount cached ones instantly
+      // 2. Check device IndexedDB first for every enabled pack; mount cached ones instantly
       const packsToDownload: ServerPackDescriptor[] = [];
       for (const mp of manifestPacks) {
         const item = this.items.get(mp.id);
-        if (!item) continue;
+        if (!item || !item.enabled) continue;
         const cached = await readPackFromDb(mp.id);
         if (cached && cached.version === mp.version && cached.payload) {
           this.activatePackPayload(mp.id, cached.payload);
@@ -518,11 +552,11 @@ class PluginAssetManager {
       }
       this.emit();
 
-      // 3. Incrementally preload lazy UI/DSP plugins in background for zero-stutter activation
+      // 3. Incrementally preload enabled lazy UI/DSP plugins in background for zero-stutter activation
       for (const def of PLUGIN_DEFINITIONS) {
         if (this.isPaused) break;
         const item = this.items.get(def.id);
-        if (!item || item.status === "ready" || item.status === "cached") continue;
+        if (!item || !item.enabled || item.status === "ready" || item.status === "cached") continue;
         await this.preloadPluginNow(def.id);
         // Yield briefly to keep UI/video frames smooth at 60fps
         await new Promise((r) => window.setTimeout(r, 40));
@@ -532,7 +566,7 @@ class PluginAssetManager {
       for (const mp of packsToDownload) {
         if (this.isPaused) break;
         const item = this.items.get(mp.id);
-        if (!item || item.status === "ready" || item.status === "cached") continue;
+        if (!item || !item.enabled || item.status === "ready" || item.status === "cached") continue;
 
         const ctrl = new AbortController();
         this.activeAbortController = ctrl;
@@ -655,10 +689,48 @@ class PluginAssetManager {
     void this.runPipeline();
   }
 
+  public isItemEnabled(id: string): boolean {
+    return !this.disabledIds.has(id);
+  }
+
+  public setItemEnabled(id: string, enabled: boolean): void {
+    const item = this.items.get(id);
+    if (!item) return;
+
+    if (enabled) {
+      this.disabledIds.delete(id);
+      saveDisabledIds(this.disabledIds);
+      item.enabled = true;
+      if (item.status === "disabled") {
+        item.status = "queued";
+        item.error = undefined;
+      }
+      this.isPaused = false;
+      this.emit();
+      void this.runPipeline();
+    } else {
+      this.disabledIds.add(id);
+      saveDisabledIds(this.disabledIds);
+      item.enabled = false;
+      item.status = "disabled";
+      item.speedKbps = 0;
+      if (item.kind === "pack") {
+        this.packPayloads.delete(id);
+        if (id === "pack-spatial-ontology") this.spatialOntology = [];
+        if (id === "pack-em-signatures") this.emSignatures = [];
+        if (id === "pack-optics-lut") this.opticsLutLoaded = false;
+      }
+      this.emit();
+    }
+  }
+
   public retryMissing(): void {
     this.isPaused = false;
     for (const item of this.items.values()) {
-      if (item.status === "error" || item.status === "paused" || item.status === "pending") {
+      if (
+        item.enabled &&
+        (item.status === "error" || item.status === "paused" || item.status === "pending")
+      ) {
         item.status = "queued";
         item.error = undefined;
       }
@@ -677,7 +749,7 @@ class PluginAssetManager {
 
     for (const item of this.items.values()) {
       if (item.kind === "pack") {
-        item.status = "queued";
+        item.status = item.enabled ? "queued" : "disabled";
         item.progressPct = 0;
         item.loadedBytes = 0;
         item.speedKbps = 0;

@@ -14,7 +14,11 @@ import {
   EyeOff,
   Flashlight,
   Image as ImageIcon,
+  LayoutGrid,
   Link2,
+  List,
+  Maximize2,
+  Minimize2,
   QrCode,
   Radio,
   RefreshCw,
@@ -213,8 +217,37 @@ export function MeshHubDrawer({
   const [dropTargetId, setDropTargetId] = useState<string>("all");
   const [taskTargetId, setTaskTargetId] = useState<string>("all");
   const [taskQueryDraft, setTaskQueryDraft] = useState("");
+  const [streamViewMode, setStreamViewMode] = useState<"grid" | "list">("grid");
+  const [spotlightNodeId, setSpotlightNodeId] = useState<string | null>(null);
+  const [pingRipple, setPingRipple] = useState<{
+    nodeId: string;
+    x: number;
+    y: number;
+    ts: number;
+  } | null>(null);
 
   const remotePeers = externalNodes.filter((n) => !n.nodeId.endsWith("_cam2"));
+  const liveStreamCount = externalNodes.filter((n) =>
+    n.nodeId.endsWith("_cam2") ? Boolean(secondaryStream) : remoteStreams.has(n.nodeId)
+  ).length;
+  const activeSpotlightNode = spotlightNodeId
+    ? externalNodes.find((n) => n.nodeId === spotlightNodeId) ?? null
+    : null;
+
+  const handleTilePing = (nodeId: string, e: React.MouseEvent<HTMLDivElement>) => {
+    if (!onSendSpatialPing || nodeId.endsWith("_cam2")) return;
+    const rect = e.currentTarget.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
+    const x = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+    const y = Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height));
+    if (onSendSpatialPing(nodeId, x, y, "Метка")) {
+      const ts = Date.now();
+      setPingRipple({ nodeId, x, y, ts });
+      window.setTimeout(() => {
+        setPingRipple((prev) => (prev && prev.ts === ts ? null : prev));
+      }, 900);
+    }
+  };
   const roomCode = settings.meshRoomCode || "OKO-1";
 
   const buildInviteUrl = () => {
@@ -689,24 +722,358 @@ export function MeshHubDrawer({
                 <div className="flex items-center justify-between text-[11px] text-white/70">
                   <span className="flex items-center gap-1.5 font-medium">
                     <Radio className="w-3.5 h-3.5" />
-                    Подключённые потоки ({externalNodes.length})
+                    Потоки ({externalNodes.length})
+                    {externalNodes.length > 0 && (
+                      <span className="text-[10px] font-mono text-emerald-300/90 tabular-nums">
+                        · {liveStreamCount} live
+                      </span>
+                    )}
                   </span>
-                  {onLocateNode && remotePeers.length > 0 && (
-                    <button
-                      type="button"
-                      onClick={() => onLocateNode("all")}
-                      className="inline-flex items-center gap-1 text-[10.5px] font-mono text-amber-300 hover:text-amber-200 underline cursor-pointer"
-                    >
-                      <Flashlight className="w-3 h-3" />
-                      <span>Найти всех</span>
-                    </button>
-                  )}
+                  <div className="flex items-center gap-2">
+                    {externalNodes.length > 0 && (
+                      <div className="inline-flex border border-white/15 bg-black/40">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setStreamViewMode("grid");
+                          }}
+                          className={`p-1 cursor-pointer transition-colors ${
+                            streamViewMode === "grid"
+                              ? "bg-white/15 text-white"
+                              : "text-white/50 hover:text-white/85"
+                          }`}
+                          title="Сетка потоков"
+                          aria-label="Сетка потоков"
+                        >
+                          <LayoutGrid className="w-3.5 h-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setStreamViewMode("list");
+                            setSpotlightNodeId(null);
+                          }}
+                          className={`p-1 cursor-pointer transition-colors ${
+                            streamViewMode === "list"
+                              ? "bg-white/15 text-white"
+                              : "text-white/50 hover:text-white/85"
+                          }`}
+                          title="Список потоков"
+                          aria-label="Список потоков"
+                        >
+                          <List className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    )}
+                    {onLocateNode && remotePeers.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => onLocateNode("all")}
+                        className="inline-flex items-center gap-1 text-[10.5px] font-mono text-amber-300 hover:text-amber-200 underline cursor-pointer"
+                      >
+                        <Flashlight className="w-3 h-3" />
+                        <span>Найти всех</span>
+                      </button>
+                    )}
+                  </div>
                 </div>
 
                 {externalNodes.length === 0 ? (
                   <p className="text-[11px] text-white/50 py-2">
                     Подключённых видеопотоков в комнате {roomCode} пока нет. Добавьте найденное устройство ниже или откройте «QR и вход» на втором устройстве.
                   </p>
+                ) : streamViewMode === "grid" ? (
+                  <div className="flex flex-col gap-2">
+                    {/* Optional Spotlight Feed */}
+                    {activeSpotlightNode && (() => {
+                      const sNode = activeSpotlightNode;
+                      const sStream = sNode.nodeId.endsWith("_cam2")
+                        ? secondaryStream
+                        : remoteStreams.get(sNode.nodeId) ?? null;
+                      const sIsPip = pipNodeId === sNode.nodeId;
+                      const sDir = describeRelativeDirection(
+                        sNode.bearingDeg - effectiveViewerBearingDeg
+                      );
+                      return (
+                        <div className="border border-emerald-400/40 bg-black overflow-hidden flex flex-col">
+                          <div
+                            className="relative aspect-video w-full bg-black overflow-hidden cursor-crosshair"
+                            onClick={(e) => handleTilePing(sNode.nodeId, e)}
+                            title={
+                              onSendSpatialPing && !sNode.nodeId.endsWith("_cam2")
+                                ? "Нажмите для лазерной метки соавтору"
+                                : undefined
+                            }
+                          >
+                            <RemoteVideoView
+                              stream={sStream}
+                              fallbackJpg={sNode.previewJpg}
+                              alt={sNode.name}
+                              className="w-full h-full object-cover block"
+                            />
+                            <RemoteStreamLabelsOverlay
+                              entities={sNode.entities}
+                              isLiveStream={Boolean(sStream)}
+                              p2pActive={sNode.p2pStatus === "open"}
+                              p2pLatencyMs={sNode.p2pLatencyMs}
+                              showLabels={settings.showSpatialLabels}
+                            />
+                            {pingRipple && pingRipple.nodeId === sNode.nodeId && (
+                              <span
+                                className="pointer-events-none absolute w-7 h-7 -ml-3.5 -mt-3.5 rounded-full border-2 border-amber-300 bg-amber-300/25 animate-ping"
+                                style={{
+                                  left: `${pingRipple.x * 100}%`,
+                                  top: `${pingRipple.y * 100}%`,
+                                }}
+                              />
+                            )}
+                            <div className="pointer-events-none absolute inset-x-0 top-0 px-2 py-1.5 bg-gradient-to-b from-black/80 to-transparent flex items-center justify-between gap-2 text-[10px] font-mono">
+                              <div className="flex items-center gap-1.5 min-w-0">
+                                <span
+                                  className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                                    sStream ? "bg-emerald-400" : "bg-amber-300"
+                                  }`}
+                                />
+                                <span className="text-white font-semibold truncate">
+                                  {sNode.name}
+                                </span>
+                                <span className="text-white/60 shrink-0">{sDir}</span>
+                              </div>
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setSpotlightNodeId(null);
+                                }}
+                                className="pointer-events-auto p-1 text-white/75 hover:text-white cursor-pointer bg-black/50"
+                                title="Свернуть фокус"
+                                aria-label="Свернуть фокус"
+                              >
+                                <Minimize2 className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                          </div>
+                          <div className="px-2.5 py-1.5 bg-zinc-950/90 border-t border-white/10 flex items-center justify-between gap-2 text-[10.5px] font-mono">
+                            <span className="text-white/60 truncate">
+                              {sNode.scene || ROLE_LABELS[sNode.role]}
+                            </span>
+                            <div className="flex items-center gap-2 shrink-0">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  if (
+                                    !sIsPip &&
+                                    !sStream &&
+                                    !sNode.nodeId.endsWith("_cam2")
+                                  ) {
+                                    onRequestStream(sNode.nodeId);
+                                  }
+                                  onSelectPipNode(sIsPip ? null : sNode.nodeId);
+                                }}
+                                className="inline-flex items-center gap-1 px-2 py-0.5 border border-white/15 text-white/85 hover:text-white cursor-pointer"
+                              >
+                                {sIsPip ? <EyeOff className="w-3 h-3" /> : <Eye className="w-3 h-3" />}
+                                <span>{sIsPip ? "Скрыть" : "PiP"}</span>
+                              </button>
+                              {!sStream && !sNode.nodeId.endsWith("_cam2") && (
+                                <button
+                                  type="button"
+                                  onClick={() => onRequestStream(sNode.nodeId)}
+                                  className="inline-flex items-center gap-1 px-2 py-0.5 border border-emerald-400/45 bg-emerald-500/12 text-emerald-200 cursor-pointer"
+                                >
+                                  <RefreshCw className="w-3 h-3" />
+                                  <span>Live</span>
+                                </button>
+                              )}
+                              {onLocateNode && !sNode.nodeId.endsWith("_cam2") && (
+                                <button
+                                  type="button"
+                                  onClick={() => onLocateNode(sNode.nodeId)}
+                                  className="p-1 border border-amber-400/35 text-amber-300 hover:bg-amber-500/15 cursor-pointer"
+                                  title="Найти устройство"
+                                  aria-label="Найти устройство"
+                                >
+                                  <Flashlight className="w-3 h-3" />
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    })()}
+
+                    {/* Responsive Multi-Feed Grid */}
+                    <div
+                      className={`grid gap-2 ${
+                        externalNodes.length === 1 ? "grid-cols-1" : "grid-cols-2"
+                      }`}
+                    >
+                      {externalNodes.map((node) => {
+                        const rel = node.bearingDeg - effectiveViewerBearingDeg;
+                        const dir = describeRelativeDirection(rel);
+                        const isPip = pipNodeId === node.nodeId;
+                        const isSpotlight = spotlightNodeId === node.nodeId;
+                        const nodeStream = node.nodeId.endsWith("_cam2")
+                          ? secondaryStream
+                          : remoteStreams.get(node.nodeId) ?? null;
+                        return (
+                          <div
+                            key={node.nodeId}
+                            className={`border flex flex-col overflow-hidden transition-colors ${
+                              isSpotlight
+                                ? "border-emerald-400/65 bg-emerald-950/15"
+                                : node.isLeader
+                                  ? "border-amber-400/35 bg-amber-950/10"
+                                  : "border-white/12 bg-white/[0.02]"
+                            }`}
+                          >
+                            <div
+                              className="relative aspect-video w-full bg-black overflow-hidden cursor-crosshair"
+                              onClick={(e) => handleTilePing(node.nodeId, e)}
+                              title={
+                                onSendSpatialPing && !node.nodeId.endsWith("_cam2")
+                                  ? "Нажмите на кадр для метки соавтору"
+                                  : node.name
+                              }
+                            >
+                              <RemoteVideoView
+                                stream={nodeStream}
+                                fallbackJpg={node.previewJpg}
+                                alt={node.name}
+                                className="w-full h-full object-cover block"
+                              />
+                              <RemoteStreamLabelsOverlay
+                                entities={node.entities}
+                                isLiveStream={Boolean(nodeStream)}
+                                p2pActive={node.p2pStatus === "open"}
+                                p2pLatencyMs={node.p2pLatencyMs}
+                                compact
+                                showLabels={settings.showSpatialLabels}
+                              />
+                              {pingRipple && pingRipple.nodeId === node.nodeId && (
+                                <span
+                                  className="pointer-events-none absolute w-6 h-6 -ml-3 -mt-3 rounded-full border-2 border-amber-300 bg-amber-300/25 animate-ping"
+                                  style={{
+                                    left: `${pingRipple.x * 100}%`,
+                                    top: `${pingRipple.y * 100}%`,
+                                  }}
+                                />
+                              )}
+                              <div className="pointer-events-none absolute inset-x-0 top-0 px-1.5 py-1 bg-gradient-to-b from-black/80 to-transparent flex items-center justify-between gap-1 text-[9.5px] font-mono">
+                                <span className="flex items-center gap-1 min-w-0">
+                                  <span
+                                    className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                                      nodeStream ? "bg-emerald-400" : "bg-amber-300/80"
+                                    }`}
+                                  />
+                                  {node.isLeader && (
+                                    <Crown className="w-2.5 h-2.5 text-amber-300 shrink-0" />
+                                  )}
+                                  <span className="text-white font-semibold truncate">
+                                    {node.name}
+                                  </span>
+                                </span>
+                                <span className="text-white/65 shrink-0 tabular-nums">
+                                  {node.batteryPct !== null ? `${node.batteryPct}%` : dir}
+                                </span>
+                              </div>
+                            </div>
+                            <div className="px-1.5 py-1 bg-zinc-950/85 border-t border-white/10 flex items-center justify-between gap-1">
+                              <span className="text-[9px] font-mono text-white/50 truncate">
+                                {node.p2pStatus === "open"
+                                  ? `P2P${
+                                      typeof node.p2pLatencyMs === "number"
+                                        ? ` ${node.p2pLatencyMs}мс`
+                                        : ""
+                                    }`
+                                  : dir}
+                              </span>
+                              <div className="flex items-center gap-0.5 shrink-0">
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setSpotlightNodeId(isSpotlight ? null : node.nodeId)
+                                  }
+                                  className={`p-1 cursor-pointer transition-colors ${
+                                    isSpotlight
+                                      ? "text-emerald-300"
+                                      : "text-white/60 hover:text-white"
+                                  }`}
+                                  title={isSpotlight ? "Убрать фокус" : "Увеличить поток"}
+                                  aria-label={isSpotlight ? "Убрать фокус" : "Увеличить поток"}
+                                >
+                                  {isSpotlight ? (
+                                    <Minimize2 className="w-3 h-3" />
+                                  ) : (
+                                    <Maximize2 className="w-3 h-3" />
+                                  )}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    if (
+                                      !isPip &&
+                                      !nodeStream &&
+                                      !node.nodeId.endsWith("_cam2")
+                                    ) {
+                                      onRequestStream(node.nodeId);
+                                    }
+                                    onSelectPipNode(isPip ? null : node.nodeId);
+                                  }}
+                                  className={`p-1 cursor-pointer transition-colors ${
+                                    isPip
+                                      ? "text-cyan-300"
+                                      : "text-white/60 hover:text-white"
+                                  }`}
+                                  title={isPip ? "Скрыть окно PiP" : "Вынести в окно PiP"}
+                                  aria-label={isPip ? "Скрыть окно PiP" : "Вынести в окно PiP"}
+                                >
+                                  {isPip ? (
+                                    <EyeOff className="w-3 h-3" />
+                                  ) : (
+                                    <Eye className="w-3 h-3" />
+                                  )}
+                                </button>
+                                {!nodeStream && !node.nodeId.endsWith("_cam2") && (
+                                  <button
+                                    type="button"
+                                    onClick={() => onRequestStream(node.nodeId)}
+                                    className="p-1 text-emerald-400 hover:text-emerald-300 cursor-pointer"
+                                    title="Запросить живой WebRTC поток"
+                                    aria-label="Запросить живой поток"
+                                  >
+                                    <RefreshCw className="w-3 h-3" />
+                                  </button>
+                                )}
+                                {onLocateNode && !node.nodeId.endsWith("_cam2") && (
+                                  <button
+                                    type="button"
+                                    onClick={() => onLocateNode(node.nodeId)}
+                                    className="p-1 text-amber-300/85 hover:text-amber-200 cursor-pointer"
+                                    title="Найти устройство"
+                                    aria-label="Найти устройство"
+                                  >
+                                    <Flashlight className="w-3 h-3" />
+                                  </button>
+                                )}
+                                {onRemovePeer && !node.nodeId.endsWith("_cam2") && (
+                                  <button
+                                    type="button"
+                                    onClick={() => onRemovePeer(node.nodeId)}
+                                    className="p-1 text-white/45 hover:text-rose-300 cursor-pointer"
+                                    title="Отключить устройство"
+                                    aria-label="Отключить устройство"
+                                  >
+                                    <X className="w-3 h-3" />
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
                 ) : (
                   <div className="flex flex-col gap-2">
                     {externalNodes.map((node) => {

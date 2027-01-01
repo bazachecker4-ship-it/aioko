@@ -299,6 +299,7 @@ export default function App() {
   const [bluetoothOpen, setBluetoothOpen] = useState(false);
   const [voiceSearchOpen, setVoiceSearchOpen] = useState(false);
   const [filtersMenuOpen, setFiltersMenuOpen] = useState(false);
+  const [desktopMenuOpen, setDesktopMenuOpen] = useState(false);
   const [diagnosticDrawerOpen, setDiagnosticDrawerOpen] = useState(false);
   const [assetsModalOpen, setAssetsModalOpen] = useState(false);
   const [mobileMoreOpen, setMobileMoreOpen] = useState(false);
@@ -502,6 +503,19 @@ export default function App() {
       return;
     }
 
+    // Drop unauthenticated localStorage records before Firestore snapshot arrives
+    // so writes never target non-existent local IDs with updateDoc.
+    setPeople((prev) => {
+      const filtered = prev.filter((p) => p.ownerId === uid);
+      peopleRef.current = filtered;
+      return filtered;
+    });
+    setMemories((prev) => {
+      const filtered = prev.filter((m) => m.ownerId === uid);
+      memoriesRef.current = filtered;
+      return filtered;
+    });
+
     const unsubPeople = subscribePeople(
       uid,
       (remotePeople) => {
@@ -646,11 +660,13 @@ export default function App() {
 
       const activeUser = userRef.current;
       if (activeUser) {
+        const remoteExisting =
+          existing && existing.ownerId === activeUser.uid ? existing : null;
         let savedRemote: PersonMemory;
-        if (existing && input.replace) {
+        if (remoteExisting && input.replace) {
           const updated: PersonMemory = {
-            ...existing,
-            name: nameClean || existing.name,
+            ...remoteExisting,
+            name: nameClean || remoteExisting.name,
             role: clampStr(input.role ?? "", 120),
             appearance: clampStr(input.appearance ?? "", 400),
             notes: clampStr(input.notes ?? "", 1200),
@@ -660,7 +676,7 @@ export default function App() {
           await replacePersonRemote(activeUser.uid, updated);
           savedRemote = updated;
         } else {
-          savedRemote = await createOrUpdatePersonRemote(activeUser.uid, existing, {
+          savedRemote = await createOrUpdatePersonRemote(activeUser.uid, remoteExisting, {
             name: nameClean,
             role: input.role,
             appearance: input.appearance,
@@ -757,7 +773,9 @@ export default function App() {
 
       const activeUser = userRef.current;
       if (activeUser) {
-        const savedRemote = await createOrUpdateMemoryRemote(activeUser.uid, existing, {
+        const remoteExisting =
+          existing && existing.ownerId === activeUser.uid ? existing : null;
+        const savedRemote = await createOrUpdateMemoryRemote(activeUser.uid, remoteExisting, {
           title: titleClean,
           content: contentClean,
           category: input.category,
@@ -807,7 +825,7 @@ export default function App() {
       const target = peopleRef.current.find((p) => p.id === id);
       const tombstones = recordMemoryTombstone(id, "person");
       const activeUser = userRef.current;
-      if (activeUser) {
+      if (activeUser && (!target || target.ownerId === activeUser.uid)) {
         await deletePersonRemote(activeUser.uid, id);
       } else {
         const next = peopleRef.current.filter((p) => p.id !== id);
@@ -826,9 +844,10 @@ export default function App() {
 
   const removeMemory = useCallback(
     async (id: string) => {
+      const target = memoriesRef.current.find((m) => m.id === id);
       const tombstones = recordMemoryTombstone(id, "memory");
       const activeUser = userRef.current;
-      if (activeUser) {
+      if (activeUser && (!target || target.ownerId === activeUser.uid)) {
         await deleteMemoryRemote(activeUser.uid, id);
       } else {
         const next = memoriesRef.current.filter((m) => m.id !== id);
@@ -2128,9 +2147,13 @@ export default function App() {
             );
             if (delTs >= rp.updatedAtMs) continue;
             const existing =
-              peopleRef.current.find((p) => p.id === rp.id) ||
               peopleRef.current.find(
-                (p) => p.name.toLowerCase() === rp.name.trim().toLowerCase()
+                (p) => p.id === rp.id && p.ownerId === activeUser.uid
+              ) ||
+              peopleRef.current.find(
+                (p) =>
+                  p.ownerId === activeUser.uid &&
+                  p.name.toLowerCase() === rp.name.trim().toLowerCase()
               ) ||
               null;
             if (!existing) {
@@ -2210,9 +2233,13 @@ export default function App() {
             const delTs = deletedMemoryMap.get(rm.id) || 0;
             if (delTs >= rm.updatedAtMs) continue;
             const existing =
-              memoriesRef.current.find((m) => m.id === rm.id) ||
               memoriesRef.current.find(
-                (m) => m.title.toLowerCase() === rm.title.trim().toLowerCase()
+                (m) => m.id === rm.id && m.ownerId === activeUser.uid
+              ) ||
+              memoriesRef.current.find(
+                (m) =>
+                  m.ownerId === activeUser.uid &&
+                  m.title.toLowerCase() === rm.title.trim().toLowerCase()
               ) ||
               null;
             if (!existing || rm.updatedAtMs > existing.updatedAtMs) {
@@ -2816,6 +2843,8 @@ export default function App() {
         title: "Контекст перед сбросом",
         content: summary.trim(),
         category: "note",
+      }).catch((err) => {
+        console.warn("Could not save reset context:", err);
       });
     },
     onErrorNotice: (msg) => pushNotice(msg, "error"),
@@ -4334,27 +4363,6 @@ export default function App() {
               <ScanEye className="w-4 h-4" />
             </button>
 
-            <button
-              type="button"
-              onClick={() => void handleTogglePinRecord()}
-              className={`hud-ctrl-btn ${
-                isRecordingPin ? "hud-ctrl-btn-alert" : ""
-              }`}
-              aria-pressed={isRecordingPin}
-              aria-label={
-                isRecordingPin
-                  ? "Остановить запись точки"
-                  : "Голосовая заметка к точке"
-              }
-              title={
-                isRecordingPin
-                  ? "Остановить запись точки"
-                  : "Голосовая заметка к точке"
-              }
-            >
-              <MapPin className="w-4 h-4" />
-            </button>
-
             <span className="hud-topbar-divider" aria-hidden="true" />
 
             <button
@@ -4381,137 +4389,199 @@ export default function App() {
 
             <button
               type="button"
-              onClick={() => setBluetoothOpen(true)}
+              onClick={() => {
+                setDesktopMenuOpen((v) => !v);
+                setFiltersMenuOpen(false);
+              }}
               className={`hud-ctrl-btn ${
+                desktopMenuOpen ||
+                settings.activeStreamFilters.length > 0 ||
+                settings.cardboardMode ||
                 bluetooth.hasObstacleAlert
-                  ? "hud-ctrl-btn-alert"
-                  : bluetooth.connectedCount > 0
-                    ? "hud-ctrl-btn-active"
-                    : "hud-ctrl-btn-dim"
+                  ? "hud-ctrl-btn-active"
+                  : ""
               }`}
-              aria-label="Bluetooth-устройства и сенсоры"
-              title={`Bluetooth-устройства и сенсоры (${bluetooth.connectedCount})`}
+              aria-expanded={desktopMenuOpen}
+              aria-label="Меню инструментов"
+              title="Инструменты, память, фильтры и настройки"
             >
-              <Bluetooth className="w-4 h-4" />
-              {(bluetooth.hasObstacleAlert || bluetooth.connectedCount > 0) && (
+              <LayoutGrid className="w-4 h-4" />
+              {(bluetooth.hasObstacleAlert ||
+                settings.activeStreamFilters.length > 0 ||
+                isRecordingPin) && (
                 <span
                   aria-hidden="true"
                   className={`absolute top-1.5 right-1.5 w-1.5 h-1.5 rounded-full ${
-                    bluetooth.hasObstacleAlert
+                    bluetooth.hasObstacleAlert || isRecordingPin
                       ? "bg-amber-300 shadow-[0_0_6px_rgba(252,211,77,0.95)]"
-                      : "bg-emerald-300 shadow-[0_0_6px_rgba(110,231,183,0.95)]"
+                      : "bg-cyan-300 shadow-[0_0_6px_rgba(103,232,249,0.95)]"
                   }`}
                 />
               )}
             </button>
-
-            <button
-              type="button"
-              onClick={() => void handleToggleCardboard()}
-              className={`hud-ctrl-btn ${
-                settings.cardboardMode
-                  ? "hud-ctrl-btn-active"
-                  : "hud-ctrl-btn-dim"
-              }`}
-              aria-pressed={settings.cardboardMode}
-              aria-label="Режим Cardboard"
-              title="Режим Cardboard"
-            >
-              <Glasses className="w-4 h-4" />
-            </button>
-
-            <button
-              type="button"
-              onClick={() => void toggleFullImmersion()}
-              className={`hud-ctrl-btn ${
-                settings.immersionMode || isFullscreen
-                  ? "hud-ctrl-btn-active"
-                  : ""
-              }`}
-              aria-pressed={settings.immersionMode || isFullscreen}
-              aria-label={
-                settings.immersionMode
-                  ? "Выйти из полного погружения"
-                  : "Полное погружение и полный экран"
-              }
-              title={
-                settings.immersionMode
-                  ? "Выйти из полного погружения (F / Esc)"
-                  : "Полное погружение и полный экран (F)"
-              }
-            >
-              {settings.immersionMode || isFullscreen ? (
-                <Minimize className="w-4 h-4" />
-              ) : (
-                <Maximize className="w-4 h-4" />
-              )}
-            </button>
-
-            <span className="hud-topbar-divider" aria-hidden="true" />
-
-            <button
-              type="button"
-              onClick={() => setFiltersMenuOpen((v) => !v)}
-              className={`hud-ctrl-btn ${
-                settings.activeStreamFilters.length > 0
-                  ? "hud-ctrl-btn-active"
-                  : filtersMenuOpen
-                    ? ""
-                    : "hud-ctrl-btn-dim"
-              }`}
-              aria-pressed={filtersMenuOpen || settings.activeStreamFilters.length > 0}
-              aria-label="Фильтры видеопотока (скрытые объекты, камеры, ЭМ)"
-              title={`Фильтры видеопотока (${settings.activeStreamFilters.length})`}
-            >
-              <Layers className="w-4 h-4" />
-              {settings.activeStreamFilters.length > 0 && (
-                <span
-                  aria-hidden="true"
-                  className="absolute top-1.5 right-1.5 w-1.5 h-1.5 rounded-full bg-cyan-300 shadow-[0_0_6px_rgba(103,232,249,0.95)]"
-                />
-              )}
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setOpticsOpen(true)}
-              className="hud-ctrl-btn"
-              aria-label="Оптика и голос"
-              title="Оптика и голос"
-            >
-              <SlidersHorizontal className="w-3.5 h-3.5" />
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setVoiceSearchOpen(true)}
-              className="hud-ctrl-btn"
-              aria-label="Голосовой поиск по памяти и камерам"
-              title="Голосовой поиск"
-            >
-              <Search className="w-4 h-4" />
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setMemoryOpen(true)}
-              className="hud-ctrl-btn"
-              aria-label="Память людей и фактов"
-              title="Память"
-            >
-              <Users className="w-4 h-4" />
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setDiagnosticDrawerOpen(true)}
-              className="hud-ctrl-btn"
-              aria-label="Системная диагностика и 40 улучшений"
-              title="Диагностический пульт (40 улучшений)"
-            >
-              <Activity className="w-4 h-4 text-cyan-300" />
-            </button>
           </div>
+
+          {/* Single calm collapsible menu for secondary HUD tools */}
+          {desktopMenuOpen && !settings.cardboardMode && (
+            <div
+              className="pointer-events-auto mt-2 ml-auto w-64 bg-neutral-950/94 backdrop-blur-md border border-white/15 p-2.5 flex flex-col gap-1.5 text-xs shadow-2xl"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="flex items-center justify-between px-1 pb-1 border-b border-white/10">
+                <span className="text-[11px] font-semibold text-white/85">Инструменты</span>
+                <button
+                  type="button"
+                  onClick={() => setDesktopMenuOpen(false)}
+                  className="text-white/50 hover:text-white cursor-pointer"
+                  aria-label="Закрыть меню"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+              <div className="grid grid-cols-2 gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDesktopMenuOpen(false);
+                    void handleTogglePinRecord();
+                  }}
+                  className={`flex items-center gap-2 px-2.5 py-2 border text-left text-[11px] cursor-pointer transition-colors ${
+                    isRecordingPin
+                      ? "border-amber-400/60 bg-amber-500/15 text-amber-100"
+                      : "border-white/10 bg-white/[0.03] text-white/85 hover:border-white/30"
+                  }`}
+                >
+                  <MapPin className="w-3.5 h-3.5 text-amber-300 shrink-0" />
+                  <span className="truncate">{isRecordingPin ? "Стоп пин" : "Точка"}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDesktopMenuOpen(false);
+                    setFiltersMenuOpen(true);
+                  }}
+                  className={`flex items-center gap-2 px-2.5 py-2 border text-left text-[11px] cursor-pointer transition-colors ${
+                    settings.activeStreamFilters.length > 0
+                      ? "border-cyan-400/60 bg-cyan-500/15 text-cyan-100"
+                      : "border-white/10 bg-white/[0.03] text-white/85 hover:border-white/30"
+                  }`}
+                >
+                  <Layers className="w-3.5 h-3.5 text-cyan-300 shrink-0" />
+                  <span className="truncate">
+                    Фильтры{settings.activeStreamFilters.length > 0 ? ` (${settings.activeStreamFilters.length})` : ""}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDesktopMenuOpen(false);
+                    setMemoryOpen(true);
+                  }}
+                  className="flex items-center gap-2 px-2.5 py-2 border border-white/10 bg-white/[0.03] text-white/85 hover:border-white/30 text-left text-[11px] cursor-pointer transition-colors"
+                >
+                  <Users className="w-3.5 h-3.5 text-emerald-300 shrink-0" />
+                  <span className="truncate">Память</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDesktopMenuOpen(false);
+                    setVoiceSearchOpen(true);
+                  }}
+                  className="flex items-center gap-2 px-2.5 py-2 border border-white/10 bg-white/[0.03] text-white/85 hover:border-white/30 text-left text-[11px] cursor-pointer transition-colors"
+                >
+                  <Search className="w-3.5 h-3.5 text-sky-300 shrink-0" />
+                  <span className="truncate">Поиск</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDesktopMenuOpen(false);
+                    setBluetoothOpen(true);
+                  }}
+                  className={`flex items-center gap-2 px-2.5 py-2 border text-left text-[11px] cursor-pointer transition-colors ${
+                    bluetooth.hasObstacleAlert
+                      ? "border-amber-400/60 bg-amber-500/15 text-amber-100"
+                      : bluetooth.connectedCount > 0
+                        ? "border-emerald-400/45 bg-emerald-500/12 text-emerald-100"
+                        : "border-white/10 bg-white/[0.03] text-white/85 hover:border-white/30"
+                  }`}
+                >
+                  <Bluetooth className="w-3.5 h-3.5 text-sky-300 shrink-0" />
+                  <span className="truncate">
+                    Bluetooth{bluetooth.connectedCount > 0 ? ` (${bluetooth.connectedCount})` : ""}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDesktopMenuOpen(false);
+                    setOpticsOpen(true);
+                  }}
+                  className="flex items-center gap-2 px-2.5 py-2 border border-white/10 bg-white/[0.03] text-white/85 hover:border-white/30 text-left text-[11px] cursor-pointer transition-colors"
+                >
+                  <SlidersHorizontal className="w-3.5 h-3.5 text-white/75 shrink-0" />
+                  <span className="truncate">Оптика</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDesktopMenuOpen(false);
+                    void handleToggleCardboard();
+                  }}
+                  className={`flex items-center gap-2 px-2.5 py-2 border text-left text-[11px] cursor-pointer transition-colors ${
+                    settings.cardboardMode
+                      ? "border-emerald-400/50 bg-emerald-500/15 text-emerald-100"
+                      : "border-white/10 bg-white/[0.03] text-white/85 hover:border-white/30"
+                  }`}
+                >
+                  <Glasses className="w-3.5 h-3.5 shrink-0" />
+                  <span className="truncate">Cardboard</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDesktopMenuOpen(false);
+                    void toggleFullImmersion();
+                  }}
+                  className={`flex items-center gap-2 px-2.5 py-2 border text-left text-[11px] cursor-pointer transition-colors ${
+                    settings.immersionMode || isFullscreen
+                      ? "border-cyan-400/50 bg-cyan-500/15 text-cyan-100"
+                      : "border-white/10 bg-white/[0.03] text-white/85 hover:border-white/30"
+                  }`}
+                >
+                  {settings.immersionMode || isFullscreen ? (
+                    <Minimize className="w-3.5 h-3.5 shrink-0" />
+                  ) : (
+                    <Maximize className="w-3.5 h-3.5 shrink-0" />
+                  )}
+                  <span className="truncate">Полный экран</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDesktopMenuOpen(false);
+                    setAssetsModalOpen(true);
+                  }}
+                  className="flex items-center gap-2 px-2.5 py-2 border border-white/10 bg-white/[0.03] text-white/85 hover:border-white/30 text-left text-[11px] cursor-pointer transition-colors"
+                >
+                  <HardDrive className="w-3.5 h-3.5 text-cyan-300 shrink-0" />
+                  <span className="truncate">Плагины</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDesktopMenuOpen(false);
+                    setDiagnosticDrawerOpen(true);
+                  }}
+                  className="flex items-center gap-2 px-2.5 py-2 border border-white/10 bg-white/[0.03] text-white/85 hover:border-white/30 text-left text-[11px] cursor-pointer transition-colors"
+                >
+                  <Activity className="w-3.5 h-3.5 text-cyan-300 shrink-0" />
+                  <span className="truncate">Пульт</span>
+                </button>
+              </div>
+            </div>
+          )}
 
           {/* Quick independent Web Worker filter popover anchored cleanly below toolbar */}
           {filtersMenuOpen && !settings.cardboardMode && (
@@ -5616,6 +5686,7 @@ export default function App() {
         onResume={backgroundPlugins.resume}
         onRetry={() => void backgroundPlugins.retryMissing()}
         onClearCache={() => void backgroundPlugins.clearCachedPacks()}
+        onToggleItem={backgroundPlugins.setItemEnabled}
       />
     </div>
   );

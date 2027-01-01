@@ -110,28 +110,48 @@ export function saveLocalMemories(items: FactMemory[]): void {
   }
 }
 
-export async function ensureUserProfile(user: User): Promise<void> {
-  const path = `users/${user.uid}`;
-  try {
-    const [{ db }, fs] = await Promise.all([
+const ensuredProfiles = new Map<string, Promise<void>>();
+
+async function ensureProfileReady(uid: string): Promise<void> {
+  const inflight = ensuredProfiles.get(uid);
+  if (inflight) return inflight;
+
+  const task = (async () => {
+    const [{ auth, db }, fs] = await Promise.all([
       getFirebaseServices(),
       import("firebase/firestore"),
     ]);
-    const ref = fs.doc(db, "users", user.uid);
+    const ref = fs.doc(db, "users", uid);
     const snap = await fs.getDoc(ref);
-    const displayName =
-      clampStr(
-        user.displayName || user.email?.split("@")[0] || "Пользователь",
-        120
-      ) || "Пользователь";
     if (!snap.exists()) {
+      const currentUser = auth.currentUser;
+      const displayName =
+        clampStr(
+          currentUser?.displayName ||
+            currentUser?.email?.split("@")[0] ||
+            "Пользователь",
+          120
+        ) || "Пользователь";
       await fs.setDoc(ref, {
-        uid: user.uid,
+        uid,
         displayName,
         createdAt: fs.serverTimestamp(),
         updatedAt: fs.serverTimestamp(),
       });
     }
+  })().catch((err) => {
+    ensuredProfiles.delete(uid);
+    throw err;
+  });
+
+  ensuredProfiles.set(uid, task);
+  return task;
+}
+
+export async function ensureUserProfile(user: User): Promise<void> {
+  const path = `users/${user.uid}`;
+  try {
+    await ensureProfileReady(user.uid);
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);
   }
@@ -286,7 +306,10 @@ export async function createOrUpdatePersonRemote(
   ]);
 
   const now = Date.now();
-  if (existing && ID_SAFE_RE.test(existing.id)) {
+  const isRemoteOwned = Boolean(
+    existing && existing.ownerId === uid && ID_SAFE_RE.test(existing.id)
+  );
+  if (existing && isRemoteOwned) {
     const path = `users/${uid}/people/${existing.id}`;
     const role = clampStr(
       input.role !== undefined && input.role !== "" ? input.role : existing.role,
@@ -317,21 +340,29 @@ export async function createOrUpdatePersonRemote(
         tags,
         updatedAt: fs.serverTimestamp(),
       });
+      return {
+        ...existing,
+        name,
+        role,
+        appearance,
+        notes: mergedNotes,
+        tags,
+        updatedAtMs: now,
+      };
     } catch (error) {
-      handleFirestoreError(error, OperationType.UPDATE, path);
+      const code =
+        error && typeof error === "object" && "code" in error
+          ? String((error as { code?: unknown }).code || "")
+          : "";
+      // Only fall back to creating a fresh doc if the remote doc disappeared;
+      // otherwise surface the structured Firestore error immediately.
+      if (code !== "not-found") {
+        handleFirestoreError(error, OperationType.UPDATE, path);
+      }
     }
-
-    return {
-      ...existing,
-      name,
-      role,
-      appearance,
-      notes: mergedNotes,
-      tags,
-      updatedAtMs: now,
-    };
   }
 
+  await ensureProfileReady(uid);
   const id = makeSafeId("per");
   const path = `users/${uid}/people/${id}`;
   const role = clampStr(input.role || "", 120);
@@ -429,7 +460,10 @@ export async function createOrUpdateMemoryRemote(
     import("firebase/firestore"),
   ]);
 
-  if (existing && ID_SAFE_RE.test(existing.id)) {
+  const isRemoteOwned = Boolean(
+    existing && existing.ownerId === uid && ID_SAFE_RE.test(existing.id)
+  );
+  if (existing && isRemoteOwned) {
     const path = `users/${uid}/memories/${existing.id}`;
     try {
       await fs.updateDoc(fs.doc(db, "users", uid, "memories", existing.id), {
@@ -438,18 +472,25 @@ export async function createOrUpdateMemoryRemote(
         category,
         updatedAt: fs.serverTimestamp(),
       });
+      return {
+        ...existing,
+        title,
+        content,
+        category,
+        updatedAtMs: now,
+      };
     } catch (error) {
-      handleFirestoreError(error, OperationType.UPDATE, path);
+      const code =
+        error && typeof error === "object" && "code" in error
+          ? String((error as { code?: unknown }).code || "")
+          : "";
+      if (code !== "not-found") {
+        handleFirestoreError(error, OperationType.UPDATE, path);
+      }
     }
-    return {
-      ...existing,
-      title,
-      content,
-      category,
-      updatedAtMs: now,
-    };
   }
 
+  await ensureProfileReady(uid);
   const id = makeSafeId("mem");
   const path = `users/${uid}/memories/${id}`;
   try {

@@ -217,6 +217,11 @@ export function DraggableRemoteVideoWindow({
   };
 
   const isLocalSecondary = node.nodeId.endsWith("_cam2");
+  const [localPingRipple, setLocalPingRipple] = useState<{
+    x: number;
+    y: number;
+    ts: number;
+  } | null>(null);
 
   const handleVideoClick = (e: React.MouseEvent<HTMLDivElement>) => {
     if (!onSendSpatialPing) return;
@@ -224,6 +229,11 @@ export function DraggableRemoteVideoWindow({
     if (rect.width <= 0 || rect.height <= 0) return;
     const x = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
     const y = Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height));
+    const ts = Date.now();
+    setLocalPingRipple({ x, y, ts });
+    window.setTimeout(() => {
+      setLocalPingRipple((prev) => (prev && prev.ts === ts ? null : prev));
+    }, 900);
     onSendSpatialPing(node.nodeId, x, y, "Указатель");
   };
 
@@ -255,18 +265,24 @@ export function DraggableRemoteVideoWindow({
         title="Перетащите окно в любое место экрана"
       >
         <div className="flex items-center gap-1.5 min-w-0">
-          <Move className="w-3 h-3 text-white/50 shrink-0" />
+          <span
+            className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+              stream ? "bg-emerald-400" : "bg-amber-300/80"
+            }`}
+            aria-hidden="true"
+          />
+          <Move className="w-3 h-3 text-white/40 shrink-0 hidden sm:block" />
           <span className="truncate font-semibold">{node.name}</span>
           {directionLabel && (
-            <span className="text-white/50 shrink-0">· {directionLabel}</span>
+            <span className="text-white/45 shrink-0">· {directionLabel}</span>
           )}
           {node.p2pStatus === "open" && (
             <span
-              className="inline-flex items-center gap-0.5 text-[8px] font-mono text-emerald-400 bg-emerald-950/70 border border-emerald-500/50 px-1 py-0.2 rounded shrink-0"
+              className="inline-flex items-center gap-0.5 text-[8px] font-mono text-emerald-400 bg-emerald-950/70 border border-emerald-500/40 px-1 rounded shrink-0"
               title="Прямой P2P DataChannel активен"
             >
               <Zap className="w-2.5 h-2.5 fill-current" />
-              P2P{typeof node.p2pLatencyMs === "number" ? ` ${node.p2pLatencyMs}мс` : ""}
+              {typeof node.p2pLatencyMs === "number" ? `${node.p2pLatencyMs}мс` : "P2P"}
             </span>
           )}
         </div>
@@ -399,6 +415,16 @@ export function DraggableRemoteVideoWindow({
           compact={size.w < 230}
           showLabels={showLabels}
         />
+
+        {localPingRipple && (
+          <span
+            className="pointer-events-none absolute w-7 h-7 -ml-3.5 -mt-3.5 rounded-full border-2 border-amber-300 bg-amber-300/25 animate-ping z-[8]"
+            style={{
+              left: `${localPingRipple.x * 100}%`,
+              top: `${localPingRipple.y * 100}%`,
+            }}
+          />
+        )}
 
         {node.scene && (
           <div className="pointer-events-none absolute inset-x-0 bottom-0 px-2 py-1 bg-gradient-to-t from-black/80 to-transparent text-[9.5px] font-sans text-white/90 truncate z-[5]">

@@ -408,7 +408,10 @@ export function HudOverlay({
               <OfflineIndicator isOnline={isOnline} outboxCount={outboxCount} compact />
             </>
           )}
-          {!isStereo && assetsTotalCount > 0 && onOpenAssets && (
+          {!isStereo &&
+            assetsTotalCount > 0 &&
+            onOpenAssets &&
+            (assetsDownloading || assetsReadyCount < assetsTotalCount) && (
             <>
               <span aria-hidden="true" className={topDim}>
                 ·
@@ -420,11 +423,7 @@ export function HudOverlay({
                   onOpenAssets();
                 }}
                 className={`pointer-events-auto font-semibold hover:opacity-75 transition-opacity cursor-pointer tabular-nums whitespace-nowrap ${
-                  assetsDownloading
-                    ? `${topSky} hud-spatial-chip-pulse`
-                    : assetsReadyCount >= assetsTotalCount
-                      ? topEmerald
-                      : topAmber
+                  assetsDownloading ? `${topSky} hud-spatial-chip-pulse` : topAmber
                 }`}
                 title="Модули и загрузка файлов в кэш устройства"
               >
