@@ -39,7 +39,7 @@ const VOICES: Array<{
   gender: "female" | "male";
   hint: string;
 }> = [
-  { id: "Zephyr", label: "Zephyr", gender: "female", hint: "жен · мягкий" },
+  { id: "Zephyr", label: "Лиа (Zephyr)", gender: "female", hint: "приятный · шелестящий" },
   { id: "Kore", label: "Kore", gender: "female", hint: "жен · чёткий" },
   { id: "Charon", label: "Charon", gender: "male", hint: "муж · спокойный" },
   { id: "Fenrir", label: "Fenrir", gender: "male", hint: "муж · глубокий" },
@@ -559,7 +559,7 @@ export function OpticsPanel({
         <div className="flex flex-col gap-2.5 pt-2 border-t border-white/10">
           <div className="flex items-center justify-between gap-2">
             <span className="text-xs text-white/75 font-medium">
-              Голос Око (применяется сразу)
+              Голос Лии (применяется сразу)
             </span>
             <div className="inline-flex border border-white/15 bg-white/[0.03] p-0.5 rounded-lg">
               <button

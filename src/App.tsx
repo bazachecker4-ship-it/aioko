@@ -1493,7 +1493,12 @@ export default function App() {
               appliedLabels.push("мужской голос (Charon)");
             } else if (args.voiceGender === "female") {
               nextVoice = "Zephyr";
-              appliedLabels.push("женский голос (Zephyr)");
+              appliedLabels.push("голос Лии (Zephyr)");
+            }
+
+            if (args.endSession) {
+              live.stop();
+              appliedLabels.push("сеанс завершён (до связи)");
             }
 
             if (args.facingMode === "toggle") {
@@ -2935,9 +2940,26 @@ export default function App() {
   }, [live.state]);
 
   const userFirstName = user?.displayName?.split(" ")[0];
-  const greetingText = userFirstName
-    ? `Привет, ${userFirstName}. Я Око — вижу камеру и готов отвечать без задержек.`
-    : "Привет. Я Око — вижу камеру и готов отвечать без задержек.";
+  const greetingVariants = [
+    userFirstName
+      ? `Привет, ${userFirstName}! Я Лиа, я рядом. Вижу дорогу.`
+      : "Привет! Я Лиа, я рядом. Вижу дорогу.",
+    userFirstName
+      ? `Здравствуй, ${userFirstName}. Я Лиа, всё вижу чётко. Можем идти.`
+      : "Здравствуй. Я Лиа, всё вижу чётко. Можем идти.",
+    userFirstName
+      ? `Привет-привет, ${userFirstName}! Это Лиа, твои глаза на связи.`
+      : "Привет-привет! Это Лиа, твои глаза на связи.",
+    userFirstName
+      ? `Привет, ${userFirstName}! Я на месте, держу обзор. Вперёд?`
+      : "Привет! Я на месте, держу обзор. Вперёд?",
+    userFirstName
+      ? `Привет, ${userFirstName}. Я в твоём ухе, дорога чистая.`
+      : "Привет. Я в твоём ухе, дорога чистая.",
+  ];
+  const [greetingText] = useState(
+    () => greetingVariants[Math.floor(Math.random() * greetingVariants.length)]
+  );
 
   // Push updated memory, visible spatial labels, external-camera, Bluetooth, environment & filter context into active live session
   useEffect(() => {

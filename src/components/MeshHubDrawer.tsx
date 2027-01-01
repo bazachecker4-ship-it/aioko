@@ -189,6 +189,7 @@ export function MeshHubDrawer({
   onChange,
   onSendRemoteOptics,
   onSendMessage,
+  onSendSpatialPing,
   onSendSwarmDrop,
   onDispatchSwarmTask,
   onLocateNode,
