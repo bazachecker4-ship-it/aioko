@@ -29,7 +29,10 @@ export class ErrorBoundary extends Component<Props, State> {
   render() {
     if (this.state.hasError) {
       return (
-        <div className="fixed inset-0 bg-black text-white flex flex-col items-center justify-center px-6 text-center gap-4">
+        <div
+          className="fixed inset-0 bg-black text-white flex flex-col items-center justify-center px-6 text-center gap-4"
+          style={{ backgroundColor: "#000000", color: "#f8fafc" }}
+        >
           <p className="text-sm font-mono text-white/80">Сбой интерфейса</p>
           <p className="text-xs text-white/55 max-w-sm break-words">
             {this.state.message}

@@ -661,6 +661,29 @@ export class FastObjectTracker {
   private lastLocalScanMs = 0;
   private workerFrameSkip = 0;
   private frameTick = 0;
+  private ontologyHeights = new Map<string, number>();
+
+  public applySpatialOntology(entries: ReadonlyArray<{ k: string; h: number }>): void {
+    if (!entries || entries.length === 0) return;
+    for (const entry of entries) {
+      if (entry && typeof entry.k === "string" && typeof entry.h === "number" && entry.h > 0.02) {
+        this.ontologyHeights.set(normalizeLabelKey(entry.k), entry.h);
+      }
+    }
+  }
+
+  private lookupOntologyHeight(label: string): number | null {
+    if (this.ontologyHeights.size === 0 || !label) return null;
+    const norm = normalizeLabelKey(label);
+    const direct = this.ontologyHeights.get(norm);
+    if (direct !== undefined) return direct;
+    const words = norm.split(" ");
+    for (let i = words.length - 1; i >= 0; i--) {
+      const hit = this.ontologyHeights.get(words[i]);
+      if (hit !== undefined) return hit;
+    }
+    return null;
+  }
 
   constructor() {
     if (typeof document !== "undefined") {
@@ -827,7 +850,45 @@ export class FastObjectTracker {
     snap.label = tr.label;
     snap.action = tr.action;
     snap.detail = tr.detail;
-    snap.distance = tr.distance;
+    const rawDist = tr.distance.trim();
+    if (!rawDist || rawDist === "—" || rawDist.startsWith("~")) {
+      const normH = clamp(tr.h / GH, 0.04, 0.95);
+      const normCy = clamp(tr.cy / GH, 0, 1);
+      // Perspective ground-plane factor: lower objects on floor/table are closer
+      const planeFactor =
+        tr.plane === "floor" || tr.plane === "table"
+          ? 1.18 - normCy * 0.42
+          : tr.plane === "ceiling"
+            ? 0.8 + normCy * 0.45
+            : 1.0 + (0.5 - normCy) * 0.14;
+      const ontologyH = this.lookupOntologyHeight(tr.label);
+      const refHeightM =
+        ontologyH !== null
+          ? ontologyH
+          : tr.kind === "person"
+            ? 1.7
+            : 0.48;
+      const focalScale = ontologyH !== null ? 0.88 : 0.94;
+      const boxMeters =
+        ontologyH !== null
+          ? (refHeightM / (normH * focalScale)) * (tr.kind === "person" ? 1 : Math.max(0.75, Math.min(1.2, planeFactor)))
+          : tr.kind === "person"
+            ? (1.28 / normH) * (0.9 + normCy * 0.18)
+            : (0.48 / normH) * planeFactor;
+      const depthMeters = tr.hasAiDepth
+        ? clamp(0.35 + Math.pow(clamp(1 - tr.depth, 0.02, 0.98), 1.65) * 8.5, 0.3, 12.0)
+        : boxMeters;
+      const meters = clamp(
+        tr.hasAiDepth ? boxMeters * 0.55 + depthMeters * 0.45 : boxMeters,
+        0.3,
+        15.0
+      );
+      const formatted = `~${meters < 1 ? meters.toFixed(2) : meters.toFixed(1)}м`;
+      tr.distance = formatted;
+      snap.distance = formatted;
+    } else {
+      snap.distance = rawDist;
+    }
     snap.cx = tr.cx / GW;
     snap.cy = tr.cy / GH;
     snap.w = tr.w / GW;
@@ -2542,17 +2603,93 @@ export class FastObjectTracker {
    * Compact real-time summary of visible spatial labels so the AI voice agent
    * knows exact originalLabel names when the user asks to rename or describe them.
    */
-  public getVisibleLabelsSummary(): string {
-    const items: string[] = [];
+  public getSpatialSceneSummary(): string {
+    const active: InternalTrack[] = [];
     for (let i = 0; i < MAX_TRACKS; i++) {
       const tr = this.pool[i];
-      if (!tr.active || tr.isLocalFallback || !tr.label) continue;
-      const desc = (tr.customNotes || tr.detail || tr.action || "").trim();
-      items.push(desc ? `"${tr.label}" (${desc})` : `"${tr.label}"`);
-      if (items.length >= 12) break;
+      if (!tr.active || tr.isLocalFallback || !tr.label || tr.confidence <= 0.22) continue;
+      active.push(tr);
     }
-    if (items.length === 0) return "";
-    return `Видимые сейчас метки в кадре: ${items.join(", ")}.`;
+
+    const activeFaces: InternalFace[] = [];
+    for (let j = 0; j < MAX_FACES; j++) {
+      const f = this.facePool[j];
+      if (!f.active || f.confidence <= 0.28) continue;
+      activeFaces.push(f);
+    }
+
+    if (active.length === 0 && activeFaces.length === 0) return "";
+
+    // Nearest objects first by fused 3D depth
+    active.sort((a, b) => b.depth - a.depth);
+
+    const planeRu: Record<PlaneKind, string> = {
+      floor: "на полу",
+      table: "на столе",
+      wall: "на стене",
+      ceiling: "на потолке",
+      angled: "под углом",
+      front: "",
+    };
+
+    const describePos = (cxNorm: number, cyNorm: number): string => {
+      const h = cxNorm < 0.36 ? "слева" : cxNorm > 0.64 ? "справа" : "по центру";
+      const v = cyNorm < 0.32 ? "вверху" : cyNorm > 0.7 ? "внизу" : "";
+      return v ? `${h}, ${v}` : h;
+    };
+
+    const objLines = active.slice(0, 10).map((tr) => {
+      const pos = describePos(tr.cx / GW, tr.cy / GH);
+      const plane = planeRu[tr.plane];
+      const dist = tr.distance && tr.distance !== "—" ? tr.distance : "";
+      const speed = Math.hypot(tr.vx, tr.vy);
+      let move = "";
+      if (speed > 0.45) {
+        if (Math.abs(tr.vx) >= Math.abs(tr.vy)) {
+          move = tr.vx > 0 ? "движется вправо" : "движется влево";
+        } else {
+          move = tr.vy > 0 ? "смещается ниже" : "поднимается";
+        }
+      }
+      const extras = [
+        pos,
+        dist,
+        plane,
+        tr.action || "",
+        tr.customNotes || tr.detail || "",
+        move,
+        tr.occluded ? "частично перекрыт" : "",
+      ].filter(Boolean);
+      return `${tr.label} [${extras.join(", ")}]`;
+    });
+
+    const parts: string[] = [];
+    if (objLines.length > 0) {
+      parts.push(`Ближе всего: ${active[0].label}${active[0].distance ? ` (${active[0].distance})` : ""}.`);
+      parts.push(`Пространственная карта (от ближнего к дальнему): ${objLines.join("; ")}.`);
+    }
+
+    if (activeFaces.length > 0) {
+      const faceLines = activeFaces.slice(0, 4).map((f) => {
+        const who = f.matchedName ? `${f.matchedName}` : f.label;
+        const pos = describePos(f.cx / GW, f.cy / GH);
+        const turn =
+          Math.abs(f.yaw) >= 22
+            ? f.yaw > 0
+              ? "смотрит вправо"
+              : "смотрит влево"
+            : "смотрит прямо";
+        const expr = f.expression || "";
+        return `${who} (${[pos, expr, turn].filter(Boolean).join(", ")})`;
+      });
+      parts.push(`Лица в кадре: ${faceLines.join("; ")}.`);
+    }
+
+    return parts.join(" ");
+  }
+
+  public getVisibleLabelsSummary(): string {
+    return this.getSpatialSceneSummary();
   }
 
   public getOutputPool(): readonly TrackedObjectSnapshot[] {

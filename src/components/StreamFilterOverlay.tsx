@@ -56,6 +56,7 @@ export function StreamFilterOverlay({
       ctx.save();
       ctx.globalCompositeOperation = "screen";
       for (const id of activeFilters) {
+        if (id === "em-vision") continue;
         const layer = layerCanvasesRef.current[id];
         if (layer && layer.width > 0 && layer.height > 0) {
           ctx.drawImage(layer, 0, 0, PROC_W, PROC_H);
@@ -68,11 +69,10 @@ export function StreamFilterOverlay({
     return subscribeLayerDraw(drawAllLayers);
   }, [activeFilters, layerCanvasesRef, subscribeLayerDraw]);
 
-  if (activeFilters.length === 0) return null;
-
   const hasObjects = activeFilters.includes("hidden-objects");
   const hasCameras = activeFilters.includes("hidden-cameras");
   const hasEm = activeFilters.includes("em-field");
+  if (!hasObjects && !hasCameras && !hasEm) return null;
 
   return (
     <div className="pointer-events-none absolute inset-0 overflow-hidden z-[6]">

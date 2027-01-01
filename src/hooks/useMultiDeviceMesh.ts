@@ -24,6 +24,7 @@ import type {
   IncomingMeshMessage,
   MemorySyncBundle,
   MeshCapabilities,
+  MeshLobbyState,
   MeshNodeRole,
   MeshNodeTelemetry,
   P2pPeerStatus,
@@ -197,6 +198,15 @@ export function useMultiDeviceMesh({
   const [crossSearchHits, setCrossSearchHits] = useState<SwarmCrossSearchHit[]>([]);
   const [crossSearchPending, setCrossSearchPending] = useState(false);
   const [outboxCount, setOutboxCount] = useState<number>(() => getOutboxCount());
+  const [lobbyState, setLobbyState] = useState<MeshLobbyState>({
+    maxActiveSlots: 8,
+    activeCount: 0,
+    queueCount: 0,
+    activeNodeIds: [],
+  });
+  const [localStreamStatus, setLocalStreamStatus] = useState<"active" | "queued">("active");
+  const [localStreamSlot, setLocalStreamSlot] = useState<number | null>(null);
+  const [localQueuePosition, setLocalQueuePosition] = useState<number | null>(null);
 
   const knownCamIdsRef = useRef<Set<string> | null>(null);
   const localTabsMapRef = useRef<
@@ -2359,6 +2369,8 @@ export function useMultiDeviceMesh({
             speakAloud?: boolean;
             payload?: unknown;
             nodes?: MeshNodeTelemetry[];
+            lobby?: MeshLobbyState;
+            streamSlot?: number | null;
           };
           if (msg.type === "mesh:pong" && typeof msg.ts === "number") {
             setMeshPingMs(Math.max(0, Math.round(performance.now() - msg.ts)));
@@ -2366,6 +2378,26 @@ export function useMultiDeviceMesh({
           }
           if (msg.type === "mesh:error" && msg.message) {
             setMeshError(msg.message);
+            return;
+          }
+          if (msg.type === "mesh:queue-promoted") {
+            const promotedSlot = typeof msg.streamSlot === "number" ? msg.streamSlot : null;
+            setLocalStreamStatus("active");
+            setLocalQueuePosition(null);
+            setLocalStreamSlot(promotedSlot);
+            pushActivity(
+              "leader",
+              promotedSlot
+                ? `Освободился слот #${promotedSlot} — ваш поток в эфире`
+                : "Освободился слот — ваш поток в эфире"
+            );
+            onNoticeRef.current?.(
+              promotedSlot
+                ? `Слот #${promotedSlot} освободился — вы в эфире`
+                : "Слот освободился — вы в эфире",
+              "system"
+            );
+            pushFastFrame(true);
             return;
           }
           if (
@@ -2770,6 +2802,20 @@ export function useMultiDeviceMesh({
               }
               return nextLeaderId;
             });
+            if (msg.lobby && typeof msg.lobby.maxActiveSlots === "number") {
+              setLobbyState(msg.lobby);
+            }
+            const selfNode = msg.nodes.find((n) => n.nodeId === nodeIdRef.current);
+            if (selfNode) {
+              const nextStatus = selfNode.streamStatus === "queued" ? "queued" : "active";
+              setLocalStreamStatus(nextStatus);
+              setLocalStreamSlot(
+                typeof selfNode.streamSlot === "number" ? selfNode.streamSlot : null
+              );
+              setLocalQueuePosition(
+                typeof selfNode.queuePosition === "number" ? selfNode.queuePosition : null
+              );
+            }
             const others = msg.nodes.filter(
               (n) => n.nodeId !== nodeIdRef.current && n.nodeId !== `${nodeIdRef.current}_cam2`
             );
@@ -2793,6 +2839,10 @@ export function useMultiDeviceMesh({
                   prevNode.updatedAtMs > serverNode.updatedAtMs;
                 return {
                   ...serverNode,
+                  streamStatus: serverNode.streamStatus,
+                  streamSlot: serverNode.streamSlot,
+                  queuePosition: serverNode.queuePosition,
+                  joinedAtMs: serverNode.joinedAtMs,
                   scene: keepFresherLocal ? prevNode.scene : serverNode.scene,
                   entities: keepFresherLocal ? prevNode.entities : serverNode.entities,
                   facesCount: keepFresherLocal
@@ -4217,6 +4267,10 @@ export function useMultiDeviceMesh({
     crossSearchHits,
     crossSearchPending,
     outboxCount,
+    lobbyState,
+    localStreamStatus,
+    localStreamSlot,
+    localQueuePosition,
     discoverNetworkStreams,
     refreshCameras,
     recenterCompass,

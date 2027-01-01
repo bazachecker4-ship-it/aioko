@@ -31,9 +31,143 @@
       href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Manrope:wght@400;500;600;700&display=swap"
       rel="stylesheet"
     />
+    <style>
+      html,
+      body,
+      #root {
+        margin: 0;
+        padding: 0;
+        width: 100%;
+        height: 100%;
+        background-color: #000000;
+        color: #f8fafc;
+        overflow: hidden;
+        font-family: system-ui, -apple-system, sans-serif;
+      }
+    </style>
   </head>
-  <body class="bg-black text-white overflow-hidden select-none">
+  <body
+    class="bg-black text-white overflow-hidden select-none"
+    style="background-color: #000000; color: #f8fafc;"
+  >
     <div id="root"></div>
-    <script type="module" src="/src/main.tsx"></script>
+    <script>
+      (function () {
+        if (typeof window === "undefined") return;
+        window.__OKO_MOUNTED__ = false;
+
+        function isExternalExtensionError(msg, filename, stack) {
+          var f = String(filename || "");
+          var s = String(stack || "");
+          var m = String(msg || "");
+          if (
+            f.indexOf("chrome-extension:") === 0 ||
+            f.indexOf("moz-extension:") === 0 ||
+            f.indexOf("safari-extension:") === 0 ||
+            f.indexOf("safari-web-extension:") === 0
+          ) {
+            return true;
+          }
+          if (
+            s.indexOf("chrome-extension://") !== -1 ||
+            s.indexOf("moz-extension://") !== -1 ||
+            s.indexOf("safari-extension://") !== -1
+          ) {
+            return true;
+          }
+          if (m.indexOf("isZerion") !== -1 || m.indexOf("ethereum") !== -1) {
+            return true;
+          }
+          return false;
+        }
+
+        function showBootError(msg) {
+          if (window.__OKO_MOUNTED__) return;
+          var root = document.getElementById("root");
+          if (!root || root.childElementCount > 0) return;
+          root.style.cssText =
+            "display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;width:100%;height:100dvh;background:#000;color:#f8fafc;padding:24px;text-align:center;font-family:monospace;font-size:12px;box-sizing:border-box;";
+          var title = document.createElement("div");
+          title.textContent = "Ошибка запуска интерфейса";
+          title.style.fontWeight = "600";
+          var detail = document.createElement("div");
+          detail.textContent = String(msg || "Не удалось загрузить модуль приложения.");
+          detail.style.cssText = "color:rgba(248,250,252,0.65);max-width:420px;word-break:break-word;";
+          var btn = document.createElement("button");
+          btn.type = "button";
+          btn.textContent = "Очистить кэш и перезагрузить";
+          btn.style.cssText =
+            "margin-top:6px;padding:10px 16px;background:transparent;color:#fff;border:1px solid rgba(255,255,255,0.3);cursor:pointer;font-family:inherit;font-size:12px;";
+          btn.onclick = function () {
+            Promise.resolve()
+              .then(function () {
+                if ("serviceWorker" in navigator) {
+                  return navigator.serviceWorker.getRegistrations().then(function (regs) {
+                    return Promise.all(regs.map(function (r) { return r.unregister(); }));
+                  });
+                }
+              })
+              .then(function () {
+                if ("caches" in window) {
+                  return caches.keys().then(function (ks) {
+                    return Promise.all(ks.map(function (k) { return caches.delete(k); }));
+                  });
+                }
+              })
+              .finally(function () {
+                window.location.reload();
+              });
+          };
+          root.replaceChildren(title, detail, btn);
+        }
+
+        window.addEventListener("error", function (e) {
+          if (window.__OKO_MOUNTED__) return;
+          var msg = e && e.message;
+          var filename = e && e.filename;
+          var stack = e && e.error && e.error.stack;
+          if (isExternalExtensionError(msg, filename, stack)) return;
+          if (filename && filename.indexOf(window.location.origin) !== 0) return;
+          showBootError(msg || "Ошибка загрузки скрипта");
+        });
+        window.addEventListener("unhandledrejection", function (e) {
+          if (window.__OKO_MOUNTED__) return;
+          var reason = e && e.reason;
+          var msg = reason && reason.message ? reason.message : reason;
+          var stack = reason && reason.stack;
+          if (isExternalExtensionError(msg, "", stack)) return;
+          showBootError(msg || "Сбой инициализации");
+        });
+        window.__OKO_RETRY_BOOT__ = function () {
+          if (window.__OKO_MOUNTED__) return;
+          if (!window.__OKO_BOOT_RETRIED__) {
+            window.__OKO_BOOT_RETRIED__ = true;
+            setTimeout(function () {
+              if (window.__OKO_MOUNTED__) return;
+              var s = document.createElement("script");
+              s.type = "module";
+              s.src = "/src/main.tsx?retry=" + Date.now();
+              s.onerror = function () {
+                fetch("/src/main.tsx", { cache: "no-store" })
+                  .then(function (r) {
+                    showBootError("Ошибка загрузки /src/main.tsx (HTTP " + r.status + ")");
+                  })
+                  .catch(function (err) {
+                    showBootError("Сеть недоступна при загрузке /src/main.tsx: " + ((err && err.message) || err));
+                  });
+              };
+              document.body.appendChild(s);
+            }, 350);
+            return;
+          }
+          showBootError("Не удалось загрузить главный модуль (/src/main.tsx)");
+        };
+      })();
+    </script>
+    <script
+      type="module"
+      src="/src/main.tsx"
+      onerror="window.__OKO_RETRY_BOOT__ && window.__OKO_RETRY_BOOT__()"
+    ></script>
   </body>
 </html>

@@ -1,15 +1,11 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import {
-  onAuthStateChanged,
-  signInWithPopup,
-  signOut,
-  type User,
-} from "firebase/auth";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { User } from "firebase/auth";
 import {
   Activity,
   Bluetooth,
   Compass,
   Glasses,
+  HardDrive,
   Layers,
   LayoutGrid,
   MapPin,
@@ -32,8 +28,9 @@ import {
   Zap,
 } from "lucide-react";
 import {
-  auth,
-  googleProvider,
+  signInWithGoogle,
+  signOutAccount,
+  subscribeAuthState,
   testFirestoreConnection,
 } from "./lib/firebase";
 import {
@@ -86,7 +83,8 @@ import {
 } from "./hooks/useLiveAssistant";
 import { getTabSessionId } from "./lib/sessionIdentity";
 import { useLiveVideoChannel } from "./hooks/useLiveVideoChannel";
-import { useSpatialVision } from "./hooks/useSpatialVision";
+import { useSpatialVision, type SpatialTelemetryHint } from "./hooks/useSpatialVision";
+import type { FastObjectTracker } from "./lib/fastObjectTracker";
 import { useStreamFilterWorkers } from "./hooks/useStreamFilterWorkers";
 import {
   describeRelativeDirection,
@@ -102,18 +100,59 @@ import {
   SpatialLabelsLayer,
   type AnchoredRoomPin,
 } from "./components/SpatialLabelsLayer";
-import { MemoryDrawer } from "./components/MemoryDrawer";
-import { MeshHubDrawer } from "./components/MeshHubDrawer";
-import { BluetoothDrawer } from "./components/BluetoothDrawer";
-import { OpticsPanel } from "./components/OpticsPanel";
-import { VoiceSearchModal } from "./components/VoiceSearchModal";
 import { DraggableRemoteVideoWindow } from "./components/DraggableRemoteVideoWindow";
 import { RemoteStreamLabelsOverlay } from "./components/RemoteStreamLabelsOverlay";
 import { RemoteVideoView } from "./components/RemoteVideoView";
-import { AgentDiagnosticDrawer } from "./components/AgentDiagnosticDrawer";
 import { MobileBottomSheet } from "./components/MobileBottomSheet";
 import { PWAInstallButton } from "./components/PWAInstallButton";
+import { AssetPreloaderOverlay } from "./components/AssetPreloaderOverlay";
+import { useBackgroundPlugins } from "./hooks/useBackgroundPlugins";
+import {
+  pluginAssetManager,
+  type SpatialOntologyEntry,
+} from "./lib/pluginAssetManager";
 import { systemDiagnostics } from "./lib/systemDiagnostics";
+
+const EmVisionOverlay = lazy(() =>
+  import("./components/EmVisionOverlay").then((m) => ({
+    default: m.EmVisionOverlay,
+  }))
+);
+const MemoryDrawer = lazy(() =>
+  import("./components/MemoryDrawer").then((m) => ({
+    default: m.MemoryDrawer,
+  }))
+);
+const MeshHubDrawer = lazy(() =>
+  import("./components/MeshHubDrawer").then((m) => ({
+    default: m.MeshHubDrawer,
+  }))
+);
+const MeshLobbyModal = lazy(() =>
+  import("./components/MeshLobbyModal").then((m) => ({
+    default: m.MeshLobbyModal,
+  }))
+);
+const BluetoothDrawer = lazy(() =>
+  import("./components/BluetoothDrawer").then((m) => ({
+    default: m.BluetoothDrawer,
+  }))
+);
+const OpticsPanel = lazy(() =>
+  import("./components/OpticsPanel").then((m) => ({
+    default: m.OpticsPanel,
+  }))
+);
+const VoiceSearchModal = lazy(() =>
+  import("./components/VoiceSearchModal").then((m) => ({
+    default: m.VoiceSearchModal,
+  }))
+);
+const AgentDiagnosticDrawer = lazy(() =>
+  import("./components/AgentDiagnosticDrawer").then((m) => ({
+    default: m.AgentDiagnosticDrawer,
+  }))
+);
 import type {
   AssistantSettings,
   FactMemory,
@@ -256,10 +295,12 @@ export default function App() {
   const [memoryOpen, setMemoryOpen] = useState(false);
   const [opticsOpen, setOpticsOpen] = useState(false);
   const [meshHubOpen, setMeshHubOpen] = useState(false);
+  const [lobbyOpen, setLobbyOpen] = useState(false);
   const [bluetoothOpen, setBluetoothOpen] = useState(false);
   const [voiceSearchOpen, setVoiceSearchOpen] = useState(false);
   const [filtersMenuOpen, setFiltersMenuOpen] = useState(false);
   const [diagnosticDrawerOpen, setDiagnosticDrawerOpen] = useState(false);
+  const [assetsModalOpen, setAssetsModalOpen] = useState(false);
   const [mobileMoreOpen, setMobileMoreOpen] = useState(false);
   const [locateFlashActive, setLocateFlashActive] = useState(false);
   const [liveKeepAwake, setLiveKeepAwake] = useState(false);
@@ -298,6 +339,7 @@ export default function App() {
 
   const isOnline = useOnlineStatus();
   const pwa = usePWAInstall();
+  const backgroundPlugins = useBackgroundPlugins(true);
   const deviceAdaptation = useDeviceAdaptation({
     wakeLockEnabled: settings.wakeLockEnabled,
     keepAwake:
@@ -428,19 +470,26 @@ export default function App() {
     });
   }, []);
 
-  // Boot Firestore connection check & auth listener
+  // Boot Firestore connection check & auth listener lazily in background
+  // so camera/HUD render immediately without waiting for 5MB Firebase SDK chunks
   useEffect(() => {
-    void testFirestoreConnection();
-    const unsub = onAuthStateChanged(auth, (firebaseUser) => {
-      setUser(firebaseUser);
-      setAuthReady(true);
-      if (firebaseUser) {
-        void ensureUserProfile(firebaseUser).catch((err) => {
-          console.error("Profile init failed:", err);
-        });
-      }
-    });
-    return unsub;
+    let unsubAuth: (() => void) | null = null;
+    const timer = window.setTimeout(() => {
+      void testFirestoreConnection();
+      unsubAuth = subscribeAuthState((firebaseUser) => {
+        setUser(firebaseUser);
+        setAuthReady(true);
+        if (firebaseUser) {
+          void ensureUserProfile(firebaseUser).catch((err) => {
+            console.error("Profile init failed:", err);
+          });
+        }
+      });
+    }, 350);
+    return () => {
+      window.clearTimeout(timer);
+      unsubAuth?.();
+    };
   }, []);
 
   // Live Firestore sync when authenticated; falls back to localStorage when signed out
@@ -796,6 +845,8 @@ export default function App() {
   const bluetoothContextRef = useRef("");
   const environmentContextRef = useRef("");
   const filterContextRef = useRef("");
+  const localTelemetryRef = useRef<SpatialTelemetryHint | null>(null);
+  const trackerBridgeRef = useRef<FastObjectTracker | null>(null);
 
   const bluetooth = useBluetoothDevices({ onNotice: pushNotice });
   const environment = useEnvironmentDiscovery({
@@ -826,6 +877,35 @@ export default function App() {
   const getMemorySnapshot = useCallback(() => {
     const base = buildMemorySnapshot(peopleRef.current, memoriesRef.current);
     const parts = [base];
+    const spatialMap = trackerBridgeRef.current?.getSpatialSceneSummary();
+    if (spatialMap) parts.push(spatialMap);
+    const lt = localTelemetryRef.current;
+    if (lt) {
+      const sBits: string[] = [];
+      if (typeof lt.compassDeg === "number") {
+        sBits.push(`азимут ${lt.compassDeg}° ${lt.compassCardinal ?? ""}`.trim());
+      }
+      if (typeof lt.pitchDeg === "number") {
+        sBits.push(`наклон камеры ${lt.pitchDeg.toFixed(0)}°`);
+      }
+      if (typeof lt.magneticUt === "number") {
+        sBits.push(
+          `магнитное поле ${lt.magneticUt.toFixed(1)} мкТл${
+            typeof lt.magneticDeltaUt === "number" ? ` (Δ${lt.magneticDeltaUt.toFixed(1)})` : ""
+          }`
+        );
+      }
+      if (typeof lt.emAnomalyPct === "number" && lt.emAnomalyPct > 0) {
+        sBits.push(
+          `ЭМ-активность ${lt.emAnomalyPct}%${
+            typeof lt.emAmbientPct === "number" ? ` (фон ${lt.emAmbientPct}%)` : ""
+          }`
+        );
+      }
+      if (sBits.length > 0) {
+        parts.push(`Датчики устройства: ${sBits.join(", ")}.`);
+      }
+    }
     if (fusedContextRef.current) parts.push(fusedContextRef.current);
     if (bluetoothContextRef.current) parts.push(bluetoothContextRef.current);
     if (environmentContextRef.current) parts.push(environmentContextRef.current);
@@ -1478,7 +1558,16 @@ export default function App() {
                 ["filterHiddenObjects", "hidden-objects", "фильтр скрытых объектов"],
                 ["filterHiddenCameras", "hidden-cameras", "фильтр скрытых камер"],
                 ["filterEmField", "em-field", "ЭМ-фильтр с компасом"],
+                ["filterEmVision", "em-vision", "ЭМ-зрение (мир полей)"],
               ];
+              if (typeof args.emVisionHideVideo === "boolean") {
+                patch.emVisionHideVideo = args.emVisionHideVideo;
+                appliedLabels.push(
+                  args.emVisionHideVideo
+                    ? "скрытие видеопотока (чистое ЭМ-зрение)"
+                    : "показ видеопотока под ЭМ-слоем"
+                );
+              }
               let nextFilters = [...cur.activeStreamFilters];
               let filtersTouched = false;
               for (const [argKey, fid, label] of filterFlags) {
@@ -1671,8 +1760,9 @@ export default function App() {
               target.toLowerCase() === "none"
             ) {
               spatial.trackerRef.current?.clearSelection();
+              spatial.trackerRef.current?.clearAiAnnotations();
               setSelectedEntityId(null);
-              pushNotice("Выделение объектов снято", "system");
+              pushNotice("Выделение и ИИ-рамки сняты с видеопотока", "system");
               responses.push({
                 id: call.id,
                 name: call.name,
@@ -1765,6 +1855,8 @@ export default function App() {
   );
   const pendingCam2PipRef = useRef(false);
 
+  const getSpatialTelemetry = useCallback(() => localTelemetryRef.current, []);
+
   // Completely isolated spatial vision & fast multi-worker object tracking side-channel
   const spatial = useSpatialVision({
     enabled: settings.showSpatialLabels,
@@ -1773,8 +1865,35 @@ export default function App() {
     peopleRoster,
     labelAliases,
     deviceProfile: deviceAdaptation.profile,
+    getTelemetry: getSpatialTelemetry,
     offloadDetect: offloadDetectBridge,
   });
+  trackerBridgeRef.current = spatial.trackerRef.current;
+
+  // Bind spatial ontology height/plane database pack as soon as cached or streamed in background
+  useEffect(() => {
+    const applyPack = (payload: unknown) => {
+      const entries = (payload as { entries?: SpatialOntologyEntry[] } | null)?.entries;
+      if (Array.isArray(entries) && entries.length > 0) {
+        spatial.trackerRef.current?.applySpatialOntology(entries);
+      }
+    };
+    const unsubscribe = pluginAssetManager.onPackReady("pack-spatial-ontology", applyPack);
+    const existing = pluginAssetManager.getSpatialOntology();
+    if (existing.length > 0) {
+      spatial.trackerRef.current?.applySpatialOntology(existing);
+    }
+    return unsubscribe;
+  }, [spatial.trackerRef, cameraStream]);
+
+  // Announce newly attached background plugins/packs unobtrusively
+  const lastAnnouncedPluginRef = useRef<string | null>(null);
+  useEffect(() => {
+    const title = backgroundPlugins.snapshot.lastActivatedTitle;
+    if (!title || lastAnnouncedPluginRef.current === title) return;
+    lastAnnouncedPluginRef.current = title;
+    pushNotice(`подключено: ${title}`, "system");
+  }, [backgroundPlugins.snapshot.lastActivatedTitle, pushNotice]);
 
   const handleSpatialAnnotations = useCallback(
     (payload: SpatialAnnotationPayload) => {
@@ -1782,8 +1901,9 @@ export default function App() {
       if (!tracker) return;
       if (payload.action === "clear") {
         tracker.clearAiAnnotations();
+        tracker.clearSelection();
         setAiAnnotationCount(0);
-        pushNotice(payload.summary || "ИИ-рамки очищены", "system");
+        pushNotice(payload.summary || "Рамки и выделения очищены с видеопотока", "system");
         return;
       }
       const items = payload.items ?? [];
@@ -1803,8 +1923,9 @@ export default function App() {
 
   const handleClearAnnotations = useCallback(() => {
     spatial.trackerRef.current?.clearAiAnnotations();
+    spatial.trackerRef.current?.clearSelection();
     setAiAnnotationCount(0);
-    pushNotice("ИИ-рамки и текст убраны", "system");
+    pushNotice("ИИ-рамки, текст и выделения полностью убраны с видео", "system");
   }, [pushNotice, spatial.trackerRef]);
 
   const handleQuickAnnotate = useCallback(
@@ -1873,15 +1994,22 @@ export default function App() {
     return () => window.clearInterval(id);
   }, [aiAnnotationCount, spatial.trackerRef]);
 
-  // Device compass, magnetometer & IMU sensors for EM filter fusion
+  const emVisionActive = settings.activeStreamFilters.includes("em-vision");
+  const emVisionHideRawVideo = emVisionActive && settings.emVisionHideVideo;
+  const isDarkViewportSurface = !settings.videoEnabled || emVisionHideRawVideo;
+
+  // Device compass, magnetometer & IMU sensors for EM filter, EM Vision & 3D spatial planes
   const compass = useCompassAndSensors(
-    settings.activeStreamFilters.includes("em-field")
+    settings.activeStreamFilters.includes("em-field") ||
+      emVisionActive ||
+      settings.showSpatialLabels
   );
 
   // Separate non-blocking independent Web Workers for video stream filters
   const workerFilters = useStreamFilterWorkers({
     activeFilters: settings.activeStreamFilters,
     sensitivity: settings.streamFilterSensitivity,
+    magneticGain: settings.magneticFieldGain,
     stream: cameraStream,
     compass: compass.snapshot,
     bluetoothDevicesCount: bluetooth.connectedCount,
@@ -1891,6 +2019,24 @@ export default function App() {
   useEffect(() => {
     filterContextRef.current = workerFilters.contextSummary;
   }, [workerFilters.contextSummary]);
+
+  useEffect(() => {
+    const cs = compass.snapshot;
+    localTelemetryRef.current = {
+      pitchDeg: cs.pitchDeg,
+      rollDeg: cs.rollDeg,
+      compassDeg: cs.compassDeg,
+      compassCardinal: cs.compassCardinal,
+      magneticUt: cs.magneticUt,
+      magneticDeltaUt: cs.magneticDeltaUt,
+      emAnomalyPct: workerFilters.renderState.emAnomalyPct,
+      emAmbientPct: workerFilters.renderState.emAmbientPct,
+    };
+  }, [
+    compass.snapshot,
+    workerFilters.renderState.emAmbientPct,
+    workerFilters.renderState.emAnomalyPct,
+  ]);
 
   // Surface a single notice when vision API reports rate-limit or auth issue
   const lastVisionErrorRef = useRef<string | null>(null);
@@ -2256,6 +2402,37 @@ export default function App() {
       void mesh.discoverNetworkStreams(true);
     }
   }, [meshHubOpen, mesh.discoverNetworkStreams]);
+
+  const prevLocalStreamStatusRef = useRef<"active" | "queued">("active");
+  useEffect(() => {
+    const prev = prevLocalStreamStatusRef.current;
+    const next = mesh.localStreamStatus;
+    prevLocalStreamStatusRef.current = next;
+    if (prev !== "queued" && next === "queued") {
+      setLobbyOpen(true);
+      pushNotice(
+        `Все ${mesh.lobbyState.maxActiveSlots} слотов заняты — вы в очереди #${
+          mesh.localQueuePosition ?? 1
+        }`,
+        "system"
+      );
+    } else if (prev === "queued" && next === "active") {
+      triggerHaptic("tap", settings.hapticsEnabled);
+      pushNotice(
+        mesh.localStreamSlot
+          ? `Слот #${mesh.localStreamSlot} освободился — вы в эфире`
+          : "Слот освободился — вы подключены в эфир",
+        "system"
+      );
+    }
+  }, [
+    mesh.localStreamStatus,
+    mesh.localQueuePosition,
+    mesh.localStreamSlot,
+    mesh.lobbyState.maxActiveSlots,
+    settings.hapticsEnabled,
+    pushNotice,
+  ]);
 
   useEffect(() => {
     externalNodesRef.current = mesh.externalNodes;
@@ -2644,6 +2821,48 @@ export default function App() {
     onErrorNotice: (msg) => pushNotice(msg, "error"),
   });
 
+  const userStoppedLiveRef = useRef(false);
+  const userInteractedRef = useRef(false);
+
+  useEffect(() => {
+    const onInteract = () => {
+      userInteractedRef.current = true;
+      if (live.state === "idle" && !userStoppedLiveRef.current) {
+        void live.start();
+      }
+      window.removeEventListener("pointerdown", onInteract);
+      window.removeEventListener("keydown", onInteract);
+    };
+    window.addEventListener("pointerdown", onInteract);
+    window.addEventListener("keydown", onInteract);
+
+    const timer = window.setTimeout(() => {
+      if (live.state === "idle" && !userStoppedLiveRef.current) {
+        void live.start().catch(() => {});
+      }
+    }, 1000);
+
+    return () => {
+      window.clearTimeout(timer);
+      window.removeEventListener("pointerdown", onInteract);
+      window.removeEventListener("keydown", onInteract);
+    };
+  }, [live.state, live]);
+
+  useEffect(() => {
+    if (
+      live.state === "error" ||
+      (live.state === "idle" && userInteractedRef.current && !userStoppedLiveRef.current)
+    ) {
+      const restartTimer = window.setTimeout(() => {
+        if (live.state === "idle" && !userStoppedLiveRef.current) {
+          void live.start().catch(() => {});
+        }
+      }, 2500);
+      return () => window.clearTimeout(restartTimer);
+    }
+  }, [live.state, live]);
+
   // Dedicated isolated video channel (separate HTTP pipe + idle scheduling, never touches /live speech WS)
   const liveVideo = useLiveVideoChannel({
     enabled: live.state === "listening" || live.state === "speaking",
@@ -3031,8 +3250,10 @@ export default function App() {
   const handleToggleLive = useCallback(() => {
     triggerHaptic("live", settingsRef.current.hapticsEnabled);
     if (live.state === "idle" || live.state === "error") {
+      userStoppedLiveRef.current = false;
       void live.start();
     } else {
+      userStoppedLiveRef.current = true;
       live.stop();
     }
   }, [live]);
@@ -3040,7 +3261,7 @@ export default function App() {
   const handleSignIn = useCallback(async () => {
     setAuthLoading(true);
     try {
-      await signInWithPopup(auth, googleProvider);
+      await signInWithGoogle();
       pushNotice("облако подключено", "system");
     } catch (err) {
       console.error("Sign in error:", err);
@@ -3052,7 +3273,7 @@ export default function App() {
 
   const handleSignOut = useCallback(async () => {
     try {
-      await signOut(auth);
+      await signOutAccount();
       pushNotice("выход из облака", "system");
     } catch (err) {
       console.error("Sign out error:", err);
@@ -3367,16 +3588,18 @@ export default function App() {
             style={{ borderRadius: `${eyeCornerRadiusPx}px` }}
           >
             {settings.videoEnabled ? (
-              <VideoPane
-                stream={cameraStream}
-                facingMode={settings.facingMode}
-                offsetX={leftCamOffsetX}
-                zoom={settings.lensZoom}
-                distortion={effectiveCardboardDistortion}
-                eyeSign={1}
-                stereoDepth={effectiveCardboardDepth}
-                trackerRef={spatial.trackerRef}
-              />
+              <div className={emVisionHideRawVideo ? "absolute inset-0 opacity-0 pointer-events-none" : "absolute inset-0"}>
+                <VideoPane
+                  stream={cameraStream}
+                  facingMode={settings.facingMode}
+                  offsetX={leftCamOffsetX}
+                  zoom={settings.lensZoom}
+                  distortion={effectiveCardboardDistortion}
+                  eyeSign={1}
+                  stereoDepth={effectiveCardboardDepth}
+                  trackerRef={spatial.trackerRef}
+                />
+              </div>
             ) : (
               <SensorOnlyViewport
                 compass={compass.snapshot}
@@ -3400,6 +3623,28 @@ export default function App() {
               zoom={settings.lensZoom}
               compact
             />
+            {emVisionActive && (
+              <Suspense fallback={null}>
+                <EmVisionOverlay
+                  active={emVisionActive}
+                  hideVideo={settings.emVisionHideVideo}
+                  anomalySearchMode={settings.anomalySearchMode}
+                  magneticGain={settings.magneticFieldGain}
+                  hasVideoStream={Boolean(settings.videoEnabled && cameraStream)}
+                  trackerRef={spatial.trackerRef}
+                  renderState={workerFilters.renderState}
+                  layerCanvasesRef={workerFilters.layerCanvasesRef}
+                  compass={compass.snapshot}
+                  bluetoothDevices={bluetooth.devices}
+                  externalNodes={mesh.externalNodes}
+                  viewerBearingDeg={mesh.effectiveViewerBearingDeg}
+                  facingMode={settings.facingMode}
+                  offsetX={leftCamOffsetX}
+                  zoom={settings.lensZoom}
+                  compact
+                />
+              </Suspense>
+            )}
             <SpatialLabelsLayer
               trackerRef={spatial.trackerRef}
               stream={cameraStream}
@@ -3429,7 +3674,7 @@ export default function App() {
             <HudOverlay
               eyeOffsetPx={halfConvergence}
               isStereo
-              darkSurface={!settings.videoEnabled}
+              darkSurface={isDarkViewportSurface}
               state={live.state}
               isMuted={live.isMuted}
               audioLevel={live.audioLevel}
@@ -3459,15 +3704,21 @@ export default function App() {
               bluetoothReadingText={bluetooth.hudReadingText}
               bluetoothAlert={bluetooth.hasObstacleAlert}
               onOpenMesh={() => setMeshHubOpen(true)}
+              onOpenLobby={() => setLobbyOpen(true)}
               onOpenBluetooth={() => setBluetoothOpen(true)}
               onSelectMeshNode={handleSelectMeshNode}
+              lobbyActiveCount={mesh.lobbyState.activeCount}
+              lobbyQueueCount={mesh.lobbyState.queueCount}
+              lobbyMaxSlots={mesh.lobbyState.maxActiveSlots}
+              localStreamStatus={mesh.localStreamStatus}
+              localQueuePosition={mesh.localQueuePosition}
             />
             <EdgeRadarOverlay
               nodes={mesh.externalNodes}
               viewerBearingDeg={mesh.effectiveViewerBearingDeg}
               eyeOffsetPx={halfConvergence}
               isStereo
-              darkSurface={!settings.videoEnabled}
+              darkSurface={isDarkViewportSurface}
               enabled={settings.showEdgeRadar}
               onSelectNode={handleSelectMeshNode}
             />
@@ -3539,16 +3790,18 @@ export default function App() {
             style={{ borderRadius: `${eyeCornerRadiusPx}px` }}
           >
             {settings.videoEnabled ? (
-              <VideoPane
-                stream={cameraStream}
-                facingMode={settings.facingMode}
-                offsetX={rightCamOffsetX}
-                zoom={settings.lensZoom}
-                distortion={effectiveCardboardDistortion}
-                eyeSign={-1}
-                stereoDepth={effectiveCardboardDepth}
-                trackerRef={spatial.trackerRef}
-              />
+              <div className={emVisionHideRawVideo ? "absolute inset-0 opacity-0 pointer-events-none" : "absolute inset-0"}>
+                <VideoPane
+                  stream={cameraStream}
+                  facingMode={settings.facingMode}
+                  offsetX={rightCamOffsetX}
+                  zoom={settings.lensZoom}
+                  distortion={effectiveCardboardDistortion}
+                  eyeSign={-1}
+                  stereoDepth={effectiveCardboardDepth}
+                  trackerRef={spatial.trackerRef}
+                />
+              </div>
             ) : (
               <SensorOnlyViewport
                 compass={compass.snapshot}
@@ -3572,6 +3825,28 @@ export default function App() {
               zoom={settings.lensZoom}
               compact
             />
+            {emVisionActive && (
+              <Suspense fallback={null}>
+                <EmVisionOverlay
+                  active={emVisionActive}
+                  hideVideo={settings.emVisionHideVideo}
+                  anomalySearchMode={settings.anomalySearchMode}
+                  magneticGain={settings.magneticFieldGain}
+                  hasVideoStream={Boolean(settings.videoEnabled && cameraStream)}
+                  trackerRef={spatial.trackerRef}
+                  renderState={workerFilters.renderState}
+                  layerCanvasesRef={workerFilters.layerCanvasesRef}
+                  compass={compass.snapshot}
+                  bluetoothDevices={bluetooth.devices}
+                  externalNodes={mesh.externalNodes}
+                  viewerBearingDeg={mesh.effectiveViewerBearingDeg}
+                  facingMode={settings.facingMode}
+                  offsetX={rightCamOffsetX}
+                  zoom={settings.lensZoom}
+                  compact
+                />
+              </Suspense>
+            )}
             <SpatialLabelsLayer
               trackerRef={spatial.trackerRef}
               stream={cameraStream}
@@ -3601,7 +3876,7 @@ export default function App() {
             <HudOverlay
               eyeOffsetPx={-halfConvergence}
               isStereo
-              darkSurface={!settings.videoEnabled}
+              darkSurface={isDarkViewportSurface}
               state={live.state}
               isMuted={live.isMuted}
               audioLevel={live.audioLevel}
@@ -3631,15 +3906,21 @@ export default function App() {
               bluetoothReadingText={bluetooth.hudReadingText}
               bluetoothAlert={bluetooth.hasObstacleAlert}
               onOpenMesh={() => setMeshHubOpen(true)}
+              onOpenLobby={() => setLobbyOpen(true)}
               onOpenBluetooth={() => setBluetoothOpen(true)}
               onSelectMeshNode={handleSelectMeshNode}
+              lobbyActiveCount={mesh.lobbyState.activeCount}
+              lobbyQueueCount={mesh.lobbyState.queueCount}
+              lobbyMaxSlots={mesh.lobbyState.maxActiveSlots}
+              localStreamStatus={mesh.localStreamStatus}
+              localQueuePosition={mesh.localQueuePosition}
             />
             <EdgeRadarOverlay
               nodes={mesh.externalNodes}
               viewerBearingDeg={mesh.effectiveViewerBearingDeg}
               eyeOffsetPx={-halfConvergence}
               isStereo
-              darkSurface={!settings.videoEnabled}
+              darkSurface={isDarkViewportSurface}
               enabled={settings.showEdgeRadar}
               onSelectNode={handleSelectMeshNode}
             />
@@ -3714,11 +3995,13 @@ export default function App() {
       ) : (
         <div className="absolute inset-0 w-full h-full overflow-hidden">
           {settings.videoEnabled ? (
-            <VideoPane
-              stream={cameraStream}
-              facingMode={settings.facingMode}
-              zoom={settings.lensZoom}
-            />
+            <div className={emVisionHideRawVideo ? "absolute inset-0 opacity-0 pointer-events-none" : "absolute inset-0"}>
+              <VideoPane
+                stream={cameraStream}
+                facingMode={settings.facingMode}
+                zoom={settings.lensZoom}
+              />
+            </div>
           ) : (
             <SensorOnlyViewport
               compass={compass.snapshot}
@@ -3743,6 +4026,46 @@ export default function App() {
               void compass.requestOrientationPermission()
             }
           />
+          {emVisionActive && (
+            <Suspense fallback={null}>
+              <EmVisionOverlay
+                active={emVisionActive}
+                hideVideo={settings.emVisionHideVideo}
+                anomalySearchMode={settings.anomalySearchMode}
+                magneticGain={settings.magneticFieldGain}
+                hasVideoStream={Boolean(settings.videoEnabled && cameraStream)}
+                trackerRef={spatial.trackerRef}
+                renderState={workerFilters.renderState}
+                layerCanvasesRef={workerFilters.layerCanvasesRef}
+                compass={compass.snapshot}
+                bluetoothDevices={bluetooth.devices}
+                externalNodes={mesh.externalNodes}
+                viewerBearingDeg={mesh.effectiveViewerBearingDeg}
+                facingMode={settings.facingMode}
+                zoom={settings.lensZoom}
+                hapticsEnabled={settings.hapticsEnabled}
+                onCaptureFrame={() =>
+                  settings.videoEnabled
+                    ? captureFrame({ maxDim: 512, quality: 0.65 })?.data ?? null
+                    : null
+                }
+                onToggleHideVideo={() =>
+                  updateSettings({ emVisionHideVideo: !settings.emVisionHideVideo })
+                }
+                onToggleAnomalySearch={() =>
+                  updateSettings({ anomalySearchMode: !settings.anomalySearchMode })
+                }
+                onChangeGain={(gain) => updateSettings({ magneticFieldGain: gain })}
+                onRecalibrate={() => {
+                  compass.recalibrateBaseline();
+                  pushNotice("Базовый магнитный фон откалиброван", "system");
+                }}
+                onRequestOrientationPermission={() =>
+                  void compass.requestOrientationPermission()
+                }
+              />
+            </Suspense>
+          )}
           <SpatialLabelsLayer
             trackerRef={spatial.trackerRef}
             stream={cameraStream}
@@ -3780,7 +4103,7 @@ export default function App() {
           <HudOverlay
             eyeOffsetPx={0}
             isStereo={false}
-            darkSurface={!settings.videoEnabled}
+            darkSurface={isDarkViewportSurface}
             state={live.state}
             isMuted={live.isMuted}
             audioLevel={live.audioLevel}
@@ -3811,8 +4134,14 @@ export default function App() {
             bluetoothAlert={bluetooth.hasObstacleAlert}
             onOpenMemory={() => setMemoryOpen(true)}
             onOpenMesh={() => setMeshHubOpen(true)}
+            onOpenLobby={() => setLobbyOpen(true)}
             onOpenBluetooth={() => setBluetoothOpen(true)}
             onSelectMeshNode={handleSelectMeshNode}
+            lobbyActiveCount={mesh.lobbyState.activeCount}
+            lobbyQueueCount={mesh.lobbyState.queueCount}
+            lobbyMaxSlots={mesh.lobbyState.maxActiveSlots}
+            localStreamStatus={mesh.localStreamStatus}
+            localQueuePosition={mesh.localQueuePosition}
             aiAnnotationCount={aiAnnotationCount}
             isAnnotating={isAnnotating}
             onQuickAnnotate={handleQuickAnnotate}
@@ -3832,12 +4161,17 @@ export default function App() {
               mesh.acceptAllPendingPrompts();
             }}
             onDismissAllDevicePrompts={mesh.dismissAllPendingPrompts}
+            assetsReadyCount={backgroundPlugins.snapshot.readyCount}
+            assetsTotalCount={backgroundPlugins.snapshot.totalCount}
+            assetsDownloading={backgroundPlugins.snapshot.isDownloading}
+            assetsPct={backgroundPlugins.snapshot.overallPct}
+            onOpenAssets={() => setAssetsModalOpen(true)}
           />
           <EdgeRadarOverlay
             nodes={mesh.externalNodes}
             viewerBearingDeg={mesh.effectiveViewerBearingDeg}
             isStereo={false}
-            darkSurface={!settings.videoEnabled}
+            darkSurface={isDarkViewportSurface}
             enabled={settings.showEdgeRadar}
             onSelectNode={handleSelectMeshNode}
           />
@@ -4204,6 +4538,7 @@ export default function App() {
                   { id: "hidden-objects" as StreamFilterId, label: "Скрытые объекты и тени" },
                   { id: "hidden-cameras" as StreamFilterId, label: "Скрытые камеры и ИК-диоды" },
                   { id: "em-field" as StreamFilterId, label: "ЭМ-излучение и компас" },
+                  { id: "em-vision" as StreamFilterId, label: "ЭМ-зрение (мир полей)" },
                 ] as const
               ).map((f) => {
                 const active = settings.activeStreamFilters.includes(f.id);
@@ -4234,6 +4569,42 @@ export default function App() {
                   </button>
                 );
               })}
+              {emVisionActive && (
+                <div className="flex flex-col gap-1.5 pt-1 border-t border-white/10">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      updateSettings({ emVisionHideVideo: !settings.emVisionHideVideo })
+                    }
+                    className={`px-2.5 py-1.5 text-left border flex items-center justify-between gap-2 cursor-pointer transition-colors ${
+                      settings.emVisionHideVideo
+                        ? "border-cyan-400/70 bg-cyan-500/20 text-cyan-100"
+                        : "border-white/12 text-white/75 hover:border-white/35"
+                    }`}
+                  >
+                    <span className="truncate">Без видеопотока (чистое ЭМ)</span>
+                    <span className="text-[10px] font-mono">
+                      {settings.emVisionHideVideo ? "ДА" : "НЕТ"}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      updateSettings({ anomalySearchMode: !settings.anomalySearchMode })
+                    }
+                    className={`px-2.5 py-1.5 text-left border flex items-center justify-between gap-2 cursor-pointer transition-colors ${
+                      settings.anomalySearchMode
+                        ? "border-amber-400/60 bg-amber-500/15 text-amber-100"
+                        : "border-white/12 text-white/75 hover:border-white/35"
+                    }`}
+                  >
+                    <span className="truncate">Поиск аномалий и всплесков</span>
+                    <span className="text-[10px] font-mono">
+                      {settings.anomalySearchMode ? "ВКЛ" : "ВЫКЛ"}
+                    </span>
+                  </button>
+                </div>
+              )}
               <label className="flex flex-col gap-1 pt-1">
                 <span className="flex justify-between text-[10.5px] text-white/65">
                   <span>Чувствительность</span>
@@ -4274,6 +4645,7 @@ export default function App() {
         !memoryOpen &&
         !opticsOpen &&
         !meshHubOpen &&
+        !lobbyOpen &&
         !bluetoothOpen && (
         <div
           className="pointer-events-none fixed inset-x-0 bottom-12 z-20 hidden md:flex justify-center"
@@ -4554,12 +4926,13 @@ export default function App() {
             </button>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2 pt-1">
+          <div className="grid grid-cols-2 gap-2 pt-1">
             {(
               [
                 { id: "hidden-objects" as StreamFilterId, label: "Тени" },
                 { id: "hidden-cameras" as StreamFilterId, label: "Камеры ИК" },
                 { id: "em-field" as StreamFilterId, label: "ЭМ-поле" },
+                { id: "em-vision" as StreamFilterId, label: "ЭМ-зрение" },
               ] as const
             ).map((f) => {
               const active = settings.activeStreamFilters.includes(f.id);
@@ -4574,7 +4947,7 @@ export default function App() {
                     updateSettings({ activeStreamFilters: next });
                     triggerHaptic("tap", settings.hapticsEnabled);
                   }}
-                  className={`min-h-[38px] flex-1 rounded-xl border px-2 text-[11px] font-medium ${
+                  className={`min-h-[38px] rounded-xl border px-2 text-[11px] font-medium ${
                     active
                       ? "border-cyan-400/70 bg-cyan-500/15 text-cyan-100"
                       : "border-white/12 bg-white/[0.03] text-white/70"
@@ -4585,6 +4958,25 @@ export default function App() {
               );
             })}
           </div>
+          {emVisionActive && (
+            <button
+              type="button"
+              onClick={() => {
+                updateSettings({ emVisionHideVideo: !settings.emVisionHideVideo });
+                triggerHaptic("tap", settings.hapticsEnabled);
+              }}
+              className={`min-h-[38px] w-full rounded-xl border px-3 text-[11px] font-medium flex items-center justify-between ${
+                settings.emVisionHideVideo
+                  ? "border-cyan-400/70 bg-cyan-500/20 text-cyan-100"
+                  : "border-white/12 bg-white/[0.03] text-white/75"
+              }`}
+            >
+              <span>Мир глазами ЭМ (без видео)</span>
+              <span className="font-mono text-[10px]">
+                {settings.emVisionHideVideo ? "ВКЛ" : "ВЫКЛ"}
+              </span>
+            </button>
+          )}
 
           <div className="grid grid-cols-2 gap-2">
             <button
@@ -4634,6 +5026,23 @@ export default function App() {
             type="button"
             onClick={() => {
               setMobileMoreOpen(false);
+              setAssetsModalOpen(true);
+            }}
+            className="min-h-[40px] rounded-xl border border-white/15 bg-white/[0.04] px-3 flex items-center justify-between text-xs text-white/85"
+          >
+            <span className="flex items-center gap-2">
+              <HardDrive className="w-4 h-4 text-cyan-300" />
+              <span>Модули и кэш файлов</span>
+            </span>
+            <span className="font-mono text-[10.5px] text-cyan-200 tabular-nums">
+              {backgroundPlugins.snapshot.readyCount}/{backgroundPlugins.snapshot.totalCount} ({backgroundPlugins.snapshot.overallPct}%)
+            </span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              setMobileMoreOpen(false);
               void toggleFullImmersion();
             }}
             className="min-h-[44px] rounded-xl border border-white/15 bg-white/[0.04] px-3 flex items-center justify-center gap-2 text-xs text-white/85"
@@ -4667,6 +5076,7 @@ export default function App() {
         !memoryOpen &&
         !opticsOpen &&
         !meshHubOpen &&
+        !lobbyOpen &&
         !bluetoothOpen && (
         <div className="pointer-events-none fixed inset-x-0 bottom-10 z-20 flex justify-center">
           <span className="font-mono text-[9px] font-semibold tracking-wider text-zinc-950 hud-label-ink">
@@ -4684,136 +5094,180 @@ export default function App() {
       )}
 
       {/* Slide-over Memory Drawer (strictly hidden during AR view) */}
-      <MemoryDrawer
-        isOpen={memoryOpen}
-        user={user}
-        authLoading={authLoading}
-        people={people}
-        memories={memories}
-        onClose={() => setMemoryOpen(false)}
-        onSignIn={() => void handleSignIn()}
-        onSignOut={() => void handleSignOut()}
-        onSavePerson={async (input) => {
-          const saved = await upsertPerson({ ...input, replace: Boolean(input.id) });
-          pushNotice(`+ ${saved.name}`, "person");
-        }}
-        onDeletePerson={removePerson}
-        onSaveMemory={async (input) => {
-          const saved = await upsertMemory(input);
-          pushNotice(`+ ${saved.title}`, "memory");
-        }}
-        onDeleteMemory={removeMemory}
-      />
+      {memoryOpen && (
+        <Suspense fallback={null}>
+          <MemoryDrawer
+            isOpen={memoryOpen}
+            user={user}
+            authLoading={authLoading}
+            people={people}
+            memories={memories}
+            onClose={() => setMemoryOpen(false)}
+            onSignIn={() => void handleSignIn()}
+            onSignOut={() => void handleSignOut()}
+            onSavePerson={async (input) => {
+              const saved = await upsertPerson({ ...input, replace: Boolean(input.id) });
+              pushNotice(`+ ${saved.name}`, "person");
+            }}
+            onDeletePerson={removePerson}
+            onSaveMemory={async (input) => {
+              const saved = await upsertMemory(input);
+              pushNotice(`+ ${saved.title}`, "memory");
+            }}
+            onDeleteMemory={removeMemory}
+          />
+        </Suspense>
+      )}
 
       {/* Optics & Voice Calibration Panel */}
-      <OpticsPanel
-        isOpen={opticsOpen}
-        settings={settings}
-        pwa={pwa}
-        deviceAdaptation={deviceAdaptation}
-        labelAliases={labelAliases}
-        localCacheStats={{
-          peopleCount: people.length,
-          memoriesCount: memories.length,
-          pinsCount: roomPins.length,
-          aliasesCount: labelAliases.length,
-          roomsCount:
-            mesh.discoveredRooms.length > 0
-              ? mesh.discoveredRooms.length
-              : loadLocalMeshRoomsCache().length,
-          hasSceneCache: Boolean(loadLocalSpatialCache()),
-          sizeKb: estimateLocalCacheSizeKb(),
-        }}
-        onRemoveAlias={(rawKey) => {
-          setLabelAliases(removeLocalLabelAlias(rawKey));
-          const tombstones = recordMemoryTombstone(rawKey, "alias");
-          emitSwarmMemorySync({ tombstones });
-          spatial.forceRescan();
-          pushNotice("переименование удалено", "system");
-        }}
-        onClearVolatileCaches={() => {
-          clearVolatileLocalCaches();
-          setLabelAliases([]);
-          pushNotice("локальный кэш меток очищен", "system");
-        }}
-        onChange={updateSettings}
-        onClose={() => setOpticsOpen(false)}
-      />
+      {opticsOpen && (
+        <Suspense fallback={null}>
+          <OpticsPanel
+            isOpen={opticsOpen}
+            settings={settings}
+            pwa={pwa}
+            deviceAdaptation={deviceAdaptation}
+            labelAliases={labelAliases}
+            localCacheStats={{
+              peopleCount: people.length,
+              memoriesCount: memories.length,
+              pinsCount: roomPins.length,
+              aliasesCount: labelAliases.length,
+              roomsCount:
+                mesh.discoveredRooms.length > 0
+                  ? mesh.discoveredRooms.length
+                  : loadLocalMeshRoomsCache().length,
+              hasSceneCache: Boolean(loadLocalSpatialCache()),
+              sizeKb: estimateLocalCacheSizeKb(),
+            }}
+            onRemoveAlias={(rawKey) => {
+              setLabelAliases(removeLocalLabelAlias(rawKey));
+              const tombstones = recordMemoryTombstone(rawKey, "alias");
+              emitSwarmMemorySync({ tombstones });
+              spatial.forceRescan();
+              pushNotice("переименование удалено", "system");
+            }}
+            onClearVolatileCaches={() => {
+              clearVolatileLocalCaches();
+              setLabelAliases([]);
+              pushNotice("локальный кэш меток очищен", "system");
+            }}
+            onChange={updateSettings}
+            onClose={() => setOpticsOpen(false)}
+          />
+        </Suspense>
+      )}
 
       {/* Multi-Device & Multi-Camera Mesh Hub */}
-      <MeshHubDrawer
-        isOpen={meshHubOpen}
-        settings={settings}
-        connected={mesh.connected}
-        meshPingMs={mesh.meshPingMs}
-        meshError={mesh.meshError}
-        localNodeId={mesh.nodeId}
-        leaderNodeId={mesh.leaderNodeId}
-        isLocalLeader={mesh.isLocalLeader}
-        outboxCount={mesh.outboxCount}
-        externalNodes={mesh.externalNodes}
-        allRoomPeers={mesh.allRoomPeers}
-        peerAcceptance={mesh.peerAcceptance}
-        pendingPrompts={mesh.pendingPrompts}
-        deviceProfile={deviceAdaptation.profile}
-        bestComputePeer={mesh.bestComputePeer}
-        remoteStreams={mesh.remoteStreams}
-        secondaryStream={mesh.secondaryStream}
-        availableCameras={mesh.availableCameras}
-        secondaryError={mesh.secondaryError}
-        effectiveViewerBearingDeg={mesh.effectiveViewerBearingDeg}
-        fusedContextSummary={mesh.fusedContextSummary}
-        pipNodeId={pipNodeId}
-        onAcceptPrompt={(id) => {
-          triggerHaptic("tap", settings.hapticsEnabled);
-          mesh.acceptDevicePrompt(id);
-        }}
-        onDismissPrompt={mesh.dismissDevicePrompt}
-        onRemovePeer={mesh.removeAcceptedPeer}
-        drops={mesh.drops}
-        tasks={mesh.tasks}
-        activityLog={mesh.activityLog}
-        sceneDescription={spatial.sceneDescription}
-        capturePrimaryFrame={() => captureFrame({ maxDim: 480, quality: 0.62 })?.data ?? null}
-        discoveredRooms={
-          mesh.discoveredRooms.length > 0
-            ? mesh.discoveredRooms
-            : loadLocalMeshRoomsCache()
-        }
-        lanAddresses={mesh.lanAddresses}
-        isDiscoveringStreams={mesh.isDiscoveringStreams}
-        environmentSnapshot={environment.snapshot}
-        onDiscoverStreams={() => void mesh.discoverNetworkStreams(false)}
-        onRequestGeolocation={environment.requestGeolocation}
-        onSelectPipNode={setPipNodeId}
-        onChange={updateSettings}
-        onRefreshCameras={() => void mesh.refreshCameras()}
-        onRecenterCompass={mesh.recenterCompass}
-        onSendRemoteOptics={mesh.sendRemoteOptics}
-        onSendMessage={mesh.sendMeshMessage}
-        onSendSpatialPing={mesh.sendSpatialPing}
-        onSendSwarmDrop={mesh.sendSwarmDrop}
-        onDispatchSwarmTask={mesh.dispatchSwarmTask}
-        onLocateNode={mesh.sendLocatePing}
-        onSaveDropToMemory={(text) => {
-          void upsertMemory({
-            title: "Дроп из роя",
-            content: text,
-            category: "note",
-          });
-          pushNotice("Дроп сохранён в память", "memory");
-        }}
-        onSyncMemoryNow={() => {
-          emitSwarmMemorySync({
-            people: peopleRef.current,
-            memories: memoriesRef.current,
-            aliases: labelAliases,
-          });
-          pushNotice("Память отправлена в рой", "system");
-        }}
-        onRequestStream={mesh.requestPeerStream}
-        onClose={() => setMeshHubOpen(false)}
-      />
+      {meshHubOpen && (
+        <Suspense fallback={null}>
+          <MeshHubDrawer
+            isOpen={meshHubOpen}
+            settings={settings}
+            connected={mesh.connected}
+            meshPingMs={mesh.meshPingMs}
+            meshError={mesh.meshError}
+            localNodeId={mesh.nodeId}
+            leaderNodeId={mesh.leaderNodeId}
+            isLocalLeader={mesh.isLocalLeader}
+            outboxCount={mesh.outboxCount}
+            externalNodes={mesh.externalNodes}
+            allRoomPeers={mesh.allRoomPeers}
+            peerAcceptance={mesh.peerAcceptance}
+            pendingPrompts={mesh.pendingPrompts}
+            deviceProfile={deviceAdaptation.profile}
+            bestComputePeer={mesh.bestComputePeer}
+            remoteStreams={mesh.remoteStreams}
+            secondaryStream={mesh.secondaryStream}
+            availableCameras={mesh.availableCameras}
+            secondaryError={mesh.secondaryError}
+            effectiveViewerBearingDeg={mesh.effectiveViewerBearingDeg}
+            fusedContextSummary={mesh.fusedContextSummary}
+            pipNodeId={pipNodeId}
+            onAcceptPrompt={(id) => {
+              triggerHaptic("tap", settings.hapticsEnabled);
+              mesh.acceptDevicePrompt(id);
+            }}
+            onDismissPrompt={mesh.dismissDevicePrompt}
+            onRemovePeer={mesh.removeAcceptedPeer}
+            drops={mesh.drops}
+            tasks={mesh.tasks}
+            activityLog={mesh.activityLog}
+            sceneDescription={spatial.sceneDescription}
+            capturePrimaryFrame={() => captureFrame({ maxDim: 480, quality: 0.62 })?.data ?? null}
+            discoveredRooms={
+              mesh.discoveredRooms.length > 0
+                ? mesh.discoveredRooms
+                : loadLocalMeshRoomsCache()
+            }
+            lanAddresses={mesh.lanAddresses}
+            isDiscoveringStreams={mesh.isDiscoveringStreams}
+            environmentSnapshot={environment.snapshot}
+            onDiscoverStreams={() => void mesh.discoverNetworkStreams(false)}
+            onRequestGeolocation={environment.requestGeolocation}
+            onSelectPipNode={setPipNodeId}
+            onChange={updateSettings}
+            onRefreshCameras={() => void mesh.refreshCameras()}
+            onRecenterCompass={mesh.recenterCompass}
+            onSendRemoteOptics={mesh.sendRemoteOptics}
+            onSendMessage={mesh.sendMeshMessage}
+            onSendSpatialPing={mesh.sendSpatialPing}
+            onSendSwarmDrop={mesh.sendSwarmDrop}
+            onDispatchSwarmTask={mesh.dispatchSwarmTask}
+            onLocateNode={mesh.sendLocatePing}
+            onSaveDropToMemory={(text) => {
+              void upsertMemory({
+                title: "Дроп из роя",
+                content: text,
+                category: "note",
+              });
+              pushNotice("Дроп сохранён в память", "memory");
+            }}
+            onSyncMemoryNow={() => {
+              emitSwarmMemorySync({
+                people: peopleRef.current,
+                memories: memoriesRef.current,
+                aliases: labelAliases,
+              });
+              pushNotice("Память отправлена в рой", "system");
+            }}
+            onRequestStream={mesh.requestPeerStream}
+            onOpenLobby={() => {
+              setMeshHubOpen(false);
+              setLobbyOpen(true);
+            }}
+            onClose={() => setMeshHubOpen(false)}
+          />
+        </Suspense>
+      )}
+
+      {/* Live 8-Stream Lobby, FIFO Queue & Observer AI Chat */}
+      {lobbyOpen && (
+        <Suspense fallback={null}>
+          <MeshLobbyModal
+            isOpen={lobbyOpen}
+            onClose={() => setLobbyOpen(false)}
+            remoteStreams={mesh.remoteStreams}
+            localStream={cameraStream}
+            localNodeId={mesh.nodeId}
+            localDeviceName={settings.meshDeviceName}
+            localScene={spatial.sceneDescription}
+            localStreamStatus={mesh.localStreamStatus}
+            localStreamSlot={mesh.localStreamSlot}
+            localQueuePosition={mesh.localQueuePosition}
+            allRoomPeers={mesh.allRoomPeers}
+            maxActiveSlots={mesh.lobbyState.maxActiveSlots}
+            showSpatialLabels={settings.showSpatialLabels}
+            onCaptureNodeFrame={(targetNodeId) => {
+              if (targetNodeId === mesh.nodeId) {
+                return captureFrame({ maxDim: 640, quality: 0.72 })?.data ?? null;
+              }
+              const peer = mesh.allRoomPeers.find((p) => p.nodeId === targetNodeId);
+              return peer?.previewJpg ?? null;
+            }}
+          />
+        </Suspense>
+      )}
 
       {/* Tap-to-rename modal for immediate post-recognition updates of names & objects */}
       <MobileBottomSheet
@@ -5081,63 +5535,87 @@ export default function App() {
       </MobileBottomSheet>
 
       {/* Voice & Text Search Modal across memories, people, and device streams */}
-      <VoiceSearchModal
-        isOpen={voiceSearchOpen}
-        onClose={() => setVoiceSearchOpen(false)}
-        people={people}
-        memories={memories}
-        meshNodes={mesh.externalNodes}
-        sceneDescription={spatial.sceneDescription}
-        crossSearchHits={mesh.crossSearchHits}
-        crossSearchPending={mesh.crossSearchPending}
-        onRunCrossSearch={mesh.runCrossCameraSearch}
-        captureSearchFrame={() =>
-          captureFrame({ maxDim: 768, quality: 0.72 })?.data ?? null
-        }
-        onSelectNode={(node) => {
-          if (
-            pipNodeId !== node.nodeId &&
-            !node.nodeId.endsWith("_cam2") &&
-            !mesh.remoteStreams.has(node.nodeId)
-          ) {
-            mesh.requestPeerStream(node.nodeId);
-          }
-          setPipNodeId((prev) => (prev === node.nodeId ? null : node.nodeId));
-        }}
-        onNotice={pushNotice}
-      />
+      {voiceSearchOpen && (
+        <Suspense fallback={null}>
+          <VoiceSearchModal
+            isOpen={voiceSearchOpen}
+            onClose={() => setVoiceSearchOpen(false)}
+            people={people}
+            memories={memories}
+            meshNodes={mesh.externalNodes}
+            sceneDescription={spatial.sceneDescription}
+            crossSearchHits={mesh.crossSearchHits}
+            crossSearchPending={mesh.crossSearchPending}
+            onRunCrossSearch={mesh.runCrossCameraSearch}
+            captureSearchFrame={() =>
+              captureFrame({ maxDim: 768, quality: 0.72 })?.data ?? null
+            }
+            onSelectNode={(node) => {
+              if (
+                pipNodeId !== node.nodeId &&
+                !node.nodeId.endsWith("_cam2") &&
+                !mesh.remoteStreams.has(node.nodeId)
+              ) {
+                mesh.requestPeerStream(node.nodeId);
+              }
+              setPipNodeId((prev) => (prev === node.nodeId ? null : node.nodeId));
+            }}
+            onNotice={pushNotice}
+          />
+        </Suspense>
+      )}
 
       {/* Bluetooth Devices & Spatial Sensors Drawer */}
-      <BluetoothDrawer
-        isOpen={bluetoothOpen}
-        isBleSupported={bluetooth.isBleSupported}
-        isBlePolicyBlocked={bluetooth.isBlePolicyBlocked}
-        isBleAvailable={bluetooth.isBleAvailable}
-        devices={bluetooth.devices}
-        isScanning={bluetooth.isScanning}
-        lastError={bluetooth.lastError}
-        audioInputs={bluetooth.audioInputs}
-        audioOutputs={bluetooth.audioOutputs}
-        audioLabelsHidden={bluetooth.audioLabelsHidden}
-        selectedAudioInputId={settings.bluetoothAudioInputId || ""}
-        selectedAudioOutputId={settings.bluetoothAudioOutputId || ""}
-        spatialContextSummary={bluetooth.spatialContextSummary}
-        onConnectBle={() => void bluetooth.connectBluetoothDevice()}
-        onReconnectBle={(id) => void bluetooth.reconnectDevice(id)}
-        onDisconnectBle={bluetooth.disconnectDevice}
-        onSendUart={bluetooth.sendUartCommand}
-        onSelectAudioInput={(id) => updateSettings({ bluetoothAudioInputId: id })}
-        onSelectAudioOutput={(id) => updateSettings({ bluetoothAudioOutputId: id })}
-        onRefreshAudio={() => void bluetooth.refreshAudioDevices()}
-        onRequestAudioLabels={() => void bluetooth.requestMicAndRefreshAudio()}
-        onClose={() => setBluetoothOpen(false)}
-      />
+      {bluetoothOpen && (
+        <Suspense fallback={null}>
+          <BluetoothDrawer
+            isOpen={bluetoothOpen}
+            isBleSupported={bluetooth.isBleSupported}
+            isBlePolicyBlocked={bluetooth.isBlePolicyBlocked}
+            isBleAvailable={bluetooth.isBleAvailable}
+            devices={bluetooth.devices}
+            isScanning={bluetooth.isScanning}
+            lastError={bluetooth.lastError}
+            audioInputs={bluetooth.audioInputs}
+            audioOutputs={bluetooth.audioOutputs}
+            audioLabelsHidden={bluetooth.audioLabelsHidden}
+            selectedAudioInputId={settings.bluetoothAudioInputId || ""}
+            selectedAudioOutputId={settings.bluetoothAudioOutputId || ""}
+            spatialContextSummary={bluetooth.spatialContextSummary}
+            onConnectBle={() => void bluetooth.connectBluetoothDevice()}
+            onReconnectBle={(id) => void bluetooth.reconnectDevice(id)}
+            onDisconnectBle={bluetooth.disconnectDevice}
+            onSendUart={bluetooth.sendUartCommand}
+            onSelectAudioInput={(id) => updateSettings({ bluetoothAudioInputId: id })}
+            onSelectAudioOutput={(id) => updateSettings({ bluetoothAudioOutputId: id })}
+            onRefreshAudio={() => void bluetooth.refreshAudioDevices()}
+            onRequestAudioLabels={() => void bluetooth.requestMicAndRefreshAudio()}
+            onClose={() => setBluetoothOpen(false)}
+          />
+        </Suspense>
+      )}
 
       {/* System Diagnostics & 40 Improvements Drawer */}
-      <AgentDiagnosticDrawer
-        isOpen={diagnosticDrawerOpen}
-        onClose={() => setDiagnosticDrawerOpen(false)}
-        onTriggerTrackerRescan={() => spatial.forceRescan()}
+      {diagnosticDrawerOpen && (
+        <Suspense fallback={null}>
+          <AgentDiagnosticDrawer
+            isOpen={diagnosticDrawerOpen}
+            onClose={() => setDiagnosticDrawerOpen(false)}
+            onTriggerTrackerRescan={() => spatial.forceRescan()}
+          />
+        </Suspense>
+      )}
+
+      {/* Background Large-File Preloader & Incremental Plugin Manager */}
+      <AssetPreloaderOverlay
+        snapshot={backgroundPlugins.snapshot}
+        isOpen={assetsModalOpen}
+        onOpen={() => setAssetsModalOpen(true)}
+        onClose={() => setAssetsModalOpen(false)}
+        onPause={backgroundPlugins.pause}
+        onResume={backgroundPlugins.resume}
+        onRetry={() => void backgroundPlugins.retryMissing()}
+        onClearCache={() => void backgroundPlugins.clearCachedPacks()}
       />
     </div>
   );

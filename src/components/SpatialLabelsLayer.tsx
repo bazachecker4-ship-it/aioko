@@ -76,6 +76,7 @@ interface LabelNodeRefs {
   anchorCore: HTMLSpanElement;
   anchorPulse: HTMLSpanElement;
   labelRoot: HTMLDivElement;
+  contentWrap: HTMLDivElement;
   accentBar: HTMLSpanElement;
   title: HTMLSpanElement;
   distBadge: HTMLSpanElement;
@@ -83,6 +84,7 @@ interface LabelNodeRefs {
   tetherHalo: SVGPathElement;
   tetherLine: SVGPathElement;
   boundId: number;
+  enteredAtMs: number;
   kind: TrackKind;
   hasFilter: boolean;
   xPrev: number;
@@ -492,7 +494,7 @@ export function SpatialLabelsLayer({
       const labelRoot = document.createElement("div");
       labelRoot.setAttribute("data-spatial-pool", "1");
       labelRoot.className =
-        "pointer-events-none absolute top-0 left-0 will-change-transform opacity-0 origin-left hud-spatial-plate flex items-stretch overflow-hidden";
+        "pointer-events-none absolute top-0 left-0 will-change-transform opacity-0 origin-left hud-spatial-plate spatial-label-pulsing flex items-stretch overflow-hidden";
       labelRoot.style.transform = "translate3d(-200px, -200px, 0)";
       labelRoot.style.padding = compact ? "3px 6px 3px 0" : "5px 9px 5px 0";
 
@@ -543,6 +545,7 @@ export function SpatialLabelsLayer({
         anchorCore,
         anchorPulse,
         labelRoot,
+        contentWrap,
         accentBar,
         title,
         distBadge,
@@ -550,6 +553,7 @@ export function SpatialLabelsLayer({
         tetherHalo,
         tetherLine,
         boundId: -1,
+        enteredAtMs: 0,
         kind: "object",
         hasFilter: false,
         xPrev: -200,
@@ -1062,6 +1066,8 @@ export function SpatialLabelsLayer({
 
         if (isNewBinding || !node.hasFilter) {
           node.boundId = tr.id;
+          node.enteredAtMs = nowMs;
+          node.smoothOpacity = 0;
           node.hasFilter = true;
           node.xPrev = targetX;
           node.yPrev = targetY;
@@ -1073,6 +1079,10 @@ export function SpatialLabelsLayer({
           node.labelX = clamp(targetX + 18, 12, cw - baseLabelW * targetScale);
           node.labelY = clamp(targetY - (isCompact ? 16 : 22), minY, maxY);
           node.smoothScale = targetScale;
+          node.contentWrap.classList.remove("spatial-label-inner-enter");
+          // Restart entrance pop animation cleanly on newly bound tracks
+          void node.contentWrap.offsetWidth;
+          node.contentWrap.classList.add("spatial-label-inner-enter");
         } else {
           const dtSec = clamp((nowMs - node.lastFilterMs) / 1000, 0.004, 0.08);
           node.lastFilterMs = nowMs;
@@ -1266,12 +1276,14 @@ export function SpatialLabelsLayer({
         const depthFade = 0.62 + Math.pow(node.smoothDepth, 0.85) * 0.38;
         const occFactor = node.occluded ? 0.78 : 1.0;
         const gazeAlpha = gazeFocusedNodeId === tr.id || tr.isAiAnnotation ? 1.0 : 0.98;
+        const enterT = clamp((nowMs - node.enteredAtMs) / 280, 0, 1);
+        const enterEase = 1 - Math.pow(1 - enterT, 3);
         const targetOpacity = clamp(
-          (tr.confidence - 0.12) * 1.5 * depthFade * occFactor,
+          (tr.confidence - 0.12) * 1.5 * depthFade * occFactor * enterEase,
           0,
           gazeAlpha
         );
-        node.smoothOpacity += (targetOpacity - node.smoothOpacity) * 0.25;
+        node.smoothOpacity += (targetOpacity - node.smoothOpacity) * 0.28;
 
         const zStr = String(12 + Math.round(node.smoothDepth * 28));
         if (zStr !== node.lastZIndex) {
@@ -1298,12 +1310,13 @@ export function SpatialLabelsLayer({
               : node.occluded
                 ? "#7dd3fc"
                 : "#38bdf8";
-        const kindKey = `${node.kind}:${node.occluded ? 1 : 0}:${canTapLabel ? 1 : 0}:${tr.isAiAnnotation ? 1 : 0}:${accentHex}`;
+        const pulseAnchor = Boolean(tr.isAiAnnotation || tr.isSelected);
+        const kindKey = `${node.kind}:${node.occluded ? 1 : 0}:${canTapLabel ? 1 : 0}:${tr.isAiAnnotation ? 1 : 0}:${pulseAnchor ? 1 : 0}:${accentHex}`;
         if (kindKey !== node.lastKindStyle) {
           node.lastKindStyle = kindKey;
           node.labelRoot.className = `${
             canTapLabel ? "pointer-events-auto cursor-pointer" : "pointer-events-none"
-          } absolute top-0 left-0 will-change-transform origin-left flex items-stretch overflow-hidden ${
+          } absolute top-0 left-0 will-change-transform origin-left spatial-label-pulsing flex items-stretch overflow-hidden ${
             tr.isAiAnnotation
               ? "hud-spatial-plate-ai"
               : node.occluded
@@ -1316,8 +1329,8 @@ export function SpatialLabelsLayer({
           node.anchorCore.style.background = tr.isAiAnnotation || node.kind !== "object" ? accentHex : "#ffffff";
           node.surfaceRing.style.borderColor = `${accentHex}d9`;
           node.tetherLine.setAttribute("stroke", `${accentHex}eb`);
-          // Keep anchors solid and calm (no distracting blinking ping ring)
-          node.anchorPulse.style.display = "none";
+          node.anchorPulse.style.borderColor = `${accentHex}eb`;
+          node.anchorPulse.style.display = pulseAnchor ? "block" : "none";
         }
 
         const rawTiltX = node.smoothTiltX;

@@ -1,20 +1,10 @@
-import {
-  collection,
-  deleteDoc,
-  doc,
-  getDoc,
-  limit,
-  onSnapshot,
-  query,
-  serverTimestamp,
-  setDoc,
-  updateDoc,
-  where,
-  type Timestamp,
-  type Unsubscribe,
-} from "firebase/firestore";
 import type { User } from "firebase/auth";
-import { db, handleFirestoreError, OperationType } from "./firebase";
+import type { Timestamp, Unsubscribe } from "firebase/firestore";
+import {
+  getFirebaseServices,
+  handleFirestoreError,
+  OperationType,
+} from "./firebase";
 import type { FactMemory, MemoryCategory, PersonMemory } from "../types";
 
 const LOCAL_PEOPLE_KEY = "oko_people_v1";
@@ -57,7 +47,10 @@ function sanitizeTags(tags: unknown): string[] {
 }
 
 function sanitizeCategory(value: unknown): MemoryCategory {
-  if (typeof value === "string" && VALID_CATEGORIES.has(value as MemoryCategory)) {
+  if (
+    typeof value === "string" &&
+    VALID_CATEGORIES.has(value as MemoryCategory)
+  ) {
     return value as MemoryCategory;
   }
   return "fact";
@@ -108,7 +101,10 @@ export function loadLocalMemories(): FactMemory[] {
 
 export function saveLocalMemories(items: FactMemory[]): void {
   try {
-    localStorage.setItem(LOCAL_MEMORIES_KEY, JSON.stringify(items.slice(0, 150)));
+    localStorage.setItem(
+      LOCAL_MEMORIES_KEY,
+      JSON.stringify(items.slice(0, 150))
+    );
   } catch {
     // ignore storage quota errors
   }
@@ -116,18 +112,24 @@ export function saveLocalMemories(items: FactMemory[]): void {
 
 export async function ensureUserProfile(user: User): Promise<void> {
   const path = `users/${user.uid}`;
-  const ref = doc(db, "users", user.uid);
   try {
-    const snap = await getDoc(ref);
+    const [{ db }, fs] = await Promise.all([
+      getFirebaseServices(),
+      import("firebase/firestore"),
+    ]);
+    const ref = fs.doc(db, "users", user.uid);
+    const snap = await fs.getDoc(ref);
     const displayName =
-      clampStr(user.displayName || user.email?.split("@")[0] || "Пользователь", 120) ||
-      "Пользователь";
+      clampStr(
+        user.displayName || user.email?.split("@")[0] || "Пользователь",
+        120
+      ) || "Пользователь";
     if (!snap.exists()) {
-      await setDoc(ref, {
+      await fs.setDoc(ref, {
         uid: user.uid,
         displayName,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
+        createdAt: fs.serverTimestamp(),
+        updatedAt: fs.serverTimestamp(),
       });
     }
   } catch (error) {
@@ -141,39 +143,63 @@ export function subscribePeople(
   onError: (err: Error) => void
 ): Unsubscribe {
   const path = `users/${uid}/people`;
-  const q = query(
-    collection(db, "users", uid, "people"),
-    where("ownerId", "==", uid),
-    limit(100)
-  );
-  return onSnapshot(
-    q,
-    (snapshot) => {
-      const items: PersonMemory[] = snapshot.docs.map((d) => {
-        const data = d.data();
-        return {
-          id: typeof data.id === "string" ? data.id : d.id,
-          ownerId: typeof data.ownerId === "string" ? data.ownerId : uid,
-          name: typeof data.name === "string" ? data.name : "",
-          role: typeof data.role === "string" ? data.role : "",
-          appearance: typeof data.appearance === "string" ? data.appearance : "",
-          notes: typeof data.notes === "string" ? data.notes : "",
-          tags: sanitizeTags(data.tags),
-          createdAtMs: toMs(data.createdAt),
-          updatedAtMs: toMs(data.updatedAt),
-        };
-      });
-      items.sort((a, b) => b.updatedAtMs - a.updatedAtMs);
-      onData(items);
-    },
-    (error) => {
-      try {
-        handleFirestoreError(error, OperationType.LIST, path);
-      } catch (wrapped) {
-        onError(wrapped instanceof Error ? wrapped : new Error(String(wrapped)));
+  let cancelled = false;
+  let unsubInner: Unsubscribe | null = null;
+
+  void (async () => {
+    try {
+      const [{ db }, fs] = await Promise.all([
+        getFirebaseServices(),
+        import("firebase/firestore"),
+      ]);
+      if (cancelled) return;
+      const q = fs.query(
+        fs.collection(db, "users", uid, "people"),
+        fs.where("ownerId", "==", uid),
+        fs.limit(100)
+      );
+      unsubInner = fs.onSnapshot(
+        q,
+        (snapshot) => {
+          const items: PersonMemory[] = snapshot.docs.map((d) => {
+            const data = d.data();
+            return {
+              id: typeof data.id === "string" ? data.id : d.id,
+              ownerId: typeof data.ownerId === "string" ? data.ownerId : uid,
+              name: typeof data.name === "string" ? data.name : "",
+              role: typeof data.role === "string" ? data.role : "",
+              appearance:
+                typeof data.appearance === "string" ? data.appearance : "",
+              notes: typeof data.notes === "string" ? data.notes : "",
+              tags: sanitizeTags(data.tags),
+              createdAtMs: toMs(data.createdAt),
+              updatedAtMs: toMs(data.updatedAt),
+            };
+          });
+          items.sort((a, b) => b.updatedAtMs - a.updatedAtMs);
+          onData(items);
+        },
+        (error) => {
+          try {
+            handleFirestoreError(error, OperationType.LIST, path);
+          } catch (wrapped) {
+            onError(
+              wrapped instanceof Error ? wrapped : new Error(String(wrapped))
+            );
+          }
+        }
+      );
+    } catch (error) {
+      if (!cancelled) {
+        onError(error instanceof Error ? error : new Error(String(error)));
       }
     }
-  );
+  })();
+
+  return () => {
+    cancelled = true;
+    unsubInner?.();
+  };
 }
 
 export function subscribeMemories(
@@ -182,37 +208,60 @@ export function subscribeMemories(
   onError: (err: Error) => void
 ): Unsubscribe {
   const path = `users/${uid}/memories`;
-  const q = query(
-    collection(db, "users", uid, "memories"),
-    where("ownerId", "==", uid),
-    limit(100)
-  );
-  return onSnapshot(
-    q,
-    (snapshot) => {
-      const items: FactMemory[] = snapshot.docs.map((d) => {
-        const data = d.data();
-        return {
-          id: typeof data.id === "string" ? data.id : d.id,
-          ownerId: typeof data.ownerId === "string" ? data.ownerId : uid,
-          title: typeof data.title === "string" ? data.title : "",
-          content: typeof data.content === "string" ? data.content : "",
-          category: sanitizeCategory(data.category),
-          createdAtMs: toMs(data.createdAt),
-          updatedAtMs: toMs(data.updatedAt),
-        };
-      });
-      items.sort((a, b) => b.updatedAtMs - a.updatedAtMs);
-      onData(items);
-    },
-    (error) => {
-      try {
-        handleFirestoreError(error, OperationType.LIST, path);
-      } catch (wrapped) {
-        onError(wrapped instanceof Error ? wrapped : new Error(String(wrapped)));
+  let cancelled = false;
+  let unsubInner: Unsubscribe | null = null;
+
+  void (async () => {
+    try {
+      const [{ db }, fs] = await Promise.all([
+        getFirebaseServices(),
+        import("firebase/firestore"),
+      ]);
+      if (cancelled) return;
+      const q = fs.query(
+        fs.collection(db, "users", uid, "memories"),
+        fs.where("ownerId", "==", uid),
+        fs.limit(100)
+      );
+      unsubInner = fs.onSnapshot(
+        q,
+        (snapshot) => {
+          const items: FactMemory[] = snapshot.docs.map((d) => {
+            const data = d.data();
+            return {
+              id: typeof data.id === "string" ? data.id : d.id,
+              ownerId: typeof data.ownerId === "string" ? data.ownerId : uid,
+              title: typeof data.title === "string" ? data.title : "",
+              content: typeof data.content === "string" ? data.content : "",
+              category: sanitizeCategory(data.category),
+              createdAtMs: toMs(data.createdAt),
+              updatedAtMs: toMs(data.updatedAt),
+            };
+          });
+          items.sort((a, b) => b.updatedAtMs - a.updatedAtMs);
+          onData(items);
+        },
+        (error) => {
+          try {
+            handleFirestoreError(error, OperationType.LIST, path);
+          } catch (wrapped) {
+            onError(
+              wrapped instanceof Error ? wrapped : new Error(String(wrapped))
+            );
+          }
+        }
+      );
+    } catch (error) {
+      if (!cancelled) {
+        onError(error instanceof Error ? error : new Error(String(error)));
       }
     }
-  );
+  })();
+
+  return () => {
+    cancelled = true;
+    unsubInner?.();
+  };
 }
 
 export async function createOrUpdatePersonRemote(
@@ -230,6 +279,11 @@ export async function createOrUpdatePersonRemote(
   if (!name) {
     throw new Error("Имя человека не может быть пустым.");
   }
+
+  const [{ db }, fs] = await Promise.all([
+    getFirebaseServices(),
+    import("firebase/firestore"),
+  ]);
 
   const now = Date.now();
   if (existing && ID_SAFE_RE.test(existing.id)) {
@@ -249,16 +303,19 @@ export async function createOrUpdatePersonRemote(
         ? clampStr(`${existing.notes}; ${input.notes.trim()}`, 1200)
         : clampStr(input.notes, 1200)
       : existing.notes;
-    const tags = sanitizeTags([...(existing.tags || []), ...(input.tags || [])]);
+    const tags = sanitizeTags([
+      ...(existing.tags || []),
+      ...(input.tags || []),
+    ]);
 
     try {
-      await updateDoc(doc(db, "users", uid, "people", existing.id), {
+      await fs.updateDoc(fs.doc(db, "users", uid, "people", existing.id), {
         name,
         role,
         appearance,
         notes: mergedNotes,
         tags,
-        updatedAt: serverTimestamp(),
+        updatedAt: fs.serverTimestamp(),
       });
     } catch (error) {
       handleFirestoreError(error, OperationType.UPDATE, path);
@@ -283,7 +340,7 @@ export async function createOrUpdatePersonRemote(
   const tags = sanitizeTags(input.tags || []);
 
   try {
-    await setDoc(doc(db, "users", uid, "people", id), {
+    await fs.setDoc(fs.doc(db, "users", uid, "people", id), {
       id,
       ownerId: uid,
       name,
@@ -291,8 +348,8 @@ export async function createOrUpdatePersonRemote(
       appearance,
       notes,
       tags,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
+      createdAt: fs.serverTimestamp(),
+      updatedAt: fs.serverTimestamp(),
     });
   } catch (error) {
     handleFirestoreError(error, OperationType.CREATE, path);
@@ -317,13 +374,17 @@ export async function replacePersonRemote(
 ): Promise<void> {
   const path = `users/${uid}/people/${person.id}`;
   try {
-    await updateDoc(doc(db, "users", uid, "people", person.id), {
+    const [{ db }, fs] = await Promise.all([
+      getFirebaseServices(),
+      import("firebase/firestore"),
+    ]);
+    await fs.updateDoc(fs.doc(db, "users", uid, "people", person.id), {
       name: clampStr(person.name, 100) || "Без имени",
       role: clampStr(person.role, 120),
       appearance: clampStr(person.appearance, 400),
       notes: clampStr(person.notes, 1200),
       tags: sanitizeTags(person.tags),
-      updatedAt: serverTimestamp(),
+      updatedAt: fs.serverTimestamp(),
     });
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, path);
@@ -336,7 +397,11 @@ export async function deletePersonRemote(
 ): Promise<void> {
   const path = `users/${uid}/people/${personId}`;
   try {
-    await deleteDoc(doc(db, "users", uid, "people", personId));
+    const [{ db }, fs] = await Promise.all([
+      getFirebaseServices(),
+      import("firebase/firestore"),
+    ]);
+    await fs.deleteDoc(fs.doc(db, "users", uid, "people", personId));
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, path);
   }
@@ -359,14 +424,19 @@ export async function createOrUpdateMemoryRemote(
   const category = sanitizeCategory(input.category || existing?.category);
   const now = Date.now();
 
+  const [{ db }, fs] = await Promise.all([
+    getFirebaseServices(),
+    import("firebase/firestore"),
+  ]);
+
   if (existing && ID_SAFE_RE.test(existing.id)) {
     const path = `users/${uid}/memories/${existing.id}`;
     try {
-      await updateDoc(doc(db, "users", uid, "memories", existing.id), {
+      await fs.updateDoc(fs.doc(db, "users", uid, "memories", existing.id), {
         title,
         content,
         category,
-        updatedAt: serverTimestamp(),
+        updatedAt: fs.serverTimestamp(),
       });
     } catch (error) {
       handleFirestoreError(error, OperationType.UPDATE, path);
@@ -383,14 +453,14 @@ export async function createOrUpdateMemoryRemote(
   const id = makeSafeId("mem");
   const path = `users/${uid}/memories/${id}`;
   try {
-    await setDoc(doc(db, "users", uid, "memories", id), {
+    await fs.setDoc(fs.doc(db, "users", uid, "memories", id), {
       id,
       ownerId: uid,
       title,
       content,
       category,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
+      createdAt: fs.serverTimestamp(),
+      updatedAt: fs.serverTimestamp(),
     });
   } catch (error) {
     handleFirestoreError(error, OperationType.CREATE, path);
@@ -413,7 +483,11 @@ export async function deleteMemoryRemote(
 ): Promise<void> {
   const path = `users/${uid}/memories/${memoryId}`;
   try {
-    await deleteDoc(doc(db, "users", uid, "memories", memoryId));
+    const [{ db }, fs] = await Promise.all([
+      getFirebaseServices(),
+      import("firebase/firestore"),
+    ]);
+    await fs.deleteDoc(fs.doc(db, "users", uid, "memories", memoryId));
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, path);
   }

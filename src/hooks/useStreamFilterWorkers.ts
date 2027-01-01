@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
   EmFieldWorkerInput,
   EmFieldWorkerOutput,
+  EmHotspot,
 } from "../workers/emFieldFilter.worker";
 import type {
   HiddenCameraTarget,
@@ -18,7 +19,11 @@ export interface StreamFilterRenderState {
   hiddenObjects: HiddenObjectBox[];
   hiddenCameras: HiddenCameraTarget[];
   emAnomalyPct: number;
+  emAmbientPct: number;
   opticalInterferencePct: number;
+  emSpikeDetected: boolean;
+  emSpikeStrength: number;
+  emHotspots: EmHotspot[];
   emPeak: { cx: number; cy: number } | null;
   emSourcesSummary: string;
   workerComputeMs: Record<StreamFilterId, number>;
@@ -29,6 +34,7 @@ export interface StreamFilterRenderState {
 interface UseStreamFilterWorkersOptions {
   activeFilters: StreamFilterId[];
   sensitivity: number;
+  magneticGain?: number;
   stream: MediaStream | null;
   fallbackImgUrl?: string;
   compass: CompassSensorSnapshot;
@@ -47,6 +53,7 @@ const PROC_H = 126;
 export function useStreamFilterWorkers({
   activeFilters,
   sensitivity,
+  magneticGain = 4,
   stream,
   fallbackImgUrl,
   compass,
@@ -56,19 +63,26 @@ export function useStreamFilterWorkers({
   const hasObjects = activeFilters.includes("hidden-objects");
   const hasCameras = activeFilters.includes("hidden-cameras");
   const hasEm = activeFilters.includes("em-field");
-  const anyActive = hasObjects || hasCameras || hasEm;
+  const hasEmVision = activeFilters.includes("em-vision");
+  const needEmWorker = hasEm || hasEmVision;
+  const anyActive = hasObjects || hasCameras || needEmWorker;
 
   const [renderState, setRenderState] = useState<StreamFilterRenderState>({
     hiddenObjects: [],
     hiddenCameras: [],
     emAnomalyPct: 0,
+    emAmbientPct: 0,
     opticalInterferencePct: 0,
+    emSpikeDetected: false,
+    emSpikeStrength: 0,
+    emHotspots: [],
     emPeak: null,
     emSourcesSummary: "",
     workerComputeMs: {
       "hidden-objects": 0,
       "hidden-cameras": 0,
       "em-field": 0,
+      "em-vision": 0,
     },
     layerCanvases: {},
     revision: 0,
@@ -85,11 +99,16 @@ export function useStreamFilterWorkers({
     "hidden-objects": false,
     "hidden-cameras": false,
     "em-field": false,
+    "em-vision": false,
   });
   const layerCanvasesRef = useRef<Partial<Record<StreamFilterId, HTMLCanvasElement>>>({});
 
   const sensitivityRef = useRef(sensitivity);
   sensitivityRef.current = sensitivity;
+  const magneticGainRef = useRef(magneticGain);
+  magneticGainRef.current = magneticGain;
+  const hasEmVisionRef = useRef(hasEmVision);
+  hasEmVisionRef.current = hasEmVision;
   const compassRef = useRef(compass);
   compassRef.current = compass;
   const btCountRef = useRef(bluetoothDevicesCount);
@@ -275,20 +294,29 @@ export function useStreamFilterWorkers({
     };
   }, [hasCameras, paintWorkerOverlay, notifyDraw]);
 
-  // Spawn / terminate Worker 3: EM Field & Compass Anomaly Fusion
+  // Spawn / terminate Worker 3: EM Field & EM Vision Anomaly Fusion
   useEffect(() => {
-    if (!hasEm) {
+    if (!needEmWorker) {
       workersRef.current["em-field"]?.terminate();
       delete workersRef.current["em-field"];
       delete layerCanvasesRef.current["em-field"];
+      delete layerCanvasesRef.current["em-vision"];
       busyRef.current["em-field"] = false;
       setRenderState((prev) => ({
         ...prev,
         emAnomalyPct: 0,
+        emAmbientPct: 0,
         opticalInterferencePct: 0,
+        emSpikeDetected: false,
+        emSpikeStrength: 0,
+        emHotspots: [],
         emPeak: null,
         emSourcesSummary: "",
-        workerComputeMs: { ...prev.workerComputeMs, "em-field": 0 },
+        workerComputeMs: {
+          ...prev.workerComputeMs,
+          "em-field": 0,
+          "em-vision": 0,
+        },
         layerCanvases: { ...layerCanvasesRef.current },
         revision: prev.revision + 1,
       }));
@@ -305,15 +333,23 @@ export function useStreamFilterWorkers({
       busyRef.current["em-field"] = false;
       const d = ev.data;
       paintWorkerOverlay("em-field", d.width, d.height, d.overlayBuffer);
+      if (d.visionContourBuffer) {
+        paintWorkerOverlay("em-vision", d.width, d.height, d.visionContourBuffer);
+      }
       setRenderState((prev) => ({
         ...prev,
         emAnomalyPct: d.emAnomalyPct,
+        emAmbientPct: d.ambientEmPct,
         opticalInterferencePct: d.opticalInterferencePct,
+        emSpikeDetected: d.spikeDetected,
+        emSpikeStrength: d.spikeStrength,
+        emHotspots: d.hotspots,
         emPeak: { cx: d.peakCx, cy: d.peakCy },
         emSourcesSummary: d.sourcesSummary,
         workerComputeMs: {
           ...prev.workerComputeMs,
           "em-field": d.computeMs,
+          "em-vision": hasEmVisionRef.current ? d.computeMs : 0,
         },
         layerCanvases: { ...layerCanvasesRef.current },
         revision: prev.revision + 1,
@@ -330,7 +366,7 @@ export function useStreamFilterWorkers({
       }
       busyRef.current["em-field"] = false;
     };
-  }, [hasEm, paintWorkerOverlay, notifyDraw]);
+  }, [needEmWorker, paintWorkerOverlay, notifyDraw]);
 
   // Independent throttled frame dispatcher (~7.4 fps): sends transferable buffers only to idle workers
   useEffect(() => {
@@ -414,8 +450,12 @@ export function useStreamFilterWorkers({
           width: PROC_W,
           height: PROC_H,
           sensitivity: sens,
+          magneticGain: magneticGainRef.current,
+          includeVisionContours: hasEmVisionRef.current,
           magneticUt: c.magneticUt,
           magneticDeltaUt: c.magneticDeltaUt,
+          magneticMicroUt: c.magneticMicroUt,
+          vectorTiltDeg: c.vectorTiltDeg,
           compassDeg: c.compassDeg,
           headingJitterDeg: c.headingJitterDeg,
           accelVibration: c.accelVibration,
@@ -466,9 +506,11 @@ export function useStreamFilterWorkers({
           : "не обнаружены";
       notes.push(`оптика/ИК-блики: ${desc}`);
     }
-    if (hasEm) {
+    if (hasEm || hasEmVision) {
       notes.push(
-        `ЭМ-фон: ${renderState.emAnomalyPct}% (${renderState.emSourcesSummary || "норма"})`
+        `${hasEmVision ? "ЭМ-зрение" : "ЭМ-фон"}: ${renderState.emAnomalyPct}%${
+          renderState.emSpikeDetected ? ` [ВСПЛЕСК ${renderState.emSpikeStrength}%]` : ""
+        } (${renderState.emSourcesSummary || "норма"})`
       );
     }
     if (compass.compassDeg !== null) {
@@ -480,9 +522,12 @@ export function useStreamFilterWorkers({
     hasObjects,
     hasCameras,
     hasEm,
+    hasEmVision,
     renderState.hiddenObjects.length,
     renderState.hiddenCameras,
     renderState.emAnomalyPct,
+    renderState.emSpikeDetected,
+    renderState.emSpikeStrength,
     renderState.emSourcesSummary,
     compass.compassDeg,
     compass.compassCardinal,

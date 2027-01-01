@@ -84,6 +84,7 @@ export const DEFAULT_SETTINGS: AssistantSettings = {
   swarmSyncMemory: true,
   anomalySearchMode: true,
   magneticFieldGain: 4,
+  emVisionHideVideo: false,
 };
 
 export function loadSettings(): AssistantSettings {
@@ -275,7 +276,8 @@ export function loadSettings(): AssistantSettings {
             (id): id is AssistantSettings["activeStreamFilters"][number] =>
               id === "hidden-objects" ||
               id === "hidden-cameras" ||
-              id === "em-field"
+              id === "em-field" ||
+              id === "em-vision"
           )
         : DEFAULT_SETTINGS.activeStreamFilters,
       streamFilterSensitivity:
@@ -310,6 +312,10 @@ export function loadSettings(): AssistantSettings {
         Number.isFinite(parsed.magneticFieldGain)
           ? Math.max(1, Math.min(10, Math.round(parsed.magneticFieldGain)))
           : DEFAULT_SETTINGS.magneticFieldGain,
+      emVisionHideVideo:
+        typeof parsed.emVisionHideVideo === "boolean"
+          ? parsed.emVisionHideVideo
+          : DEFAULT_SETTINGS.emVisionHideVideo,
     };
   } catch {
     return urlRoom

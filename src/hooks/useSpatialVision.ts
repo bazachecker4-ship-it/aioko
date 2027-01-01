@@ -21,6 +21,17 @@ export interface PeopleRosterHint {
   appearance?: string;
 }
 
+export interface SpatialTelemetryHint {
+  pitchDeg?: number | null;
+  rollDeg?: number | null;
+  compassDeg?: number | null;
+  compassCardinal?: string;
+  magneticUt?: number | null;
+  magneticDeltaUt?: number | null;
+  emAnomalyPct?: number;
+  emAmbientPct?: number;
+}
+
 interface UseSpatialVisionOptions {
   enabled: boolean;
   cameraActive: boolean;
@@ -28,6 +39,7 @@ interface UseSpatialVisionOptions {
   peopleRoster?: PeopleRosterHint[];
   labelAliases?: LabelAliasEntry[];
   deviceProfile?: DeviceCapabilityProfile;
+  getTelemetry?: () => SpatialTelemetryHint | null;
   offloadDetect?: (
     base64Image: string
   ) => Promise<{ scene?: string; objects?: unknown[]; faces?: unknown[] } | null>;
@@ -52,6 +64,7 @@ export function useSpatialVision({
   peopleRoster = [],
   labelAliases = [],
   deviceProfile,
+  getTelemetry,
   offloadDetect,
 }: UseSpatialVisionOptions) {
   const [sceneDescription, setSceneDescription] = useState("");
@@ -108,6 +121,8 @@ export function useSpatialVision({
 
   const deviceProfileRef = useRef<DeviceCapabilityProfile | undefined>(deviceProfile);
   deviceProfileRef.current = deviceProfile;
+  const getTelemetryRef = useRef(getTelemetry);
+  getTelemetryRef.current = getTelemetry;
   const offloadDetectRef = useRef(offloadDetect);
   offloadDetectRef.current = offloadDetect;
 
@@ -291,10 +306,18 @@ export function useSpatialVision({
 
         if (!usedOffload) {
           const roster = peopleRosterRef.current;
-          const payload =
-            roster.length > 0
-              ? { image: frame.data, people: roster.slice(0, 15) }
-              : { image: frame.data };
+          const telemetry = getTelemetryRef.current?.() ?? null;
+          const payload: {
+            image: string;
+            people?: PeopleRosterHint[];
+            telemetry?: SpatialTelemetryHint;
+          } = { image: frame.data };
+          if (roster.length > 0) {
+            payload.people = roster.slice(0, 15);
+          }
+          if (telemetry) {
+            payload.telemetry = telemetry;
+          }
           const res = await fetch("/api/vision/detect", {
             method: "POST",
             headers: {

@@ -83,6 +83,17 @@ export function AgentDiagnosticDrawer({
     URL.revokeObjectURL(url);
   };
 
+  const handleExportTxt = () => {
+    const txtStr = systemDiagnostics.exportDiagnosticsTxt();
+    const blob = new Blob([txtStr], { type: "text/plain;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `oko-diagnostic-logs-${Date.now()}.txt`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
   const filteredImprovements =
     activeSubsystem === "all"
       ? AGENT_40_IMPROVEMENTS
@@ -454,15 +465,25 @@ export function AgentDiagnosticDrawer({
         </div>
 
         {/* Footer Actions */}
-        <div className="px-5 py-3.5 border-t border-white/10 bg-[#0B0E17]/90 flex items-center justify-between text-xs font-mono shrink-0">
-          <button
-            type="button"
-            onClick={handleExportJson}
-            className="flex items-center gap-1.5 px-3 py-1.5 border border-cyan-400/60 bg-cyan-500/10 hover:bg-cyan-500/20 text-cyan-200 transition-colors cursor-pointer"
-          >
-            <Download className="w-3.5 h-3.5" />
-            <span>Экспорт JSON-отчета</span>
-          </button>
+        <div className="px-5 py-3.5 border-t border-white/10 bg-[#0B0E17]/90 flex items-center justify-between text-xs font-mono shrink-0 gap-2 flex-wrap">
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={handleExportTxt}
+              className="flex items-center gap-1.5 px-3 py-1.5 border border-emerald-400/60 bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-200 transition-colors cursor-pointer"
+            >
+              <Download className="w-3.5 h-3.5" />
+              <span>Логи в TXT</span>
+            </button>
+            <button
+              type="button"
+              onClick={handleExportJson}
+              className="flex items-center gap-1.5 px-3 py-1.5 border border-cyan-400/60 bg-cyan-500/10 hover:bg-cyan-500/20 text-cyan-200 transition-colors cursor-pointer"
+            >
+              <Download className="w-3.5 h-3.5" />
+              <span>JSON-отчет</span>
+            </button>
+          </div>
 
           <button
             type="button"

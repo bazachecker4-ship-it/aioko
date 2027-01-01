@@ -1067,6 +1067,50 @@ async function startServer() {
         ? `\nИзвестные люди (если лицо/внешность уверенно совпадает с описанием, укажи matchedName и matchConfidence 0..100):\n${rosterLines.join("\n")}`
         : "";
 
+    const rawTel =
+      req.body?.telemetry && typeof req.body.telemetry === "object"
+        ? (req.body.telemetry as Record<string, unknown>)
+        : null;
+    const telParts: string[] = [];
+    if (rawTel) {
+      if (typeof rawTel.pitchDeg === "number" && Number.isFinite(rawTel.pitchDeg)) {
+        const pitch = Math.max(-90, Math.min(90, rawTel.pitchDeg));
+        telParts.push(
+          `наклон камеры pitch=${pitch.toFixed(1)}° (${
+            pitch < -22 ? "камера смотрит вниз на пол/стол" : pitch > 22 ? "камера смотрит вверх" : "горизонтально"
+          })`
+        );
+      }
+      if (typeof rawTel.rollDeg === "number" && Number.isFinite(rawTel.rollDeg)) {
+        telParts.push(`крен roll=${Math.max(-90, Math.min(90, rawTel.rollDeg)).toFixed(1)}°`);
+      }
+      if (typeof rawTel.compassDeg === "number" && Number.isFinite(rawTel.compassDeg)) {
+        const card =
+          typeof rawTel.compassCardinal === "string"
+            ? ` ${rawTel.compassCardinal.trim().slice(0, 4)}`
+            : "";
+        telParts.push(`азимут ${Math.round(((rawTel.compassDeg % 360) + 360) % 360)}°${card}`);
+      }
+      if (typeof rawTel.magneticUt === "number" && Number.isFinite(rawTel.magneticUt)) {
+        const dStr =
+          typeof rawTel.magneticDeltaUt === "number" && Number.isFinite(rawTel.magneticDeltaUt)
+            ? ` (Δ${rawTel.magneticDeltaUt.toFixed(1)})`
+            : "";
+        telParts.push(`магнитометр ${rawTel.magneticUt.toFixed(1)} мкТл${dStr}`);
+      }
+      if (typeof rawTel.emAnomalyPct === "number" && Number.isFinite(rawTel.emAnomalyPct)) {
+        const ambStr =
+          typeof rawTel.emAmbientPct === "number" && Number.isFinite(rawTel.emAmbientPct)
+            ? `/фон ${Math.round(rawTel.emAmbientPct)}%`
+            : "";
+        telParts.push(`ЭМ-активность ${Math.round(rawTel.emAnomalyPct)}%${ambStr}`);
+      }
+    }
+    const telemetryHint =
+      telParts.length > 0
+        ? `\nРеальные данные датчиков устройства (используй для точного определения плоскостей пол/стол/стена/потолок и дистанций): ${telParts.join(", ")}.`
+        : "";
+
     const visionSchema = {
       type: "object",
       properties: {
@@ -1248,7 +1292,8 @@ async function startServer() {
               store: false,
               system_instruction:
                 "Ты быстрый пространственный детектор, 3D-детектор лиц, поз скелета и плоскостей для AR-очков. Кратко опиши сцену на русском (до 10 слов). Выдели до 15 УНИКАЛЬНЫХ неперекрывающихся зон в objects (СТРОГО одна метка на один физический объект, без дубликатов! Приоритет: люди kind='person', активные действия kind='action', ключевые объекты kind='object'). ВАЖНО: каждая метка обязана иметь НАСТОЯЩЕЕ конкретное название (label, 1–3 слова на русском, с указанием типа/модели/бренда если читаемо) и полезное мини-описание (detail, 2–5 слов: цвет, материал, текст на упаковке, состояние). КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО использовать слова-заглушки 'Объект', 'Объект 1', 'Предмет', 'Вещь', 'Штука', 'Зона', 'Движение', 'Деталь', 'Неизвестно', 'Элемент' — если предмет невозможно распознать точно, лучше пропусти его. Рамки 0..1000, глубина depth (0=далеко, 100=вплотную), дистанция distance, действие action, плоскость: plane ('wall'|'floor'|'table'|'ceiling'|'front'|'angled'), tiltX (-60..60°, пол/стол +45..+58, потолок -45..-58, стена 0), tiltY (-60..60°), roll (-35..35°). Для каждого человека (kind='person') верни видимые суставы скелета pose ({p, x, y} в 0..1000; p: nose, le, re, ls, rs, lel, rel, lw, rw, lh, rh, lk, rk, la, ra). Отдельно в faces верни до 4 видимых лиц с ТОЧНОЙ рамкой овала лица (без макушки волос и шеи!), выражением expression, глубиной depth (0..100), углами поворота головы yaw (-60..60°), pitch (-45..45°), roll (-45..45°), и точками лица lm ({p, x, y} в 0..1000; le, re, nose, ml, mr, chin)." +
-                peopleHint,
+                peopleHint +
+                telemetryHint,
               input: [
                 {
                   type: "image",
@@ -1417,7 +1462,24 @@ async function startServer() {
                 typeof obj.distance === "string"
                   ? obj.distance.trim().slice(0, 12)
                   : "";
-              const depth = normDepth(obj.depth);
+              const rawDepth = normDepth(obj.depth);
+              // Reconcile AI depth with explicit metric distance if present (e.g. "0.4м" vs "5м")
+              let depth = rawDepth;
+              const distMatch = distance.match(/(\d+(?:[.,]\d+)?)/);
+              if (distMatch) {
+                const meters = parseFloat(distMatch[1].replace(",", "."));
+                if (Number.isFinite(meters) && meters > 0.05 && meters < 60) {
+                  const isCm = /см|cm/i.test(distance);
+                  const m = isCm ? meters / 100 : meters;
+                  const distDepth = Math.max(0.06, Math.min(0.98, 1 / (0.35 + m * 0.36)));
+                  depth =
+                    depth !== undefined
+                      ? Math.abs(depth - distDepth) > 0.28
+                        ? Number((depth * 0.35 + distDepth * 0.65).toFixed(3))
+                        : Number((depth * 0.68 + distDepth * 0.32).toFixed(3))
+                      : Number(distDepth.toFixed(3));
+                }
+              }
               const defaultTiltX =
                 plane === "floor"
                   ? 52
@@ -1426,10 +1488,15 @@ async function startServer() {
                     : plane === "ceiling"
                       ? -48
                       : 0;
-              const tiltX =
+              let tiltX =
                 typeof obj.tiltX === "number" && Number.isFinite(obj.tiltX)
                   ? normAngle(obj.tiltX, -60, 60)
                   : defaultTiltX;
+              if ((plane === "floor" || plane === "table") && tiltX < 12) {
+                tiltX = defaultTiltX;
+              } else if (plane === "ceiling" && tiltX > -12) {
+                tiltX = defaultTiltX;
+              }
               const tiltY = normAngle(obj.tiltY, -60, 60);
               const roll = normAngle(obj.roll, -35, 35);
               const ymin = normCoord(obj.ymin);
@@ -2040,6 +2107,171 @@ async function startServer() {
     res.status(502).json({ error: msg });
   });
 
+  // Real-time Gemini AI chat endpoint for Lobby Observers (analyzes active streams, room context & optional camera frame)
+  app.post("/api/lobby/chat", async (req, res) => {
+    const prompt =
+      typeof req.body?.prompt === "string" ? req.body.prompt.trim().slice(0, 600) : "";
+    if (!prompt) {
+      res.status(400).json({ error: "Введите сообщение для ИИ-агента." });
+      return;
+    }
+
+    const roomContext =
+      typeof req.body?.roomContext === "string"
+        ? req.body.roomContext.trim().slice(0, 2400)
+        : "";
+    const history = Array.isArray(req.body?.history)
+      ? req.body.history
+          .slice(-6)
+          .map((m: unknown) => {
+            const rec = m as { sender?: string; text?: string };
+            const who = rec?.sender === "agent" ? "Агент" : "Наблюдатель";
+            const txt = typeof rec?.text === "string" ? rec.text.trim().slice(0, 300) : "";
+            return txt ? `${who}: ${txt}` : "";
+          })
+          .filter(Boolean)
+          .join("\n")
+      : "";
+
+    const rawFrame =
+      typeof req.body?.frameBase64 === "string"
+        ? req.body.frameBase64.replace(/^data:image\/[a-zA-Z]+;base64,/, "").trim()
+        : "";
+    const validFrame =
+      rawFrame.length > 100 && rawFrame.length <= 280_000 && /^[A-Za-z0-9+/=]+$/.test(rawFrame)
+        ? rawFrame
+        : "";
+
+    const sessionId = sanitizeSessionId(
+      req.header("x-oko-session") ?? req.body?.sessionId,
+      `lobby_${req.ip || "anon"}`
+    );
+    const sessionCtx = getOrCreateSessionContext(sessionId);
+    if (!sessionCtx) {
+      res.status(503).json({ error: "GEMINI_API_KEY не настроен на сервере." });
+      return;
+    }
+
+    const textParts = [
+      roomContext ? `Текущая обстановка в лобби и активные видеопотоки:\n${roomContext}` : "",
+      history ? `Недавний диалог:\n${history}` : "",
+      `Вопрос наблюдателя: ${prompt}`,
+    ]
+      .filter(Boolean)
+      .join("\n\n");
+
+    const input = validFrame
+      ? [
+          { type: "image" as const, mime_type: "image/jpeg" as const, data: validFrame },
+          { type: "text" as const, text: textParts },
+        ]
+      : textParts;
+
+    const maxAttempts = Math.max(1, getConfiguredApiKeys().length);
+    let lastErr: unknown = null;
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      try {
+        const interaction = await sessionCtx.ai.interactions.create({
+          model: "gemini-helium",
+          store: false,
+          system_instruction:
+            "Ты ИИ-агент наблюдателя в лобби системы «Око». Ты видишь телеметрию до 8 активных видеопотоков, очередь ожидания и (если приложен кадр) изображение с выбранной камеры. Отвечай кратко, точно и по-человечески на русском (2–4 предложения). Не выдумывай факты, которых нет в контексте или на кадре.",
+          input,
+        });
+        const reply =
+          interaction.output_text?.trim() || "Не удалось сформировать ответ. Повторите вопрос.";
+        res.json({ reply });
+        return;
+      } catch (err) {
+        lastErr = err;
+        if (isRateLimitError(err) && rotateSessionApiKey(sessionCtx, parseRetryAfterMs(err))) {
+          continue;
+        }
+        break;
+      }
+    }
+
+    if (isRateLimitError(lastErr)) {
+      res.status(429).json({
+        error: "Превышен лимит запросов к ИИ. Попробуйте чуть позже.",
+      });
+      return;
+    }
+    const msg =
+      lastErr instanceof Error ? lastErr.message : "Ошибка связи с ИИ-агентом лобби.";
+    console.error("Lobby chat error:", msg);
+    res.status(502).json({ error: msg });
+  });
+
+  // Real-time Gemini AI analysis for multi-device EM vision & phantom anomalies
+  app.post("/api/em/analyze", async (req, res) => {
+    const summary =
+      typeof req.body?.summary === "string" ? req.body.summary.trim().slice(0, 3200) : "";
+    if (!summary) {
+      res.status(400).json({ error: "Нет данных датчиков для анализа." });
+      return;
+    }
+
+    const rawFrame =
+      typeof req.body?.frameBase64 === "string"
+        ? req.body.frameBase64.replace(/^data:image\/[a-zA-Z]+;base64,/, "").trim()
+        : "";
+    const validFrame =
+      rawFrame.length > 100 && rawFrame.length <= 280_000 && /^[A-Za-z0-9+/=]+$/.test(rawFrame)
+        ? rawFrame
+        : "";
+
+    const sessionId = sanitizeSessionId(
+      req.header("x-oko-session") ?? req.body?.sessionId,
+      `em_${req.ip || "anon"}`
+    );
+    const sessionCtx = getOrCreateSessionContext(sessionId);
+    if (!sessionCtx) {
+      res.status(503).json({ error: "GEMINI_API_KEY не настроен на сервере." });
+      return;
+    }
+
+    const promptText = `Данные электромагнитной обстановки со всех доступных устройств и датчиков:\n${summary}\n\nДай краткий инженерный вывод на русском (2–3 предложения): что создаёт основной ЭМ-фон, есть ли фантомные аномалии (участки без видимого предмета, где фон превышает окружение минимум на +10%), и на что обратить внимание.`;
+    const input = validFrame
+      ? [
+          { type: "image" as const, mime_type: "image/jpeg" as const, data: validFrame },
+          { type: "text" as const, text: promptText },
+        ]
+      : promptText;
+
+    const maxAttempts = Math.max(1, getConfiguredApiKeys().length);
+    let lastErr: unknown = null;
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      try {
+        const interaction = await sessionCtx.ai.interactions.create({
+          model: "gemini-helium",
+          store: false,
+          system_instruction:
+            "Ты аналитик электромагнитной обстановки системы «Око». Анализируй только реальные переданные показания магнитометра, компаса, BLE-устройств, узлов сети, обнаруженных предметов и оптических EMI-наводок. Не выдумывай несуществующие приборы или числа.",
+          input,
+        });
+        const analysis =
+          interaction.output_text?.trim() || "Не удалось сформировать анализ ЭМ-поля.";
+        res.json({ analysis });
+        return;
+      } catch (err) {
+        lastErr = err;
+        if (isRateLimitError(err) && rotateSessionApiKey(sessionCtx, parseRetryAfterMs(err))) {
+          continue;
+        }
+        break;
+      }
+    }
+
+    if (isRateLimitError(lastErr)) {
+      res.status(429).json({ error: "Превышен лимит запросов к ИИ. Попробуйте позже." });
+      return;
+    }
+    const msg = lastErr instanceof Error ? lastErr.message : "Ошибка ИИ-анализа ЭМ-поля.";
+    console.error("EM analyze error:", msg);
+    res.status(502).json({ error: msg });
+  });
+
   // Server-authoritative multi-device & multi-camera mesh relay
   interface ServerMeshEntity {
     label: string;
@@ -2086,6 +2318,7 @@ async function startServer() {
     bleSummary?: string;
     previewJpg?: string;
     videoSubscribers: Set<string>;
+    joinedAtMs: number;
     updatedAtMs: number;
   }
 
@@ -2167,7 +2400,9 @@ async function startServer() {
   };
 
   const meshRooms = new Map<string, Map<string, ServerMeshPeer>>();
+  const prevRoomQueueMap = new Map<string, Set<string>>();
   const MAX_PEERS_PER_ROOM = 32;
+  const MAX_ACTIVE_VIDEO_SLOTS = 8;
 
   // Automatic discovery endpoint for active network streams, mesh rooms, and local LAN interfaces
   app.get("/api/mesh/discover", (_req, res) => {
@@ -2255,7 +2490,330 @@ async function startServer() {
     });
   });
 
+  // Deterministic large calibration/ontology/EM-signature resource packs (~550KB+ total)
+  // Cached in IndexedDB on client devices so repeat boots start in 0ms offline.
+  interface ServerAssetPackMeta {
+    id: string;
+    title: string;
+    description: string;
+    version: string;
+    category: "spatial" | "em" | "optics";
+    byteLength: number;
+    buffer: Buffer;
+  }
+
+  const buildServerAssetPacks = (): Map<string, ServerAssetPackMeta> => {
+    const packs = new Map<string, ServerAssetPackMeta>();
+
+    // 1. Extended Spatial Metric Ontology & Object Dimensions Pack
+    const baseHeightEntries: Array<[string, number, string, boolean]> = [
+      ["человек", 1.72, "floor", false],
+      ["мужчина", 1.76, "floor", false],
+      ["женщина", 1.65, "floor", false],
+      ["ребенок", 1.15, "floor", false],
+      ["лицо", 0.24, "front", false],
+      ["голова", 0.25, "front", false],
+      ["рука", 0.22, "front", false],
+      ["смартфон", 0.15, "table", true],
+      ["телефон", 0.15, "table", true],
+      ["ноутбук", 0.26, "table", true],
+      ["компьютер", 0.45, "table", true],
+      ["монитор", 0.42, "table", true],
+      ["экран", 0.42, "table", true],
+      ["телевизор", 0.72, "wall", true],
+      ["планшет", 0.24, "table", true],
+      ["клавиатура", 0.04, "table", true],
+      ["мышь", 0.04, "table", true],
+      ["роутер", 0.08, "wall", true],
+      ["модем", 0.07, "table", true],
+      ["камера", 0.1, "front", true],
+      ["вебкамера", 0.07, "table", true],
+      ["зарядка", 0.07, "wall", true],
+      ["блок питания", 0.09, "floor", true],
+      ["розетка", 0.09, "wall", true],
+      ["удлинитель", 0.05, "floor", true],
+      ["кабель", 0.04, "floor", true],
+      ["провод", 0.04, "floor", true],
+      ["лампа", 0.36, "table", true],
+      ["светильник", 0.28, "ceiling", true],
+      ["люстра", 0.48, "ceiling", true],
+      ["микроволновка", 0.32, "table", true],
+      ["холодильник", 1.85, "floor", true],
+      ["стиральная машина", 0.85, "floor", true],
+      ["кофемашина", 0.36, "table", true],
+      ["чайник", 0.24, "table", true],
+      ["принтер", 0.28, "table", true],
+      ["колонка", 0.22, "table", true],
+      ["наушники", 0.19, "table", true],
+      ["часы", 0.05, "front", true],
+      ["пульт", 0.17, "table", true],
+      ["стол", 0.75, "floor", false],
+      ["стул", 0.86, "floor", false],
+      ["кресло", 0.92, "floor", false],
+      ["диван", 0.84, "floor", false],
+      ["кровать", 0.62, "floor", false],
+      ["шкаф", 2.1, "floor", false],
+      ["полка", 0.35, "wall", false],
+      ["тумба", 0.58, "floor", false],
+      ["дверь", 2.05, "wall", false],
+      ["окно", 1.45, "wall", false],
+      ["зеркало", 0.95, "wall", false],
+      ["картина", 0.55, "wall", false],
+      ["кружка", 0.11, "table", false],
+      ["чашка", 0.09, "table", false],
+      ["стакан", 0.13, "table", false],
+      ["бутылка", 0.25, "table", false],
+      ["тарелка", 0.04, "table", false],
+      ["книга", 0.24, "table", false],
+      ["тетрадь", 0.28, "table", false],
+      ["ручка", 0.14, "table", false],
+      ["рюкзак", 0.45, "floor", false],
+      ["сумка", 0.34, "floor", false],
+      ["коробка", 0.3, "floor", false],
+      ["растение", 0.52, "floor", false],
+      ["цветок", 0.32, "table", false],
+      ["кот", 0.28, "floor", false],
+      ["собака", 0.48, "floor", false],
+      ["машина", 1.52, "floor", true],
+      ["автомобиль", 1.52, "floor", true],
+      ["велосипед", 1.05, "floor", false],
+      ["самокат", 1.12, "floor", true],
+      ["светофор", 0.85, "wall", true],
+      ["знак", 0.65, "wall", false],
+      ["дерево", 4.5, "floor", false],
+      ["дом", 9.0, "floor", false],
+      ["здание", 14.0, "floor", false],
+    ];
+    const descriptors = [
+      "белый", "черный", "серый", "синий", "красный", "зеленый", "деревянный",
+      "металлический", "стеклянный", "пластиковый", "маленький", "большой",
+      "открытый", "закрытый", "новый", "старый", "настольный", "настенный",
+      "портативный", "беспроводной", "высокий", "низкий", "яркий", "темный",
+    ];
+    const ontologyEntries: Array<{
+      k: string;
+      h: number;
+      plane: string;
+      em: boolean;
+      bandHint: string;
+    }> = [];
+    for (const [noun, h, plane, em] of baseHeightEntries) {
+      ontologyEntries.push({
+        k: noun,
+        h,
+        plane,
+        em,
+        bandHint: em ? "active-electronics" : "passive-surface",
+      });
+      for (const adj of descriptors) {
+        ontologyEntries.push({
+          k: `${adj} ${noun}`,
+          h,
+          plane,
+          em,
+          bandHint: em ? "active-electronics" : "passive-surface",
+        });
+      }
+    }
+    const ontologyJson = JSON.stringify({
+      packId: "pack-spatial-ontology",
+      version: "1.2.0",
+      entriesCount: ontologyEntries.length,
+      entries: ontologyEntries,
+    });
+    const ontologyBuf = Buffer.from(ontologyJson, "utf8");
+    packs.set("pack-spatial-ontology", {
+      id: "pack-spatial-ontology",
+      title: "3D-онтология объектов и метрики",
+      description: "Эталонные размеры, плоскости и ИМ/ЭМ-классы 1900+ объектов",
+      version: "1.2.0",
+      category: "spatial",
+      byteLength: ontologyBuf.length,
+      buffer: ontologyBuf,
+    });
+
+    // 2. Extended Electromagnetic & RF Harmonic Signature Matrix Pack
+    const emProfiles: Array<{
+      id: string;
+      label: string;
+      freqHz: number[];
+      expectedUtDelta: [number, number];
+      pwmCarrierHz: number;
+      rfBandMhz: number;
+      harmonics: number[];
+    }> = [];
+    const emSeeds = [
+      { id: "ac_mains_50", label: "Силовая сеть 50 Гц", baseHz: 50, ut: [1.5, 22], pwm: 100, rf: 0 },
+      { id: "ac_mains_60", label: "Силовая сеть 60 Гц", baseHz: 60, ut: [1.5, 22], pwm: 120, rf: 0 },
+      { id: "wifi_24_ap", label: "Wi-Fi 2.4 ГГц / Роутер", baseHz: 100, ut: [0.6, 5.5], pwm: 1000, rf: 2437 },
+      { id: "wifi_5g_ap", label: "Wi-Fi 5 ГГц / Точка доступа", baseHz: 100, ut: [0.5, 4.8], pwm: 1200, rf: 5180 },
+      { id: "ble_beacon", label: "Bluetooth LE Маяк / Гарнитура", baseHz: 250, ut: [0.2, 2.4], pwm: 625, rf: 2402 },
+      { id: "oled_pwm", label: "OLED / AMOLED ШИМ экрана", baseHz: 240, ut: [0.4, 3.8], pwm: 480, rf: 13.56 },
+      { id: "ips_backlight", label: "LED-подсветка монитора", baseHz: 180, ut: [0.5, 4.2], pwm: 360, rf: 27 },
+      { id: "smps_charger", label: "Импульсный БП / Зарядка", baseHz: 65000, ut: [2.2, 18.0], pwm: 100, rf: 45 },
+      { id: "bldc_motor", label: "Бесщёточный привод / Кулер", baseHz: 180, ut: [4.0, 42.0], pwm: 18000, rf: 0 },
+      { id: "induction_coil", label: "Индукционная катушка / Плита", baseHz: 24000, ut: [15.0, 95.0], pwm: 24000, rf: 0.024 },
+      { id: "microwave_leak", label: "СВЧ-печь / Магнетрон", baseHz: 50, ut: [8.0, 65.0], pwm: 100, rf: 2450 },
+      { id: "speaker_coil", label: "Акустическая катушка", baseHz: 120, ut: [3.0, 28.0], pwm: 384000, rf: 0 },
+    ];
+    for (let rep = 0; rep < 48; rep++) {
+      for (const seed of emSeeds) {
+        const harmonics: number[] = [];
+        for (let h = 1; h <= 24; h++) {
+          harmonics.push(Number((seed.baseHz * h + rep * 0.25).toFixed(2)));
+        }
+        emProfiles.push({
+          id: `${seed.id}_ch${rep + 1}`,
+          label: `${seed.label} #${rep + 1}`,
+          freqHz: [seed.baseHz, seed.baseHz * 2, seed.baseHz * 3],
+          expectedUtDelta: [seed.ut[0], seed.ut[1]],
+          pwmCarrierHz: seed.pwm + rep * 12,
+          rfBandMhz: seed.rf,
+          harmonics,
+        });
+      }
+    }
+    const emJson = JSON.stringify({
+      packId: "pack-em-signatures",
+      version: "1.2.0",
+      profilesCount: emProfiles.length,
+      profiles: emProfiles,
+    });
+    const emBuf = Buffer.from(emJson, "utf8");
+    packs.set("pack-em-signatures", {
+      id: "pack-em-signatures",
+      title: "Спектральные карты ЭМ и РЧ-полей",
+      description: "Библиотека 570+ гармоник приборов, ШИМ-экранов и БП",
+      version: "1.2.0",
+      category: "em",
+      byteLength: emBuf.length,
+      buffer: emBuf,
+    });
+
+    // 3. Stereo & Radial Optical Calibration LUT Pack
+    const distortionLut: Array<{ k: number; grid: number[] }> = [];
+    for (let ki = 0; ki <= 35; ki++) {
+      const k = Number((ki * 0.01).toFixed(2));
+      const coeff = k * 0.42;
+      const grid: number[] = [];
+      for (let step = 0; step <= 180; step++) {
+        const r = step / 180;
+        let u = r;
+        for (let it = 0; it < 4; it++) {
+          u = r / (1 + coeff * u * u);
+        }
+        grid.push(Number(u.toFixed(5)));
+      }
+      distortionLut.push({ k, grid });
+    }
+    const depthGrid: Array<{ normH: number; normY: number; factor: number }> = [];
+    for (let hi = 2; hi <= 95; hi++) {
+      for (let yi = 5; yi <= 95; yi += 5) {
+        const normH = Number((hi / 100).toFixed(2));
+        const normY = Number((yi / 100).toFixed(2));
+        const factor = Number(((0.48 / normH) * (1.16 - normY * 0.36)).toFixed(3));
+        depthGrid.push({ normH, normY, factor });
+      }
+    }
+    const opticsJson = JSON.stringify({
+      packId: "pack-optics-lut",
+      version: "1.2.0",
+      distortionLut,
+      depthGrid,
+    });
+    const opticsBuf = Buffer.from(opticsJson, "utf8");
+    packs.set("pack-optics-lut", {
+      id: "pack-optics-lut",
+      title: "Таблицы оптической калибровки и стерео",
+      description: "Предрасчитанные LUT дисторсии линз Cardboard и сетки глубины",
+      version: "1.2.0",
+      category: "optics",
+      byteLength: opticsBuf.length,
+      buffer: opticsBuf,
+    });
+
+    return packs;
+  };
+
+  const serverAssetPacks = buildServerAssetPacks();
+
+  app.get("/api/assets/manifest", (_req, res) => {
+    const items = Array.from(serverAssetPacks.values()).map((p) => ({
+      id: p.id,
+      title: p.title,
+      description: p.description,
+      version: p.version,
+      category: p.category,
+      bytes: p.byteLength,
+      url: `/api/assets/pack/${p.id}?v=${encodeURIComponent(p.version)}`,
+    }));
+    res.setHeader("Cache-Control", "no-store");
+    res.json({ packs: items });
+  });
+
+  app.get("/api/assets/pack/:packId", (req, res) => {
+    const pack = serverAssetPacks.get(String(req.params.packId || "").trim());
+    if (!pack) {
+      res.status(404).json({ error: "Пакет ресурсов не найден." });
+      return;
+    }
+    res.setHeader("Content-Type", "application/json; charset=utf-8");
+    res.setHeader("Content-Length", String(pack.byteLength));
+    res.setHeader("X-Pack-Version", pack.version);
+    res.setHeader("X-Pack-Bytes", String(pack.byteLength));
+    res.setHeader("Cache-Control", "public, max-age=86400");
+
+    // Stream in 16KB slices so browser ReadableStream gets clean incremental byte progress
+    const CHUNK_BYTES = 16_384;
+    let offset = 0;
+    const writeNext = () => {
+      while (offset < pack.buffer.length) {
+        const end = Math.min(offset + CHUNK_BYTES, pack.buffer.length);
+        const slice = pack.buffer.subarray(offset, end);
+        offset = end;
+        if (!res.write(slice)) {
+          res.once("drain", writeNext);
+          return;
+        }
+      }
+      res.end();
+    };
+    writeNext();
+  });
+
+  const KILL_SW_SCRIPT = `
+self.addEventListener("install", () => self.skipWaiting());
+self.addEventListener("activate", (event) => {
+  event.waitUntil((async () => {
+    try {
+      const keys = await caches.keys();
+      await Promise.all(keys.map((k) => caches.delete(k)));
+    } catch {}
+    try {
+      await self.registration.unregister();
+    } catch {}
+    try {
+      const list = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
+      for (const client of list) {
+        if (typeof client.navigate === "function") {
+          client.navigate(client.url).catch(() => {});
+        }
+      }
+    } catch {}
+  })());
+});
+`;
+
   if (!isProduction) {
+    // Always respond with a valid JS kill-switch to stale /dev-sw.js or /sw.js requests
+    // so Chrome immediately unregisters broken previously cached dev service workers.
+    app.get(["/dev-sw.js", "/sw.js"], (_req, res) => {
+      res.setHeader("Content-Type", "application/javascript; charset=utf-8");
+      res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
+      res.setHeader("Service-Worker-Allowed", "/");
+      res.status(200).send(KILL_SW_SCRIPT);
+    });
+
     const { createServer: createViteServer } = await import("vite");
     const vite = await createViteServer({
       server: { middlewareMode: true },
@@ -2263,9 +2821,33 @@ async function startServer() {
     });
     app.use(vite.middlewares);
   } else {
+    app.get("/dev-sw.js", (_req, res) => {
+      res.setHeader("Content-Type", "application/javascript; charset=utf-8");
+      res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
+      res.setHeader("Service-Worker-Allowed", "/");
+      res.status(200).send(KILL_SW_SCRIPT);
+    });
+
     const distPath = path.resolve(process.cwd(), "dist");
-    app.use(express.static(distPath));
-    app.get("*", (_req, res) => {
+    app.use(
+      express.static(distPath, {
+        setHeaders(res, filePath) {
+          if (filePath.endsWith("index.html") || filePath.endsWith("sw.js")) {
+            res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
+          }
+        },
+      })
+    );
+    app.get("*", (req, res) => {
+      // Never return index.html with 200 OK for missing JS/CSS asset chunks (triggers MIME white screen)
+      if (
+        req.path.startsWith("/assets/") ||
+        /\.(?:js|mjs|css|map|wasm|json|png|svg|ico|webp)$/i.test(req.path)
+      ) {
+        res.status(404).type("text/plain").send("Not Found");
+        return;
+      }
+      res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
       res.sendFile(path.join(distPath, "index.html"));
     });
   }
@@ -2350,7 +2932,10 @@ async function startServer() {
 
   const broadcastMeshRoom = (roomId: string) => {
     const room = meshRooms.get(roomId);
-    if (!room) return;
+    if (!room) {
+      prevRoomQueueMap.delete(roomId);
+      return;
+    }
     const now = Date.now();
     const scored = Array.from(room.values()).map((p) => ({
       peer: p,
@@ -2361,40 +2946,108 @@ async function startServer() {
       return a.peer.nodeId.localeCompare(b.peer.nodeId);
     });
     const leaderNodeId = scored[0]?.peer.nodeId ?? null;
-    const nodes = scored.map(({ peer: p, score }) => ({
-      nodeId: p.nodeId,
-      roomId: p.roomId,
-      name: p.name,
-      role: p.role,
-      bearingDeg: p.bearingDeg,
-      compassDeg: p.compassDeg,
-      scene: p.scene,
-      entities: p.entities,
-      facesCount: p.facesCount,
-      batteryPct: p.batteryPct,
-      charging: p.charging,
-      online: true,
-      hasSecondaryCam: p.hasSecondaryCam,
-      thermalThrottled: p.thermalThrottled,
-      capabilities: p.capabilities,
-      bleSummary: p.bleSummary,
-      computeScore: score,
-      isLeader: p.nodeId === leaderNodeId,
-      streamWatchersCount: p.videoSubscribers.size,
-      activeTasksCount: p.capabilities?.activeTasks ?? 0,
-      previewJpg: p.previewJpg,
-      updatedAtMs: p.updatedAtMs,
-    }));
+
+    // Assign up to MAX_ACTIVE_VIDEO_SLOTS (8) real-time video slots by earliest join time (FIFO queue)
+    const byJoinOrder = Array.from(room.values()).sort((a, b) => {
+      if (a.joinedAtMs !== b.joinedAtMs) return a.joinedAtMs - b.joinedAtMs;
+      return a.nodeId.localeCompare(b.nodeId);
+    });
+    const slotInfoByNode = new Map<
+      string,
+      { streamStatus: "active" | "queued"; streamSlot: number | null; queuePosition: number | null }
+    >();
+    const nextQueuedSet = new Set<string>();
+    const activeNodeIds: string[] = [];
+    byJoinOrder.forEach((p, idx) => {
+      if (idx < MAX_ACTIVE_VIDEO_SLOTS) {
+        slotInfoByNode.set(p.nodeId, {
+          streamStatus: "active",
+          streamSlot: idx + 1,
+          queuePosition: null,
+        });
+        activeNodeIds.push(p.nodeId);
+      } else {
+        const qPos = idx - MAX_ACTIVE_VIDEO_SLOTS + 1;
+        slotInfoByNode.set(p.nodeId, {
+          streamStatus: "queued",
+          streamSlot: null,
+          queuePosition: qPos,
+        });
+        nextQueuedSet.add(p.nodeId);
+      }
+    });
+
+    const prevQueuedSet = prevRoomQueueMap.get(roomId) ?? new Set<string>();
+    prevRoomQueueMap.set(roomId, nextQueuedSet);
+
+    const nodes = scored.map(({ peer: p, score }) => {
+      const slotInfo = slotInfoByNode.get(p.nodeId) ?? {
+        streamStatus: "active" as const,
+        streamSlot: null,
+        queuePosition: null,
+      };
+      return {
+        nodeId: p.nodeId,
+        roomId: p.roomId,
+        name: p.name,
+        role: p.role,
+        bearingDeg: p.bearingDeg,
+        compassDeg: p.compassDeg,
+        scene: p.scene,
+        entities: p.entities,
+        facesCount: p.facesCount,
+        batteryPct: p.batteryPct,
+        charging: p.charging,
+        online: true,
+        hasSecondaryCam: p.hasSecondaryCam,
+        thermalThrottled: p.thermalThrottled,
+        capabilities: p.capabilities,
+        bleSummary: p.bleSummary,
+        computeScore: score,
+        isLeader: p.nodeId === leaderNodeId,
+        streamWatchersCount: p.videoSubscribers.size,
+        activeTasksCount: p.capabilities?.activeTasks ?? 0,
+        streamStatus: slotInfo.streamStatus,
+        streamSlot: slotInfo.streamSlot,
+        queuePosition: slotInfo.queuePosition,
+        joinedAtMs: p.joinedAtMs,
+        previewJpg: p.previewJpg,
+        updatedAtMs: p.updatedAtMs,
+      };
+    });
+
     const payload = JSON.stringify({
       type: "mesh:state",
       roomId,
       leaderNodeId,
       serverTimeMs: now,
+      lobby: {
+        maxActiveSlots: MAX_ACTIVE_VIDEO_SLOTS,
+        activeCount: activeNodeIds.length,
+        queueCount: nextQueuedSet.size,
+        activeNodeIds,
+      },
       nodes,
     });
     for (const peer of room.values()) {
       if (peer.ws.readyState === WebSocket.OPEN) {
         peer.ws.send(payload);
+        // Notify any visitor who just got promoted from queue #1 into an active stream slot
+        const slotInfo = slotInfoByNode.get(peer.nodeId);
+        if (
+          prevQueuedSet.has(peer.nodeId) &&
+          slotInfo?.streamStatus === "active"
+        ) {
+          peer.ws.send(
+            JSON.stringify({
+              type: "mesh:queue-promoted",
+              roomId,
+              nodeId: peer.nodeId,
+              streamSlot: slotInfo.streamSlot,
+              ts: now,
+            })
+          );
+        }
       }
     }
   };
@@ -2587,6 +3240,7 @@ async function startServer() {
           bleSummary:
             typeof msg.bleSummary === "string" ? msg.bleSummary.trim().slice(0, 80) : undefined,
           videoSubscribers: existingSubscribers,
+          joinedAtMs: existingSameId?.joinedAtMs ?? Date.now(),
           updatedAtMs: Date.now(),
         });
         broadcastMeshRoom(nextRoomId);

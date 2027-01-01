@@ -60,6 +60,17 @@ interface HudOverlayProps {
   onDismissDevicePrompt?: (promptId: string) => void;
   onAcceptAllDevicePrompts?: () => void;
   onDismissAllDevicePrompts?: () => void;
+  lobbyActiveCount?: number;
+  lobbyQueueCount?: number;
+  lobbyMaxSlots?: number;
+  localStreamStatus?: "active" | "queued";
+  localQueuePosition?: number | null;
+  onOpenLobby?: () => void;
+  assetsReadyCount?: number;
+  assetsTotalCount?: number;
+  assetsDownloading?: boolean;
+  assetsPct?: number;
+  onOpenAssets?: () => void;
 }
 
 const STATE_LABELS: Record<LiveConnectionState, string> = {
@@ -119,6 +130,17 @@ export function HudOverlay({
   onDismissDevicePrompt,
   onAcceptAllDevicePrompts,
   onDismissAllDevicePrompts,
+  lobbyActiveCount = 0,
+  lobbyQueueCount = 0,
+  lobbyMaxSlots = 8,
+  localStreamStatus = "active",
+  localQueuePosition = null,
+  onOpenLobby,
+  assetsReadyCount = 0,
+  assetsTotalCount = 0,
+  assetsDownloading = false,
+  assetsPct = 100,
+  onOpenAssets,
 }: HudOverlayProps) {
   const [annotateOpen, setAnnotateOpen] = useState(false);
   const [annotateQuery, setAnnotateQuery] = useState("");
@@ -322,6 +344,33 @@ export function HudOverlay({
               )}
             </>
           )}
+          {(meshConnected || lobbyActiveCount > 0 || localStreamStatus === "queued") && onOpenLobby && (
+            <>
+              <span aria-hidden="true" className={topDim}>
+                ·
+              </span>
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onOpenLobby();
+                }}
+                className={`pointer-events-auto font-semibold hover:opacity-75 transition-opacity cursor-pointer tabular-nums whitespace-nowrap ${
+                  localStreamStatus === "queued"
+                    ? `${topAmber} hud-spatial-chip-pulse`
+                    : lobbyQueueCount > 0
+                      ? topSky
+                      : topSub
+                }`}
+              >
+                {localStreamStatus === "queued"
+                  ? `в очереди #${localQueuePosition ?? "?"}`
+                  : `лобби ${Math.min(lobbyActiveCount, lobbyMaxSlots)}/${lobbyMaxSlots}${
+                      lobbyQueueCount > 0 ? ` (+${lobbyQueueCount})` : ""
+                    }`}
+              </button>
+            </>
+          )}
           {bluetoothCount > 0 && (
             <>
               <span aria-hidden="true" className={topDim}>
@@ -359,6 +408,32 @@ export function HudOverlay({
               <OfflineIndicator isOnline={isOnline} outboxCount={outboxCount} compact />
             </>
           )}
+          {!isStereo && assetsTotalCount > 0 && onOpenAssets && (
+            <>
+              <span aria-hidden="true" className={topDim}>
+                ·
+              </span>
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onOpenAssets();
+                }}
+                className={`pointer-events-auto font-semibold hover:opacity-75 transition-opacity cursor-pointer tabular-nums whitespace-nowrap ${
+                  assetsDownloading
+                    ? `${topSky} hud-spatial-chip-pulse`
+                    : assetsReadyCount >= assetsTotalCount
+                      ? topEmerald
+                      : topAmber
+                }`}
+                title="Модули и загрузка файлов в кэш устройства"
+              >
+                {assetsDownloading
+                  ? `загрузка ${assetsPct}%`
+                  : `модули ${assetsReadyCount}/${assetsTotalCount}`}
+              </button>
+            </>
+          )}
         </div>
 
         {/* Bare monospace real-time FPS & latency telemetry */}
@@ -375,7 +450,8 @@ export function HudOverlay({
         {/* Crisp single-line bare mini-description of what is visible in frame */}
         {showSpatialLabels && sceneDescription && (
           <p
-            className={`font-sans font-semibold ${topMain} ${haloTopCls} leading-tight line-clamp-1 pt-0.5 ${
+            key={sceneDescription}
+            className={`font-sans font-semibold ${topMain} ${haloTopCls} hud-spatial-chip-pulse leading-tight line-clamp-1 pt-0.5 transition-opacity duration-300 ${
               isStereo ? "text-[8.5px] max-w-[90%]" : "text-[11px] max-w-md"
             }`}
           >

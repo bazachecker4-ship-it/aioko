@@ -121,6 +121,7 @@ interface MeshHubDrawerProps {
   onRemovePeer?: (nodeId: string) => void;
   onRefreshCameras: () => void;
   onRecenterCompass: () => void;
+  onOpenLobby?: () => void;
   onClose: () => void;
 }
 
@@ -195,6 +196,7 @@ export function MeshHubDrawer({
   onRemovePeer,
   onRefreshCameras,
   onRecenterCompass,
+  onOpenLobby,
   onClose,
 }: MeshHubDrawerProps) {
   const [activeTab, setActiveTab] = useState<"nodes" | "drops" | "tasks" | "invite">("nodes");
@@ -423,6 +425,17 @@ export function MeshHubDrawer({
           {activeTab === "nodes" && (
             <>
               <div className="flex flex-col gap-2.5">
+                {onOpenLobby && (
+                  <button
+                    type="button"
+                    onClick={onOpenLobby}
+                    className="w-full min-h-[42px] mb-1 px-4 border border-cyan-400/60 bg-cyan-500/15 hover:bg-cyan-500/25 text-cyan-200 font-mono text-xs flex items-center justify-center gap-2 cursor-pointer shadow-lg transition-colors"
+                  >
+                    <Radio className="w-4 h-4 text-cyan-300 animate-pulse" />
+                    <span>Открыть Лобби и Очередь (до 8 потоков)</span>
+                  </button>
+                )}
+
                 <label className="flex items-center justify-between py-1 cursor-pointer">
                   <span className="text-white/85 font-medium">
                     Объединять данные в реальном времени

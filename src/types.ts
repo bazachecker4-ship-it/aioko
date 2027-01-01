@@ -153,7 +153,18 @@ export interface MeshNodeTelemetry {
   bleSummary?: string;
   streamWatchersCount?: number;
   activeTasksCount?: number;
+  streamStatus?: "active" | "queued";
+  streamSlot?: number | null;
+  queuePosition?: number | null;
+  joinedAtMs?: number;
   sensorField?: MeshSensorFieldSnapshot;
+}
+
+export interface MeshLobbyState {
+  maxActiveSlots: number;
+  activeCount: number;
+  queueCount: number;
+  activeNodeIds: string[];
 }
 
 export interface MeshSensorFieldSnapshot {
@@ -267,7 +278,11 @@ export interface CameraDeviceOption {
   label: string;
 }
 
-export type StreamFilterId = "hidden-objects" | "hidden-cameras" | "em-field";
+export type StreamFilterId =
+  | "hidden-objects"
+  | "hidden-cameras"
+  | "em-field"
+  | "em-vision";
 
 export interface StreamFilterTelemetry {
   activeFilters: StreamFilterId[];
@@ -332,6 +347,7 @@ export interface AssistantSettings {
   swarmSyncMemory: boolean;
   anomalySearchMode: boolean;
   magneticFieldGain: number;
+  emVisionHideVideo: boolean;
 }
 
 export type RemoteOpticsPatch = Partial<

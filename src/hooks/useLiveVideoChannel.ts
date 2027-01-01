@@ -177,32 +177,31 @@ export function useLiveVideoChannel({
       if (now < backoffUntilRef.current) return;
 
       const pingMs = getPingMsRef.current();
-      if (pingMs !== null && pingMs > 800) {
-        backoffUntilRef.current = now + 4000;
+      if (pingMs !== null && pingMs > 900) {
+        backoffUntilRef.current = now + 3000;
         return;
       }
       if (isSpeechBusyRef.current()) return;
 
-      const changed = shouldSendFrameRef.current
-        ? shouldSendFrameRef.current()
-        : true;
-      const heartbeatDue = now - lastSentAtRef.current >= 8_000;
-      if (!changed && !heartbeatDue) return;
-
+      lastSentAtRef.current = performance.now();
       cancelIdle?.();
-      cancelIdle = scheduleWhenIdle(() => {
-        if (cancelled || inFlightRef.current || isSpeechBusyRef.current()) return;
-        const frame = captureFrameRef.current();
-        if (!frame) return;
-        lastSentAtRef.current = performance.now();
-        onFrameSentRef.current?.();
-        void uploadFrame(frame.data, frame);
-      });
+      cancelIdle = (() => {
+        const timerId = window.setTimeout(() => {
+          if (cancelled || inFlightRef.current) return;
+          const frame = captureFrameRef.current();
+          if (!frame) return;
+          onFrameSentRef.current?.();
+          void uploadFrame(frame.data, frame);
+        }, 4);
+        return () => {
+          window.clearTimeout(timerId);
+        };
+      })();
     };
 
-    const intervalId = window.setInterval(tick, 1800);
-    // Initial light scene frame shortly after speech connects
-    const initTimer = window.setTimeout(tick, 750);
+    const intervalId = window.setInterval(tick, 300);
+    // Initial light scene frame instantly on connect
+    const initTimer = window.setTimeout(tick, 150);
 
     return () => {
       cancelled = true;
